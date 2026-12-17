@@ -965,7 +965,8 @@ def _translate_unit_streaming(text: str, lang_from: str, lang_to: str,
 @_llm_bound(on_stop=lambda batch, *a, **k: batch)
 def _translate_json_segments(batch: dict, lang_to: str,
                               stop_event: threading.Event,
-                              token_stats: dict | None = None) -> dict:
+                              token_stats: dict | None = None,
+                              keep_markdown: bool = False) -> dict:
     """Translate a batch of text segments via JSON.
 
     Sends {"1": "text1", "2": "text2", ...} to the LLM, expects back a JSON
@@ -984,6 +985,11 @@ def _translate_json_segments(batch: dict, lang_to: str,
         "Return ONLY a valid JSON object with exactly the same keys and translated values. "
         "Do not add commentary."
     )
+    if keep_markdown:
+        base_instruction += (
+            " Values are Markdown: keep all Markdown markup (**bold**, *italic*, "
+            "list markers, headings, links) around the corresponding translated words."
+        )
     if custom_prompt:
         instruction = f"{custom_prompt}\n{base_instruction}"
     else:
@@ -1063,7 +1069,8 @@ _PARA_SPLIT = re.compile(r"(\n[ \t]*\n\s*)")
 
 
 def _translate_plain_text(text: str, lang_from: str, lang_to: str,
-                          stop_event: threading.Event) -> str | None:
+                          stop_event: threading.Event,
+                          markdown: bool = False) -> str | None:
     """Translate plain text keeping its paragraph structure.
 
     Models (notably TranslateGemma builds with a "\n\n" stop sequence) merge
@@ -1096,7 +1103,8 @@ def _translate_plain_text(text: str, lang_from: str, lang_to: str,
             return None
         batch = {str(n + 1): paragraphs[i] for n, i in enumerate(batch_ids)}
         try:
-            result = _translate_json_segments(batch, lang_to, stop_event)
+            result = _translate_json_segments(batch, lang_to, stop_event,
+                                              keep_markdown=markdown)
         except TranslationError:
             log.warning("JSON batch failed for text paragraphs; translating one by one")
             result = {}
@@ -1659,6 +1667,8 @@ USER_HTML = r"""<!DOCTYPE html>
   .result-content h2 { font-size: 1.2em; }
   .result-content h3 { font-size: 1.05em; }
   .result-content ul, .result-content ol { margin: 4px 0 4px 20px; padding: 0; }
+  .result-content p { margin: 0 0 0.8em; }
+  .result-content p:last-child { margin-bottom: 0; }
   .result-content table { border-collapse: collapse; width: 100%; margin: 4px 0; }
   .result-content td, .result-content th { border: 1px solid var(--border); padding: 4px 8px; }
 
@@ -3705,7 +3715,8 @@ def translate_html(req: TranslateHtmlRequest, request: Request):
                     # Several paragraphs: translate as paragraph batches so the
                     # blank lines between them survive (models tend to merge).
                     translated_md = _translate_plain_text(
-                        markdown_text, req.lang_from, req.lang_to, stop_event) or ""
+                        markdown_text, req.lang_from, req.lang_to, stop_event,
+                        markdown=True) or ""
                     if stop_event.is_set():
                         final_status = "stopped"
                         yield f"data: {json.dumps({'type': 'done'})}\n\n"
