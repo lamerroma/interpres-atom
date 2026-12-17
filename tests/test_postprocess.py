@@ -7,35 +7,31 @@ import postprocess as pp
 import translate_server as server
 
 
-class DecimalTests(unittest.TestCase):
-    def check(self, src, out, expected, lang="Ukrainian"):
-        self.assertEqual(pp.postprocess(src, out, lang), expected)
+class NumberFormTests(unittest.TestCase):
+    """Numbers must stay exactly as written in the source (owner's decision)."""
 
-    def test_decimal_point_becomes_comma_for_ukrainian(self):
-        self.check("17.6 MPa and 0.003", "17.6 МПа і 0.003", "17,6 МПа і 0,003")
+    def check(self, src, out, expected):
+        self.assertEqual(pp.postprocess(src, out, "Ukrainian"), expected)
 
-    def test_already_comma_untouched(self):
-        self.check("17.6 MPa", "17,6 МПа", "17,6 МПа")
+    def test_decimal_mark_kept_as_in_source(self):
+        self.check("17.6 MPa and 0.003", "17,6 МПа і 0,003", "17.6 МПа і 0.003")
+        self.check("Тиск 15,7 МПа", "Pressure 15.7 MPa", "Pressure 15,7 MPa")
 
-    def test_comma_becomes_point_for_english(self):
-        self.check("Тиск 15,7 МПа", "Pressure 15,7 MPa", "Pressure 15.7 MPa", "English")
-
-    def test_references_dates_codes_untouched(self):
-        src = "See Table 4.2, clause 5.1, dated 14.03.2025, DBN V.2.6-98:2009, rev. 3.1, IP 10.1.2.3"
-        out = "Див. таблицю 4.2, пункт 5.1, від 14.03.2025, ДБН В.2.6-98:2009, ред. 3.1, IP 10.1.2.3"
-        self.check(src, out, out)
-
-    def test_number_not_decimal_in_source_untouched(self):
-        self.check("Section 4.2 sets 2.5 MPa", "Розділ 4.2 задає 2.5 МПа", "Розділ 4.2 задає 2,5 МПа")
-
-    def test_elevation_and_signs(self):
-        self.check("elevation +12.600, ±0.5 mm", "відмітка +12.600, ±0.5 мм", "відмітка +12,600, ±0,5 мм")
+    def test_unchanged_numbers_untouched(self):
+        self.check("17.6 MPa", "17.6 МПа", "17.6 МПа")
 
     def test_digit_groups_restored(self):
-        self.check("1 250 m³ and 10 000 t", "1250 м³ і 10000 т", "1 250 м³ і 10 000 т")
+        self.check("1 234 m³ and 10 000 t", "1234 м³ і 10000 т", "1 234 м³ і 10 000 т")
 
-    def test_other_languages_and_empty(self):
-        self.check("17.6", "17.6", "17.6", "Esperanto")
+    def test_dates_codes_ips_untouched(self):
+        out = "від 14.03.2025, ДБН В.2.6-98:2009, IP 10.1.2.3, DN 300, C30/37, таблиця 4.2"
+        self.check("dated 14.03.2025, DBN V.2.6-98:2009, IP 10.1.2.3, DN 300, C30/37, Table 4.2",
+                   out, out)
+
+    def test_ambiguous_source_left_alone(self):
+        self.check("both 2.5 and 2,5", "обидва 2,5 і 2.5", "обидва 2,5 і 2.5")
+
+    def test_empty(self):
         self.assertEqual(pp.postprocess("x", "", "Ukrainian"), "")
         self.assertIsNone(pp.postprocess("x", None, "Ukrainian"))
 
@@ -65,14 +61,14 @@ def reply(content):
 
 class PipelineTests(unittest.TestCase):
     def test_unit_and_json_paths_postprocess(self):
-        with patch.object(server.req_lib, "post", return_value=reply("Тиск 17.6 МПа")):
+        with patch.object(server.req_lib, "post", return_value=reply("Тиск 17,6 МПа")):
             self.assertEqual(server._translate_unit("Pressure 17.6 MPa", "English", "Ukrainian",
-                                                    threading.Event()), "Тиск 17,6 МПа")
+                                                    threading.Event()), "Тиск 17.6 МПа")
         with patch.object(server.req_lib, "post",
-                          return_value=reply(json.dumps({"1": "1250 м³, 148.5 т"}))):
+                          return_value=reply(json.dumps({"1": "1250 м³, 148,5 т"}, ensure_ascii=False))):
             out = server._translate_json_segments({"1": "1 250 m³, 148.5 t"}, "Ukrainian",
                                                   threading.Event())
-        self.assertEqual(out, {"1": "1 250 м³, 148,5 т"})
+        self.assertEqual(out, {"1": "1 250 м³, 148.5 т"})
 
 
 if __name__ == "__main__":
