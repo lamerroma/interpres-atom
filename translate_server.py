@@ -4110,9 +4110,20 @@ def translate_html(req: TranslateHtmlRequest, request: Request):
 
                 yield log_event(f"[{ts()}] Markdown: {len(markdown_text)} chars")
 
-                # Stream translation of Markdown — model preserves ** ## - naturally
                 translated_md = ""
-                for token in _translate_unit_streaming(
+                if len([b for b in _PARA_SPLIT.split(markdown_text)[0::2] if b.strip()]) > 1:
+                    # Several paragraphs: translate as paragraph batches so the
+                    # blank lines between them survive (models tend to merge).
+                    translated_md = _translate_plain_text(
+                        markdown_text, req.lang_from, req.lang_to, stop_event) or ""
+                    if stop_event.is_set():
+                        final_status = "stopped"
+                        yield f"data: {json.dumps({'type': 'done'})}\n\n"
+                        return
+                    if translated_md:
+                        yield f"data: {json.dumps({'type': 'token', 'text': translated_md})}\n\n"
+                # One paragraph: stream it — model preserves ** ## - naturally
+                for token in [] if translated_md else _translate_unit_streaming(
                     markdown_text, req.lang_from, req.lang_to, stop_event
                 ):
                     if stop_event.is_set():
