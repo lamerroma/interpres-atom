@@ -10,6 +10,7 @@ Variants:
   current      "Translate to <Lang>:\n\n<text>"  (Interpres Atom text mode)
   official     official TranslateGemma prompt with language names and codes
   json_batch   current document mode: JSON object of segments in one request
+  current_gloss / json_gloss   the same with glossary terms found in the text
 
 Metrics per output: chrF (character n-gram F-score vs reference, 0-100),
 number preservation, terminology hits, extra-text flag, latency, tokens.
@@ -29,6 +30,9 @@ import sys
 import time
 
 import requests
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+import glossary as glossary_mod  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_SET = os.path.join(HERE, "..", "tests", "corpus", "testset_nuclear_en_uk.json")
@@ -51,6 +55,22 @@ def prompt_official(text, src, tgt):
         f"Produce only the {tgt} translation, without any additional explanations or "
         f"commentary. Please translate the following {src} text into {tgt}:\n\n\n{text}"
     )
+
+
+GLOSSARY = glossary_mod.Glossary(glossary_mod.load_dir(
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "glossaries")))
+
+
+def hint(text, src, tgt):
+    return glossary_mod.prompt_hint(GLOSSARY.find(text, src, tgt), tgt)
+
+
+def prompt_current_gloss(text, src, tgt):
+    return hint(text, src, tgt) + prompt_current(text, src, tgt)
+
+
+def prompt_json_gloss(batch, tgt):
+    return hint("\n".join(batch.values()), "auto", tgt) + prompt_json(batch, tgt)
 
 
 def prompt_json(batch, tgt):
@@ -163,7 +183,10 @@ def run(args):
         print(f"== {model}", file=sys.stderr)
         # warm-up so model loading time is not counted
         chat(args.ollama, model, "Translate to Ukrainian:\n\nHello.", args.temperature, args.timeout)
-        for variant, build in (("current", prompt_current), ("official", prompt_official)):
+        for variant, build in (("current", prompt_current), ("official", prompt_official),
+                               ("current_gloss", prompt_current_gloss)):
+            if args.variants and variant not in args.variants:
+                continue
             for it in items:
                 try:
                     hyp, meta = chat(args.ollama, model, build(it["src"], it["src_lang"], it["tgt_lang"]),
@@ -177,12 +200,15 @@ def run(args):
         groups = collections.defaultdict(list)
         for it in items:
             groups[(it["src_lang"], it["tgt_lang"])].append(it)
-        for (src, tgt), group in groups.items():
+        json_variants = [(v, b) for v, b in (("json_batch", prompt_json), ("json_gloss", prompt_json_gloss))
+                         if not args.variants or v in args.variants]
+        for (variant, build), ((src, tgt), group) in (
+                (vb, g) for vb in json_variants for g in groups.items()):
             for i in range(0, len(group), args.batch):
                 chunk = group[i:i + args.batch]
                 batch = {str(n + 1): it["src"] for n, it in enumerate(chunk)}
                 try:
-                    reply, meta = chat(args.ollama, model, prompt_json(batch, tgt),
+                    reply, meta = chat(args.ollama, model, build(batch, tgt),
                                        args.temperature, args.timeout)
                     parsed = parse_json_reply(reply)
                 except Exception as e:
@@ -191,10 +217,10 @@ def run(args):
                          for k, v in meta.items()}
                 for n, it in enumerate(chunk):
                     hyp = (parsed or {}).get(str(n + 1), "")
-                    row = score(it, hyp if isinstance(hyp, str) else "", share, "json_batch", model)
+                    row = score(it, hyp if isinstance(hyp, str) else "", share, variant, model)
                     row["json_valid"] = parsed is not None
                     results.append(row)
-                print(f"  json     {src}->{tgt} batch {i // args.batch + 1} "
+                print(f"  {variant} {src}->{tgt} batch {i // args.batch + 1} "
                       f"valid={parsed is not None} {meta['seconds']}s", file=sys.stderr)
     return results
 
@@ -261,6 +287,8 @@ def main(argv=None):
     ap.add_argument("--temperature", type=float, default=0.1)
     ap.add_argument("--timeout", type=int, default=300)
     ap.add_argument("--batch", type=int, default=8, help="segments per JSON request")
+    ap.add_argument("--variants", nargs="*", default=[],
+                    help="only these variants (default: all)")
     ap.add_argument("--limit", type=int, default=0, help="only the first N items (smoke test)")
     args = ap.parse_args(argv)
     args.ollama = args.ollama.rstrip("/")
