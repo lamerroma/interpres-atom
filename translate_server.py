@@ -70,6 +70,7 @@ from session_store import (
     new_owner_token, valid_owner_token,
 )
 import glossary as glossary_mod
+import postprocess
 from llm_scheduler import KIND_FILE, KIND_TEXT, LLMScheduler, SchedulerStopped
 
 logging.basicConfig(level=logging.INFO,
@@ -995,7 +996,7 @@ def _translate_unit(text: str, lang_from: str, lang_to: str,
                 last_error = "Ollama повернула порожню відповідь"
                 log.warning(f"{last_error} (attempt {attempt + 1}/{attempts})")
                 continue
-            return translated
+            return postprocess.postprocess(text, translated, target)
         except req_lib.exceptions.Timeout:
             last_error = f"тайм-аут Ollama після {CFG['llm_timeout']} с"
             log.warning(f"{last_error} (attempt {attempt + 1}/{attempts})")
@@ -1228,7 +1229,9 @@ def _translate_json_segments(batch: dict, lang_to: str,
                     f"(attempt {attempt + 1})"
                 )
                 continue
-            return result
+            return {k: (postprocess.postprocess(batch[k], v, lang_to, markdown=keep_markdown)
+                        if k in batch else v)
+                    for k, v in result.items()}
 
         except Exception as e:
             log.warning(f"_translate_json_segments attempt {attempt+1} failed: {e}")
@@ -1240,7 +1243,6 @@ def _translate_json_segments(batch: dict, lang_to: str,
 
 
 _PARA_SPLIT = re.compile(r"(\n[ \t]*\n\s*)")
-_ADDED_EMPHASIS = re.compile(r"(?<![*\w])\*{1,2}([^*\n]+?)\*{1,2}(?![*\w])")
 
 
 def _translate_plain_text(text: str, lang_from: str, lang_to: str,
@@ -1292,10 +1294,9 @@ def _translate_plain_text(text: str, lang_from: str, lang_to: str,
             return None
         for n, i in enumerate(batch_ids):
             translated = result[str(n + 1)].strip()
-            if markdown and "*" not in paragraphs[i]:
-                # Models like to italicise glossary terms; drop emphasis that
-                # the source paragraph did not have.
-                translated = _ADDED_EMPHASIS.sub(r"\1", translated)
+            if markdown:
+                # Models italicise glossary terms and turn bold into italic.
+                translated = postprocess.fix_emphasis(paragraphs[i], translated)
             out[i] = translated
 
     pieces = []
@@ -4373,6 +4374,8 @@ def translate_html(req: TranslateHtmlRequest, request: Request):
                     translated_md += token
                     yield f"data: {json.dumps({'type': 'token', 'text': token})}\n\n"
 
+                translated_md = postprocess.postprocess(
+                    markdown_text, translated_md, req.lang_to, markdown=True)
                 if not translated_md:
                     final_status = "error"
                     yield f"data: {json.dumps({'type': 'error', 'text': 'Ollama не повернув результат'})}\n\n"

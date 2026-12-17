@@ -44,7 +44,7 @@ reactor building,реакторне відділення,nuclear,
 auxiliary building,допоміжний корпус,nuclear,
 diesel generator,дизель-генератор,nuclear,
 emergency diesel generator,резервна дизель-генераторна станція,nuclear,РДЕС
-isolation valve,відсічна арматура,nuclear,
+isolation valve,відсічна арматура,nuclear,збірний іменник в однині: «відсічна арматура закривається»
 safety valve,запобіжний клапан,nuclear,
 check valve,зворотний клапан,nuclear,
 setpoint,уставка,nuclear,

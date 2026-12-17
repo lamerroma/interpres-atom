@@ -218,8 +218,10 @@ def prompt_hint(matches, lang_to: str) -> str:
         return ""
     lines = [f"Use this terminology in the {lang_to} translation "
              "(inflect the terms to fit the grammar of each sentence):"]
-    for source, target, _note in matches:
-        lines.append(f"- {source} = {target}")
+    for source, target, note in matches:
+        # notes describe the Ukrainian term, so they only help EN -> UK
+        show_note = note and _lang(lang_to) == "uk"
+        lines.append(f"- {source} = {target}" + (f" ({note})" if show_note else ""))
     return "\n".join(lines) + "\n\n"
 
 
