@@ -103,13 +103,15 @@ class AdminGlossaryTests(unittest.TestCase):
         self.path = os.path.join(self.dir.name, "glossary_custom.csv")
         self.p = patch.object(server, "GLOSSARY_CUSTOM", self.path)
         self.p.start()
+        self.pw = patch.object(server, "ADMIN_ENV_PASSWORD", "glossary-test-pass")
+        self.pw.start()
         server.reload_glossary()
         auth = base64.b64encode(
-            f"{server.CFG.get('auth_user', 'admin')}:{server.CFG.get('auth_pass', 'translate')}".encode()
-        ).decode()
+            f"{server.CFG.get('auth_user', 'admin')}:glossary-test-pass".encode()).decode()
         self.client = TestClient(server.app, headers={"Authorization": f"Basic {auth}"})
 
     def tearDown(self):
+        self.pw.stop()
         self.p.stop()
         server.reload_glossary()
         self.dir.cleanup()
@@ -118,7 +120,7 @@ class AdminGlossaryTests(unittest.TestCase):
         return self.client.post("/admin/glossary", files={"file": (name, data)}, data={"mode": mode})
 
     def test_requires_auth(self):
-        self.assertEqual(TestClient(server.app).get("/admin/glossary").status_code, 401)
+        self.assertIn(TestClient(server.app).get("/admin/glossary").status_code, (401, 503))
 
     def test_upload_overrides_builtin_and_merges(self):
         r = self.upload("g.csv", "en,uk\ncoolant,охолоджувач-тест\n".encode())

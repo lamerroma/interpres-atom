@@ -1,133 +1,78 @@
-# Розгортання Interpres-Atom як системного сервісу
+# Розгортання Interpres Atom (systemd, без Docker)
 
-## Вимоги
+Перевірено на Debian 13 у контейнері Proxmox LXC. Ollama працює на окремому сервері з GPU.
 
-- Ubuntu 22.04+
-- Python 3.10+
-- Ollama встановлена і запущена (`ollama serve`)
-
----
-
-## Встановлення
-
-### 1. Клонування репозиторію
+## 1. Встановлення
 
 ```bash
-sudo git clone https://github.com/lamerroma/localai-translator.git /opt/interpres-atom
-```
-
-### 2. Системний користувач
-
-```bash
-sudo useradd --system --no-create-home --shell /usr/sbin/nologin interpres
-```
-
-### 3. Віртуальне середовище та залежності
-
-```bash
+apt install -y git python3 python3-venv
+useradd --system --home-dir /opt/interpres-atom --shell /usr/sbin/nologin interpres
+git clone https://github.com/lamerroma/interpres-atom.git /opt/interpres-atom
 cd /opt/interpres-atom
-sudo python3 -m venv .venv
-sudo .venv/bin/pip install -r requirements.txt
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+chown -R interpres:interpres /opt/interpres-atom
 ```
 
-### 4. Права доступу
+## 2. Пароль адмін-панелі
 
-```bash
-sudo chown -R interpres:interpres /opt/interpres-atom
-```
-
-### 5. Systemd сервіс
-
-```bash
-sudo nano /etc/systemd/system/interpres-atom.service
-```
-
-Вміст файлу:
-
-```ini
-[Unit]
-Description=Interpres-Atom Translation Server
-After=network.target ollama.service
-
-[Service]
-Type=simple
-User=interpres
-WorkingDirectory=/opt/interpres-atom
-ExecStart=/opt/interpres-atom/.venv/bin/python translate_server.py
-Restart=on-failure
-RestartSec=5
-
-[Install]
-WantedBy=multi-user.target
-```
-
-### 6. Запуск
-
-```bash
-sudo systemctl daemon-reload
-sudo systemctl enable interpres-atom
-sudo systemctl start interpres-atom
-sudo systemctl status interpres-atom
-```
-
-Сервіс доступний на `http://<IP-сервера>:7860`
-
----
-
-## Керування сервісом
-
-| Дія | Команда |
-|-----|---------|
-| Запустити | `sudo systemctl start interpres-atom` |
-| Зупинити | `sudo systemctl stop interpres-atom` |
-| Перезапустити | `sudo systemctl restart interpres-atom` |
-| Статус | `sudo systemctl status interpres-atom` |
-| Логи (live) | `journalctl -u interpres-atom -f` |
-| Логи (останні 100 рядків) | `journalctl -u interpres-atom -n 100` |
-
----
-
-## Оновлення
-
-```bash
-cd /opt/interpres-atom
-sudo git pull
-sudo systemctl restart interpres-atom
-```
-
-Якщо з'явились нові залежності:
-
-```bash
-sudo /opt/interpres-atom/.venv/bin/pip install -r requirements.txt
-sudo systemctl restart interpres-atom
-```
-
----
-
-## Конфігурація
-
-Налаштування зберігаються у `translator_config.json` (створюється автоматично при першому запуску).  
-Змінити параметри можна через веб-інтерфейс: `http://<IP>:7860/admin`
-
-### Пароль адмін-панелі
-
-Стандартного пароля немає: доки пароль не задано, `/admin` повертає 503 з інструкцією.
-Задайте пароль (зберігається як scrypt-хеш у `translator_config.json`, файл отримує права 600):
+Стандартного пароля немає: доки його не задано, `/admin` повертає 503.
 
 ```bash
 cd /opt/interpres-atom
 runuser -u interpres -- .venv/bin/python translate_server.py --set-admin-password
-sudo systemctl restart interpres-atom
 ```
 
-Або задайте `Environment=INTERPRES_ADMIN_PASSWORD=...` у systemd-сервісі (має пріоритет над хешем).
-Логін: `admin` (поле `auth_user` у конфігу). Після 10 невдалих спроб за 5 хв IP блокується на 5 хв.
+Пароль зберігається як scrypt-хеш у `translator_config.json` (права 600). Альтернатива — `INTERPRES_ADMIN_PASSWORD` у сервісі (має пріоритет). Після 10 невдалих спроб за 5 хв IP блокується на 5 хв. У мінімальному LXC немає `sudo`, тому використовуйте `runuser`.
 
----
+## 3. Сервіс
 
-## Порти
+```bash
+cp deploy/interpres-atom.service /etc/systemd/system/
+# за потреби змініть порт: Environment=INTERPRES_PORT=7860
+systemctl daemon-reload
+systemctl enable --now interpres-atom
+systemctl status interpres-atom
+```
 
-| Сервіс | Порт |
-|--------|------|
-| Interpres-Atom | 7860 |
-| Ollama | 11434 |
+Далі відкрийте `http://<сервер>:7860/admin` → «Налаштування» і вкажіть адресу Ollama (`http://<ollama-сервер>:11434/v1`) та модель.
+
+Перевірка: `curl http://<сервер>:7860/health` (жива) і `curl "http://<сервер>:7860/health?deep=1"` (плюс доступність Ollama; 503, якщо Ollama недоступна).
+
+## 4. Оновлення
+
+```bash
+cd /opt/interpres-atom
+runuser -u interpres -- git pull
+.venv/bin/pip install -r requirements.txt   # якщо змінились залежності
+systemctl restart interpres-atom
+```
+
+`translator_config.json` не відстежується git (шаблон — `translator_config.example.json`). Якщо `git pull` скаржиться на локальні зміни в `translator_config.json` під час переходу на цю версію: `cp translator_config.json /root/config.bak && git checkout -- translator_config.json && git pull && cp /root/config.bak translator_config.json`.
+
+## Змінні середовища
+
+| Змінна | Типово | Призначення |
+|---|---|---|
+| `INTERPRES_HOST` / `INTERPRES_PORT` | `0.0.0.0` / `7860` | Адреса і порт вебсервера |
+| `INTERPRES_ADMIN_PASSWORD` | — | Пароль адмін-панелі (замість хешу в конфігу) |
+| `INTERPRES_CONFIG_FILE` | `translator_config.json` | Шлях до конфігу |
+| `INTERPRES_STATS_DB` | `stats.db` | База технічної статистики (без вмісту й імен файлів) |
+| `INTERPRES_RESULT_TTL` | `900` | Скільки секунд результат перекладу живе в RAM |
+| `INTERPRES_LLM_SLOTS` | `1` | Одночасних запитів до моделі (GPU) |
+| `INTERPRES_MAX_JOBS_PER_USER` | `3` | Активних перекладів на один браузер |
+| `INTERPRES_MAX_JOBS` | `50` | Активних перекладів на весь сервер |
+| `INTERPRES_GLOSSARY` | `1` | `0` вимикає глосарій |
+| `INTERPRES_ANNOUNCEMENT_FILE` | `announcement.json` | Файл оголошення для користувачів |
+
+## Керування
+
+| Дія | Команда |
+|---|---|
+| Перезапуск | `systemctl restart interpres-atom` |
+| Журнал | `journalctl -u interpres-atom -f` |
+| Тести на сервері | `cd /opt/interpres-atom && .venv/bin/python -m pytest tests` |
+
+## Конфіденційність
+
+Документи обробляються в RAM і на диск не записуються; результат видаляється після завантаження/закриття сторінки або через `INTERPRES_RESULT_TTL`. На диску зберігаються лише конфіг, технічна статистика (без імен файлів і вмісту), оголошення і власний глосарій. Рекомендовано вимкнути swap у контейнері та не робити знімків/резервних копій із вмістом `/tmp`.

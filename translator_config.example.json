@@ -1,0 +1,7 @@
+{
+  "base_url": "http://127.0.0.1:11434/v1",
+  "model": "rinex20/translategemma3:12b",
+  "max_tokens": 2048,
+  "llm_timeout": 180,
+  "chunk_size": 3000
+}
