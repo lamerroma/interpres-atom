@@ -66,7 +66,7 @@ from admin_auth import (
 )
 from announcement import AnnouncementStore, AnnouncementUpdate
 from session_store import (
-    OWNER_COOKIE, ActiveJobs, JobLimitError, ResultStore,
+    OWNER_COOKIE, ActiveJobs, Job, JobLimitError, ResultStore,
     new_owner_token, valid_owner_token,
 )
 import glossary as glossary_mod
@@ -106,7 +106,7 @@ ANNOUNCEMENT = AnnouncementStore(ANNOUNCEMENT_FILE)
 
 HOST = os.environ.get("INTERPRES_HOST", "0.0.0.0")
 PORT = int(os.environ.get("INTERPRES_PORT", "7860"))
-APP_VERSION = "1.23.0"
+APP_VERSION = "1.23.1"
 
 LANG_NAMES_UK = {
     "Arabic":     "Арабська",
@@ -1307,6 +1307,16 @@ def _translate_plain_text(text: str, lang_from: str, lang_to: str,
     return "".join(pieces)
 
 
+def _begin_file_progress(stop_event, total, unit):
+    if isinstance(stop_event, Job):
+        stop_event.begin_progress(total, unit)
+
+
+def _advance_file_progress(stop_event, count=1):
+    if isinstance(stop_event, Job) and not stop_event.is_set():
+        stop_event.advance_progress(count)
+
+
 def translate_docx_bytes(content, base_name, lang_from, lang_to, stop_event):
     """Generator. Yields ('log'|'progress'|'error'|'stopped'|'done', ...)."""
     try:
@@ -1340,6 +1350,7 @@ def translate_docx_bytes(content, base_name, lang_from, lang_to, stop_event):
                f"(максимум {max_chars})")
         return
 
+    _begin_file_progress(stop_event, total_segs, "segments")
     yield ("meta", {"chars": total_chars, "pages": None})
 
     target_lang = lang_to if lang_to else "Ukrainian"
@@ -1352,11 +1363,9 @@ def translate_docx_bytes(content, base_name, lang_from, lang_to, stop_event):
     yield ("log", f"DOCX: ~{n_batches} запитів до моделі (режим: {insert_mode})")
 
     token_stats = {"tok_in": 0, "tok_out": 0}
-    batch_counter = [0]
-
     def translate_batch_with_progress(batch, lang, stop_ev):
         result = _translate_json_segments(batch, lang, stop_ev, token_stats=token_stats)
-        batch_counter[0] += 1
+        _advance_file_progress(stop_ev, len(batch))
         return result
 
     try:
@@ -1453,6 +1462,7 @@ def translate_pdf_bytes(content, base_name, lang_from, lang_to, stop_event):
                f"(максимум {max_pages})")
         return
 
+    _begin_file_progress(stop_event, total_pages, "pages")
     yield ("meta", {"chars": None, "pages": total_pages})
 
     for page_num in range(total_pages):
@@ -1482,6 +1492,7 @@ def translate_pdf_bytes(content, base_name, lang_from, lang_to, stop_event):
 
         pct = round((page_num + 1) / total_pages * 100)
         if not items:
+            _advance_file_progress(stop_event)
             yield ("progress", f"Сторінка {page_num + 1}/{total_pages}", pct)
             continue
 
@@ -1532,6 +1543,7 @@ def translate_pdf_bytes(content, base_name, lang_from, lang_to, stop_event):
                     **font_kwargs,
                 )
 
+        _advance_file_progress(stop_event)
         yield ("progress", f"Сторінка {page_num + 1}/{total_pages}", pct)
 
     out = io.BytesIO()
@@ -1565,6 +1577,7 @@ def translate_txt_bytes(content, base_name, lang_from, lang_to, stop_event):
     paragraphs = text.replace("\r\n", "\n").split("\n\n")
     total = len(paragraphs)
     yield ("log", f"TXT: {total} абзаців, {len(text)} символів")
+    _begin_file_progress(stop_event, total, "paragraphs")
     yield ("meta", {"chars": len(text), "pages": None})
 
     translated_parts = []
@@ -1575,6 +1588,7 @@ def translate_txt_bytes(content, base_name, lang_from, lang_to, stop_event):
 
         if not para.strip():
             translated_parts.append(para)
+            _advance_file_progress(stop_event)
             continue
 
         try:
@@ -1588,6 +1602,7 @@ def translate_txt_bytes(content, base_name, lang_from, lang_to, stop_event):
             return
 
         translated_parts.append(result)
+        _advance_file_progress(stop_event)
         yield ("progress", f"Абзац {i}/{total}", round(i / total * 100))
 
     final = "\n\n".join(translated_parts)
@@ -1628,6 +1643,7 @@ def translate_pptx_bytes(content, base_name, lang_from, lang_to, stop_event):
                f"(максимум {max_chars})")
         return
 
+    _begin_file_progress(stop_event, total_segs, "segments")
     yield ("meta", {"chars": total_chars, "pages": None})
 
     target_lang = lang_to if lang_to else "Ukrainian"
@@ -1640,7 +1656,9 @@ def translate_pptx_bytes(content, base_name, lang_from, lang_to, stop_event):
     token_stats = {"tok_in": 0, "tok_out": 0}
 
     def translate_batch_with_progress(batch, lang, stop_ev):
-        return _translate_json_segments(batch, lang, stop_ev, token_stats=token_stats)
+        result = _translate_json_segments(batch, lang, stop_ev, token_stats=token_stats)
+        _advance_file_progress(stop_ev, len(batch))
+        return result
 
     try:
         translated_bytes = translate_pptx(
@@ -1702,6 +1720,7 @@ def translate_xlsx_bytes(content, base_name, lang_from, lang_to, stop_event):
                f"(максимум {max_chars})")
         return
 
+    _begin_file_progress(stop_event, total_segs, "segments")
     yield ("meta", {"chars": total_chars, "pages": None})
 
     target_lang = lang_to if lang_to else "Ukrainian"
@@ -1714,7 +1733,9 @@ def translate_xlsx_bytes(content, base_name, lang_from, lang_to, stop_event):
     token_stats = {"tok_in": 0, "tok_out": 0}
 
     def translate_batch_with_progress(batch, lang, stop_ev):
-        return _translate_json_segments(batch, lang, stop_ev, token_stats=token_stats)
+        result = _translate_json_segments(batch, lang, stop_ev, token_stats=token_stats)
+        _advance_file_progress(stop_ev, len(batch))
+        return result
 
     try:
         translated_bytes = translate_xlsx(
@@ -1851,7 +1872,7 @@ USER_HTML = r"""<!DOCTYPE html>
     word-break: break-word; overflow-wrap: break-word;
   }
   .rich-editor:focus { border-color: var(--primary); box-shadow: 0 0 0 3px var(--primary-light); }
-  .rich-editor[contenteditable=true]:empty:before {
+  .rich-editor[contenteditable]:empty:before {
     content: attr(data-placeholder); color: #aaa; pointer-events: none;
   }
   .rich-editor b, .rich-editor strong { font-weight: bold; }
@@ -1932,6 +1953,12 @@ USER_HTML = r"""<!DOCTYPE html>
   .file-progress-bar { height: 4px; background: var(--border); border-radius: 2px; overflow: hidden; }
   .file-progress-fill { height: 100%; background: var(--primary); border-radius: 2px;
     transition: width 0.3s; width: 0%; }
+  .file-progress-timing { font-size: 0.78rem; color: var(--muted); margin-top: 4px; }
+  .rich-editor { white-space: pre-wrap; }
+  .server-load { font-size: 0.82rem; color: var(--muted); margin-top: 6px; }
+  .server-load.free { color: #16803c; }
+  .server-load.busy { color: #b7791f; }
+  .server-load.offline { color: #dc2626; }
   .file-progress-label { font-size: 0.78rem; color: var(--muted); margin-top: 4px; }
 
   .file-stats { display: none; margin-top: 12px; }
@@ -2190,6 +2217,7 @@ USER_HTML = r"""<!DOCTYPE html>
         <span id="conn-text">Перевірка...</span>
         <span id="model-name" style="display:none;">· використовується мовна модель <strong id="model-name-val"></strong></span>
       </div>
+      <div id="server-load" class="server-load" aria-live="polite">Перевіряємо навантаження сервера...</div>
     </div>
   </div>
 
@@ -2203,7 +2231,7 @@ USER_HTML = r"""<!DOCTYPE html>
       <div class="split-layout">
         <div class="split-panel">
           <div class="panel-label">Оригінал</div>
-          <div id="input" class="rich-editor" contenteditable="true" spellcheck="false"
+          <div id="input" class="rich-editor" contenteditable="plaintext-only" spellcheck="false"
                data-gramm="false" data-placeholder="Введіть текст для перекладу..."></div>
           <div id="char-counter" style="font-size:0.78rem;color:var(--muted);text-align:right;margin-top:4px;min-height:1.2em;line-height:1.2;"></div>
           <div class="actions">
@@ -2250,7 +2278,8 @@ USER_HTML = r"""<!DOCTYPE html>
       <!-- Progress bar -->
       <div class="file-progress-wrap" id="file-progress-wrap">
         <div class="file-progress-bar"><div class="file-progress-fill" id="file-progress-fill"></div></div>
-        <div class="file-progress-label" id="file-progress-label"></div>
+        <div class="file-progress-label" id="file-progress-label" aria-live="polite"></div>
+        <div class="file-progress-timing" id="file-progress-timing" aria-live="polite"></div>
       </div>
 
       <!-- Log box -->
@@ -2349,8 +2378,13 @@ let _textTokens = '';
 
 async function doTranslate() {
   const inputEl = document.getElementById('input');
-  const html = inputEl.innerHTML.trim();
-  const text = inputEl.textContent.trim();
+  if (_textController) return;
+  const text = inputEl.innerText.trim();
+  // Only send plain text, even if a browser allowed rich content.
+  const escape = document.createElement('div');
+  escape.textContent = text;
+  const html = '<p>' + escape.innerHTML.replace(/\n[ \t]*\n/g, '</p><p>').replace(/\n/g, '<br>') + '</p>';
+
   if (!text) { setStatus('text-status', 'Введіть текст', 'error'); return; }
 
   setWorking('text', true);
@@ -2426,6 +2460,7 @@ document.getElementById('input').addEventListener('keydown', function(e) {
 function clearInput() {
   const el = document.getElementById('input');
   el.innerHTML = '';
+  updateCharCounter();
   el.focus();
   const result = document.getElementById('result');
   result.innerHTML = '<div class="result-placeholder">Переклад з\'явиться тут...</div>';
@@ -2466,6 +2501,7 @@ function dzClick() {
 }
 
 function fileSelected(f) {
+  if (_fileController) return;
   const maxUploadMb = _cfg ? (_cfg.max_upload_mb ?? 50) : 50;
   if (f && f.size > maxUploadMb * 1024 * 1024) {
     _selectedFile = null;
@@ -2491,6 +2527,7 @@ function fileSelected(f) {
 
 function clearFile(e) {
   e.stopPropagation();
+  if (_fileController) return;
   _selectedFile = null;
   document.getElementById('file-input').value = '';
   fileSelected(null);
@@ -2508,6 +2545,7 @@ function fileResetResult() {
   document.getElementById('file-progress-wrap').classList.remove('visible');
   document.getElementById('file-stats').classList.remove('visible');
   setProgress(0, '');
+  document.getElementById('file-progress-timing').textContent = '';
 }
 
 function fileLog(msg, cls) {
@@ -2524,6 +2562,46 @@ function setProgress(pct, label) {
   document.getElementById('file-progress-fill').style.width = pct + '%';
   document.getElementById('file-progress-label').textContent = label;
 }
+
+function durationLabel(seconds) {
+  const s = Math.max(0, Math.round(seconds));
+  return s >= 60 ? Math.floor(s / 60) + ' хв ' + (s % 60) + ' с' : s + ' с';
+}
+
+let _progressTimer = null;
+let _progressPollBusy = false;
+let _progressPct = 0;
+let _progressFinished = false;
+
+function stopProgressPolling() {
+  clearInterval(_progressTimer);
+  _progressTimer = null;
+}
+
+async function pollFileProgress() {
+  const id = _fileRequestId;
+  if (!id || _progressFinished || _progressPollBusy) return;
+  _progressPollBusy = true;
+  try {
+    const resp = await fetch('/jobs/' + encodeURIComponent(id) + '/progress', {cache: 'no-store'});
+    if (!resp.ok) return;
+    const d = await resp.json();
+    if (id !== _fileRequestId || _progressFinished) return;
+    _progressPct = Math.max(_progressPct, d.pct || 0);
+    const units = {segments: 'Сегменти', pages: 'Сторінки', paragraphs: 'Абзаци'};
+    let label = d.total ? (units[d.unit] || 'Оброблено') + ': ' + d.completed + '/' + d.total + ' · ' + _progressPct + '%' : 'Аналіз документа...';
+    if (d.state === 'waiting') label += ' · Черга: попереду ' + d.ahead + ' запитів';
+    else if (d.total && d.completed >= d.total) label = 'Формування документа...';
+    else if (d.state === 'running') label += ' · Переклад';
+    setProgress(_progressPct, label);
+    const eta = d.eta_seconds == null ? 'Розраховуємо...' : '≈ ' + durationLabel(d.eta_seconds);
+    document.getElementById('file-progress-timing').textContent = 'Минуло: ' + durationLabel((Date.now() - _fileStartTime) / 1000)
+      + (d.total && d.completed >= d.total ? '' : ' · Залишилось: ' + eta);
+  } catch (_) {
+    // The streaming request remains authoritative if a poll fails.
+  } finally { _progressPollBusy = false; }
+}
+
 
 function showStats(data) {
   const el = document.getElementById('file-stats');
@@ -2550,6 +2628,7 @@ dropZone.addEventListener('drop', e => {
 });
 
 async function doTranslateFile() {
+  if (_fileController) return;
   if (!_selectedFile) { fileLog('Оберіть файл', 'log-error'); return; }
 
   setWorking('file', true);
@@ -2557,6 +2636,11 @@ async function doTranslateFile() {
   document.getElementById('file-progress-wrap').classList.add('visible');
   _fileController = new AbortController();
   _fileStartTime = Date.now();
+  _progressPct = 0;
+  _progressFinished = false;
+  stopProgressPolling();
+  setProgress(0, 'Завантаження та аналіз документа...');
+  document.getElementById('file-progress-timing').textContent = 'Залишилось: розраховуємо...';
 
   const fd = new FormData();
   fd.append('file', _selectedFile, _selectedFile.name);
@@ -2584,6 +2668,8 @@ async function doTranslateFile() {
 
         if (evt.type === 'id') {
           _fileRequestId = evt.text;
+          pollFileProgress();
+          _progressTimer = setInterval(pollFileProgress, 1000);
           const tid = document.getElementById('file-task-id');
           document.getElementById('file-task-id-val').textContent = evt.text.slice(0, 8);
           tid.classList.add('visible');
@@ -2599,7 +2685,8 @@ async function doTranslateFile() {
           if (batchM) statsAccum.batches = parseInt(batchM[1]);
         }
         else if (evt.type === 'progress') {
-          setProgress(evt.pct || 0, evt.text);
+          _progressPct = Math.max(_progressPct, Math.min(99, evt.pct || 0));
+          setProgress(_progressPct, evt.text + ' · ' + _progressPct + '%');
         }
         else if (evt.type === 'stats') {
           statsAccum.tok_in = (evt.tok_in || 0);
@@ -2608,7 +2695,10 @@ async function doTranslateFile() {
         else if (evt.type === 'download') {
           const elapsed = (Date.now() - _fileStartTime) / 1000;
           fileLog('Переклад завершено! Тривалість ' + elapsed.toFixed(2) + ' сек.', 'log-done');
-          setProgress(100, '');
+          _progressFinished = true;
+          stopProgressPolling();
+          setProgress(100, 'Завершено · 100%');
+          document.getElementById('file-progress-timing').textContent = 'Тривалість: ' + durationLabel(elapsed);
           showStats({ ...statsAccum, elapsed });
           const link = document.getElementById('download-link');
           if (evt.result_id) _myResultIds.push(evt.result_id);
@@ -2623,12 +2713,20 @@ async function doTranslateFile() {
         }
         else if (evt.type === 'error') {
           fileLog('Помилка: ' + (evt.text || 'невідома'), 'log-error');
-          setProgress(0, '');
+          _progressFinished = true;
+          stopProgressPolling();
+          setProgress(0, 'Помилка перекладу');
+          document.getElementById('file-progress-timing').textContent = '';
         }
       }
     }
   } catch (e) {
     if (e.name !== 'AbortError') fileLog('Помилка з\'єднання: ' + e.message, 'log-error');
+  }
+  stopProgressPolling();
+  if (!_progressFinished) {
+    setProgress(_progressPct, 'Переклад перервано');
+    document.getElementById('file-progress-timing').textContent = '';
   }
   setWorking('file', false);
   _fileController = null;
@@ -2663,16 +2761,20 @@ document.getElementById('preview-modal').addEventListener('click', e => {
 });
 
 async function doFileStop() {
-  if (_fileController) { _fileController.abort(); _fileController = null; }
+  _progressFinished = true;
+  stopProgressPolling();
+  setProgress(_progressPct, 'Зупинено');
+  document.getElementById('file-progress-timing').textContent = '';
+  if (_fileController) { _fileController.abort(); }
   if (_fileRequestId) {
     await fetch('/stop/' + _fileRequestId, {method: 'POST'}).catch(() => {});
     _fileRequestId = null;
   }
   fileLog('Зупинено користувачем');
-  setWorking('file', false);
 }
 
 // ── Models & connection status ─────────────────────────────────────────
+let _ollamaConnected = null;
 async function loadModels() {
   const dot      = document.getElementById('conn-dot');
   const txt      = document.getElementById('conn-text');
@@ -2682,16 +2784,19 @@ async function loadModels() {
     const r    = await fetch('/models');
     const data = await r.json();
     if (data.ok && data.models.length > 0) {
+      _ollamaConnected = true;
       dot.className = 'conn-dot ok';
       txt.textContent = 'Ollama підключена';
       modelVal.textContent = data.current || '—';
       modelRow.style.display = '';
     } else {
+      _ollamaConnected = false;
       dot.className = 'conn-dot err';
       txt.textContent = 'Ollama недоступна';
       modelRow.style.display = 'none';
     }
   } catch (e) {
+    _ollamaConnected = false;
     dot.className = 'conn-dot err';
     txt.textContent = "Помилка з'єднання";
     modelRow.style.display = 'none';
@@ -2700,6 +2805,30 @@ async function loadModels() {
 
 
 setInterval(loadModels, 30000);
+
+let _loadPolling = false;
+async function loadServerStatus() {
+  if (_loadPolling) return;
+  _loadPolling = true;
+  const el = document.getElementById('server-load');
+  try {
+    const resp = await fetch('/health', {cache: 'no-store', signal: AbortSignal.timeout(5000)});
+    const d = await resp.json();
+    if (!resp.ok || _ollamaConnected === false) throw new Error('degraded');
+    if (_ollamaConnected === null) return;
+    const waiting = d.llm_waiting || 0;
+    const active = d.active_jobs || 0;
+    const busy = d.llm_busy || 0;
+    const label = waiting > 0 ? 'Сервер зайнятий' : active || busy ? 'Сервер працює' : 'Сервер вільний';
+    el.className = 'server-load ' + (active || busy || waiting ? 'busy' : 'free');
+    el.textContent = label + ' · активні завдання: ' + active + ' · запити в черзі: ' + waiting;
+  } catch (_) {
+    el.className = 'server-load offline';
+    el.textContent = 'Сервер або Ollama недоступні · перевіримо знову';
+  } finally { _loadPolling = false; }
+}
+loadServerStatus();
+setInterval(loadServerStatus, 5000);
 
 // ── Init ──────────────────────────────────────────────────────────────
 // ── Online presence ───────────────────────────────────────────────────────
@@ -2757,7 +2886,7 @@ function updateCharCounter() {
   const el = document.getElementById('char-counter');
   const inputEl = document.getElementById('input');
   if (!el || !inputEl) return;
-  const len = inputEl.textContent.length;
+  const len = inputEl.innerText.length;
   if (len === 0) { el.textContent = ''; return; }
   const max = _cfg ? (_cfg.max_chars ?? 30000) : 30000;
   const pct = len / max;
@@ -2774,7 +2903,22 @@ function updateCharCounter() {
   el.textContent = len.toLocaleString('uk-UA') + ' / ' + max.toLocaleString('uk-UA') + ' симв.';
 }
 
-document.getElementById('input').addEventListener('input', updateCharCounter);
+const quickInput = document.getElementById('input');
+quickInput.addEventListener('input', updateCharCounter);
+// Explicit fallback for browsers without plaintext-only editing.
+quickInput.addEventListener('paste', e => {
+  e.preventDefault();
+  const text = e.clipboardData ? e.clipboardData.getData('text/plain') : '';
+  if (text) document.execCommand('insertText', false, text);
+  updateCharCounter();
+});
+quickInput.addEventListener('drop', e => {
+  e.preventDefault();
+  const text = e.dataTransfer ? e.dataTransfer.getData('text/plain') : '';
+  if (text) { quickInput.focus(); document.execCommand('insertText', false, text); }
+  updateCharCounter();
+});
+
 
 // ── Announcement banner ──────────────────────────────────────────────────────
 const ANNOUNCE_ICONS = { info: 'ℹ', warning: '⚠', critical: '⛔' };
@@ -2833,9 +2977,6 @@ document.addEventListener('visibilitychange', () => {
 initLangs();
 loadModels();
 loadAppConfig();
-document.getElementById('input').addEventListener('keydown', e => {
-  if (e.ctrlKey && e.key === 'Enter') doTranslate();
-});
 </script>
 </body>
 </html>""".replace("__APP_VERSION__", APP_VERSION)
@@ -4097,8 +4238,10 @@ def health(deep: bool = False):
 
     Unauthenticated, so it reveals no addresses, model names or user data.
     """
+    slots = _llm.stats()
     body = {"status": "ok", "version": APP_VERSION,
-            "active_jobs": len(_active), "llm_waiting": _llm.stats()["waiting"]}
+            "active_jobs": len(_active), "llm_waiting": slots["waiting"],
+            "llm_busy": slots["busy"], "llm_slots": slots["slots"]}
     if not deep:
         return JSONResponse(body, headers={"Cache-Control": "no-store"})
     try:
@@ -4173,6 +4316,19 @@ def post_config(data: ConfigUpdate):
     except Exception as e:
         return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
     return JSONResponse({"ok": True})
+
+
+@app.get("/jobs/{request_id}/progress")
+def job_progress(request_id: str, request: Request):
+    job = _active.get(request_id, _owner(request))
+    headers = {"Cache-Control": "no-store"}
+    if job is None:
+        return JSONResponse({"error": "not found"}, status_code=404, headers=headers)
+    data = job.progress()
+    data.update(_llm.job_state(job))
+    if job.is_set():
+        data["state"] = "stopped"
+    return JSONResponse(data, headers=headers)
 
 
 @app.post("/stop/{request_id}")
@@ -4498,7 +4654,7 @@ async def translate_file_endpoint(
                     elif kind == "meta":
                         meta.update(event[1])
                     elif kind == "progress":
-                        yield f"data: {json.dumps({'type': 'progress', 'text': event[1], 'pct': event[2]})}\n\n"
+                        yield f"data: {json.dumps({'type': 'progress', 'text': event[1], 'pct': min(99, event[2])})}\n\n"
                     elif kind == "stats":
                         yield f"data: {json.dumps({'type': 'stats', 'tok_in': event[1], 'tok_out': event[2]})}\n\n"
                     elif kind == "error":
