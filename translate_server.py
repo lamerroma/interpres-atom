@@ -62,6 +62,7 @@ from admin_auth import (
     LoginThrottle, admin_password_configured, check_credentials, hash_password,
     same_origin,
 )
+from announcement import AnnouncementStore, AnnouncementUpdate
 from session_store import (
     OWNER_COOKIE, ActiveJobs, ResultStore, new_owner_token, valid_owner_token,
 )
@@ -92,6 +93,10 @@ DEFAULTS = {
     "max_upload_mb":   50,
     "stats_retention_days": 30,
 }
+
+ANNOUNCEMENT_FILE = os.environ.get("INTERPRES_ANNOUNCEMENT_FILE") or os.path.join(
+    os.path.dirname(CONFIG_FILE), "announcement.json")
+ANNOUNCEMENT = AnnouncementStore(ANNOUNCEMENT_FILE)
 
 HOST = os.environ.get("INTERPRES_HOST", "0.0.0.0")
 PORT = int(os.environ.get("INTERPRES_PORT", "7860"))
@@ -1588,6 +1593,18 @@ USER_HTML = r"""<!DOCTYPE html>
     line-height: 1.5;
   }
   .container { width: 80%; max-width: 100%; margin: 0 auto; }
+  .announce { display: none; align-items: flex-start; gap: 10px; margin: -12px 0 20px;
+    padding: 10px 14px; border-radius: 10px; border: 1px solid; font-size: 0.92rem; }
+  .announce.visible { display: flex; }
+  .announce-icon { flex-shrink: 0; font-weight: 700; }
+  .announce-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  .announce-text a { color: inherit; text-decoration: underline; }
+  .announce-close { background: none; border: none; cursor: pointer; color: inherit;
+    font-size: 1.1rem; line-height: 1; padding: 0 2px; opacity: .7; }
+  .announce-close:hover { opacity: 1; }
+  .announce.info { background: #eff6ff; border-color: #bfdbfe; color: #1e3a8a; }
+  .announce.warning { background: #fffbeb; border-color: #fde68a; color: #92400e; }
+  .announce.critical { background: #fef2f2; border-color: #fecaca; color: #991b1b; }
   header { display: flex; align-items: flex-start; justify-content: space-between; margin-bottom: 32px; }
   header > div { text-align: left; }
   header h1 { font-size: 1.75rem; font-weight: 600; color: var(--text); }
@@ -1904,6 +1921,12 @@ USER_HTML = r"""<!DOCTYPE html>
       </span>
     </div>
   </header>
+
+  <div id="announce" class="announce" role="status" aria-live="polite">
+    <span class="announce-icon" id="announce-icon" aria-hidden="true"></span>
+    <div class="announce-text" id="announce-text"></div>
+    <button class="announce-close" id="announce-close" title="Сховати" aria-label="Сховати оголошення">&#x2715;</button>
+  </div>
 
   <div id="help-modal" class="help-modal" onclick="if(event.target===this)this.classList.remove('open')">
     <div class="help-box">
@@ -2566,6 +2589,60 @@ function updateCharCounter() {
 
 document.getElementById('input').addEventListener('input', updateCharCounter);
 
+// ── Announcement banner ──────────────────────────────────────────────────────
+const ANNOUNCE_ICONS = { info: 'ℹ', warning: '⚠', critical: '⛔' };
+const ANNOUNCE_DISMISS_KEY = 'ia_announce_dismissed';
+
+function renderAnnouncementText(container, text) {
+  // Plain text only; http(s) links become anchors built from DOM nodes.
+  container.textContent = '';
+  const re = /https?:\/\/[^\s<>"']+/g;
+  let last = 0, m;
+  while ((m = re.exec(text)) !== null) {
+    let url = m[0].replace(/[.,;:!?)]+$/, '');
+    container.appendChild(document.createTextNode(text.slice(last, m.index)));
+    const a = document.createElement('a');
+    a.href = url; a.textContent = url;
+    a.target = '_blank'; a.rel = 'noopener noreferrer';
+    container.appendChild(a);
+    last = m.index + url.length;
+    re.lastIndex = last;
+  }
+  container.appendChild(document.createTextNode(text.slice(last)));
+}
+
+function showAnnouncement(data) {
+  const box = document.getElementById('announce');
+  let dismissed = null;
+  try { dismissed = localStorage.getItem(ANNOUNCE_DISMISS_KEY); } catch (_) {}
+  if (!data || !data.active || (data.dismissible && dismissed === data.id)) {
+    box.classList.remove('visible');
+    return;
+  }
+  box.className = 'announce visible ' + (['info','warning','critical'].includes(data.level) ? data.level : 'info');
+  document.getElementById('announce-icon').textContent = ANNOUNCE_ICONS[data.level] || ANNOUNCE_ICONS.info;
+  renderAnnouncementText(document.getElementById('announce-text'), String(data.text || ''));
+  const close = document.getElementById('announce-close');
+  close.style.display = data.dismissible ? '' : 'none';
+  close.onclick = () => {
+    try { localStorage.setItem(ANNOUNCE_DISMISS_KEY, data.id); } catch (_) {}
+    box.classList.remove('visible');
+  };
+}
+
+async function loadAnnouncement() {
+  try {
+    const r = await fetch('/announcement', { cache: 'no-store' });
+    if (r.ok) showAnnouncement(await r.json());
+  } catch (_) {}
+}
+
+loadAnnouncement();
+setInterval(loadAnnouncement, 60000);
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) loadAnnouncement();
+});
+
 initLangs();
 loadModels();
 loadAppConfig();
@@ -2715,6 +2792,52 @@ ADMIN_HTML = r"""<!DOCTYPE html>
     <span id="system-user-ips">—</span>
   </div>
   <div id="system-message" class="system-message" role="status" aria-live="polite"></div>
+</div>
+
+<!-- Announcement -->
+<div class="card" id="announce-card">
+  <div style="display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap;">
+    <div class="gpu-chart-title">Оголошення для користувачів</div>
+    <label style="display:flex; align-items:center; gap:8px; margin:0; cursor:pointer;">
+      <input type="checkbox" id="ann_enabled" onchange="annPreview()"> Показувати на головній сторінці
+    </label>
+  </div>
+  <div style="margin-top:12px;">
+    <label for="ann_text">Текст (лише звичайний текст; посилання http(s) стануть клікабельними)</label>
+    <textarea id="ann_text" maxlength="500" rows="2" style="width:100%;" oninput="annPreview()"
+      placeholder="Напр.: 18.12 з 13:00 до 14:00 сервіс перекладу буде недоступний через оновлення."></textarea>
+    <div id="ann_counter" style="text-align:right; font-size:.75rem; color:#6b7280;">0 / 500</div>
+  </div>
+  <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(180px, 1fr)); gap:12px; margin-top:8px;">
+    <div>
+      <label for="ann_level">Важливість</label>
+      <select id="ann_level" onchange="annPreview()">
+        <option value="info">Інформація (синій)</option>
+        <option value="warning">Попередження (жовтий)</option>
+        <option value="critical">Критично (червоний, не закривається)</option>
+      </select>
+    </div>
+    <div>
+      <label for="ann_starts">Показувати з (необов'язково)</label>
+      <input type="datetime-local" id="ann_starts">
+    </div>
+    <div>
+      <label for="ann_ends">Показувати до (необов'язково)</label>
+      <input type="datetime-local" id="ann_ends">
+    </div>
+    <div style="display:flex; align-items:end;">
+      <label style="display:flex; align-items:center; gap:8px; margin:0; cursor:pointer;">
+        <input type="checkbox" id="ann_dismissible" checked> Користувач може закрити
+      </label>
+    </div>
+  </div>
+  <div style="margin-top:12px; font-size:.75rem; color:#6b7280;">Попередній перегляд</div>
+  <div id="ann_preview" style="margin-top:4px; padding:10px 14px; border-radius:10px; border:1px solid #e5e7eb; color:#6b7280; overflow-wrap:anywhere;">—</div>
+  <div class="btn-row" style="margin-top:12px;">
+    <button id="btn-save-ann" onclick="saveAnnouncement()">Зберегти оголошення</button>
+    <span class="status" id="ann-status" role="status" aria-live="polite"></span>
+  </div>
+  <div id="ann_meta" style="margin-top:6px; font-size:.75rem; color:#6b7280;"></div>
 </div>
 
 <!-- GPU history -->
@@ -3173,6 +3296,87 @@ async function adminLogout() {
   window.location.href = '/';
 }
 
+const ANN_STYLES = {
+  info: ['#eff6ff', '#bfdbfe', '#1e3a8a', 'ℹ'],
+  warning: ['#fffbeb', '#fde68a', '#92400e', '⚠'],
+  critical: ['#fef2f2', '#fecaca', '#991b1b', '⛔'],
+};
+
+function annPreview() {
+  const text = document.getElementById('ann_text').value;
+  const level = document.getElementById('ann_level').value;
+  const enabled = document.getElementById('ann_enabled').checked;
+  const dismiss = document.getElementById('ann_dismissible');
+  dismiss.disabled = level === 'critical';
+  if (level === 'critical') dismiss.checked = false;
+  document.getElementById('ann_counter').textContent = `${text.length} / 500`;
+  const box = document.getElementById('ann_preview');
+  const [bg, border, color, icon] = ANN_STYLES[level] || ANN_STYLES.info;
+  if (!text.trim()) {
+    box.style.cssText += ';background:#fff;border-color:#e5e7eb;color:#6b7280;';
+    box.textContent = '—';
+    return;
+  }
+  box.style.background = bg; box.style.borderColor = border; box.style.color = color;
+  box.style.opacity = enabled ? '1' : '.55';
+  box.textContent = `${icon}  ${text.split(/\s+/).join(' ')}` + (enabled ? '' : '   (вимкнено)');
+}
+
+function annSetStatus(text, color) {
+  const el = document.getElementById('ann-status');
+  el.textContent = text; el.style.color = color || '';
+}
+
+function annMeta(a, pub) {
+  const parts = [];
+  if (a.updated_at) parts.push(`Збережено: ${a.updated_at.replace('T', ' ')}`);
+  if (a.enabled && pub) parts.push(pub.active ? 'Зараз показується користувачам' : 'Зараз не показується (поза вказаним часом)');
+  document.getElementById('ann_meta').textContent = parts.join(' · ');
+}
+
+async function loadAnnouncementAdmin() {
+  try {
+    const [a, pub] = await Promise.all([
+      fetchJson('/admin/announcement'), fetchJson('/announcement'),
+    ]);
+    document.getElementById('ann_enabled').checked = !!a.enabled;
+    document.getElementById('ann_text').value = a.text || '';
+    document.getElementById('ann_level').value = a.level || 'info';
+    document.getElementById('ann_dismissible').checked = a.dismissible !== false;
+    document.getElementById('ann_starts').value = a.starts_at || '';
+    document.getElementById('ann_ends').value = a.ends_at || '';
+    annPreview();
+    annMeta(a, pub);
+  } catch (e) {
+    annSetStatus('Не вдалося завантажити: ' + e.message, '#dc2626');
+  }
+}
+
+async function saveAnnouncement() {
+  const btn = document.getElementById('btn-save-ann');
+  btn.disabled = true;
+  annSetStatus('Зберігаю...');
+  try {
+    const body = {
+      enabled: document.getElementById('ann_enabled').checked,
+      text: document.getElementById('ann_text').value,
+      level: document.getElementById('ann_level').value,
+      dismissible: document.getElementById('ann_dismissible').checked,
+      starts_at: document.getElementById('ann_starts').value || null,
+      ends_at: document.getElementById('ann_ends').value || null,
+    };
+    const res = await fetchJson('/admin/announcement', {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body),
+    });
+    annSetStatus('Збережено', '#15803d');
+    annMeta(res.announcement, res.public);
+  } catch (e) {
+    annSetStatus('Помилка: ' + e.message, '#dc2626');
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 async function refreshSystemStatus(manual = false) {
   const button = document.getElementById('btn-refresh-status');
   const message = document.getElementById('system-message');
@@ -3414,6 +3618,7 @@ loadSettings();
 loadStats();
 loadGpuHistory();
 refreshSystemStatus();
+loadAnnouncementAdmin();
 setInterval(refreshSystemStatus, 15000);
 setInterval(loadGpuHistory, 60000);
 window.addEventListener('resize', drawGpuHistory);
@@ -3511,6 +3716,29 @@ def admin_stats_clear():
     clear_stats()
     return JSONResponse({"ok": True})
 
+
+
+@app.get("/announcement")
+def get_announcement():
+    return JSONResponse(ANNOUNCEMENT.public(), headers={"Cache-Control": "no-store"})
+
+
+@app.get("/admin/announcement")
+def admin_get_announcement():
+    return JSONResponse(ANNOUNCEMENT.get(), headers={"Cache-Control": "no-store"})
+
+
+@app.post("/admin/announcement")
+def admin_set_announcement(data: AnnouncementUpdate):
+    try:
+        saved = ANNOUNCEMENT.update(data)
+    except ValueError as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+    except OSError as exc:
+        log.error(f"Announcement save failed: {exc}")
+        return JSONResponse({"ok": False, "error": "Не вдалося зберегти"}, status_code=500)
+    log.info("Announcement updated: enabled=%s level=%s", saved["enabled"], saved["level"])
+    return JSONResponse({"ok": True, "announcement": saved, "public": ANNOUNCEMENT.public()})
 
 
 @app.get("/languages")
