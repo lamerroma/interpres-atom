@@ -53,9 +53,3 @@ translater/
 ## Документація API
 
 Див. [TRANSLATE_SERVER.md](TRANSLATE_SERVER.md)
-
----
-
-## Ліцензія
-
-[Apache License 2.0](LICENSE). Сторонні компоненти та їхні ліцензії перелічено в [NOTICE](NOTICE).
