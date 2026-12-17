@@ -110,19 +110,44 @@ class ResultStore:
         return item
 
 
-class ActiveJobs:
-    """Running jobs: request ID -> (owner, stop event)."""
+class Job(threading.Event):
+    """A running job: its stop flag plus who owns it and what kind it is."""
 
-    def __init__(self):
-        self._jobs: dict[str, tuple[str, threading.Event]] = {}
+    def __init__(self, request_id: str, owner: str, kind: str):
+        super().__init__()
+        self.request_id = request_id
+        self.owner = owner
+        self.kind = kind
+
+
+class JobLimitError(Exception):
+    """Raised when a client or the server already has too many jobs."""
+
+
+class ActiveJobs:
+    """Running jobs: request ID -> Job (owner, kind, stop flag)."""
+
+    def __init__(self, max_per_owner: int = 0, max_total: int = 0):
+        self.max_per_owner = max_per_owner
+        self.max_total = max_total
+        self._jobs: dict[str, Job] = {}
         self._lock = threading.Lock()
 
-    def start(self, owner: str) -> tuple[str, threading.Event]:
+    def start(self, owner: str, kind: str = "text") -> tuple[str, Job]:
         request_id = secrets.token_urlsafe(16)
-        event = threading.Event()
+        job = Job(request_id, owner, kind)
         with self._lock:
-            self._jobs[request_id] = (owner, event)
-        return request_id, event
+            if self.max_total and len(self._jobs) >= self.max_total:
+                raise JobLimitError("Сервер перевантажений: забагато завдань у черзі. Спробуйте пізніше.")
+            if self.max_per_owner:
+                mine = sum(1 for j in self._jobs.values() if j.owner == owner)
+                if mine >= self.max_per_owner:
+                    raise JobLimitError(
+                        f"У вас уже {mine} активних перекладів (максимум {self.max_per_owner}). "
+                        "Дочекайтесь завершення або зупиніть один із них."
+                    )
+            self._jobs[request_id] = job
+        return request_id, job
 
     def finish(self, request_id: str) -> None:
         with self._lock:
@@ -130,11 +155,18 @@ class ActiveJobs:
 
     def stop(self, request_id: str, owner: str | None) -> bool:
         with self._lock:
-            entry = self._jobs.get(request_id)
-        if entry is None or not owner or not secrets.compare_digest(entry[0], owner):
+            job = self._jobs.get(request_id)
+        if job is None or not owner or not secrets.compare_digest(job.owner, owner):
             return False
-        entry[1].set()
+        job.set()
         return True
+
+    def count_by_kind(self) -> dict[str, int]:
+        with self._lock:
+            counts: dict[str, int] = {}
+            for job in self._jobs.values():
+                counts[job.kind] = counts.get(job.kind, 0) + 1
+            return counts
 
     def __len__(self) -> int:
         with self._lock:
