@@ -55,5 +55,24 @@ class PlainTextParagraphTests(unittest.TestCase):
         self.assertEqual(out, text)
 
 
+class HtmlEndpointParagraphTests(unittest.TestCase):
+    def test_ui_html_endpoint_keeps_paragraphs(self):
+        from fastapi.testclient import TestClient
+
+        def fake_post(url, json, timeout, **kw):
+            batch = __import__("json").loads(json["messages"][0]["content"].split("\n\n", 1)[1])
+            return ollama_reply(__import__("json").dumps(
+                {k: f"UK {v}" for k, v in batch.items()}, ensure_ascii=False))
+
+        client = TestClient(server.app)
+        with patch.object(server.req_lib, "post", side_effect=fake_post):
+            resp = client.post("/translate-html", json={
+                "html": "<p>One.</p><p>Two.</p><p>Three.</p>",
+                "lang_from": "English", "lang_to": "Ukrainian"})
+        events = [__import__("json").loads(l[6:]) for l in resp.text.splitlines() if l.startswith("data: ")]
+        result = next(e for e in events if e["type"] == "result")["text"]
+        self.assertEqual(result, "UK One.\n\nUK Two.\n\nUK Three.")
+
+
 if __name__ == "__main__":
     unittest.main()
