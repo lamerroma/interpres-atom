@@ -74,6 +74,16 @@ class LLMScheduler:
                     return i + len(self._holders)
             return len(self._holders) + len(order)
 
+    def job_state(self, job) -> dict:
+        """Atomic snapshot; no identifiers or details of other jobs."""
+        with self._cond:
+            if job in self._holders:
+                return {"state": "running", "ahead": 0}
+            for i, waiter in enumerate(self._grant_order()):
+                if waiter.job is job:
+                    return {"state": "waiting", "ahead": i + len(self._holders)}
+            return {"state": "outside", "ahead": None}
+
     def stats(self) -> dict:
         with self._cond:
             return {
@@ -206,3 +216,4 @@ class _Slot:
 def _is_set(job) -> bool:
     is_set = getattr(job, "is_set", None)
     return bool(is_set()) if callable(is_set) else False
+
