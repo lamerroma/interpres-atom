@@ -55,6 +55,21 @@ class PlainTextParagraphTests(unittest.TestCase):
         self.assertEqual(out, text)
 
 
+    def test_markdown_mode_drops_emphasis_added_by_model(self):
+        def fake_post(url, json, timeout):
+            prompt = json["messages"][0]["content"]
+            batch = __import__("json").loads(prompt[prompt.index("{"):])
+            out = {k: ("огляд *захисної оболонки*" if "containment" in v else "**жирний** текст")
+                   for k, v in batch.items()}
+            return ollama_reply(__import__("json").dumps(out, ensure_ascii=False))
+
+        text = "Inspect the containment.\n\nThe **bold** text."
+        with patch.object(server.req_lib, "post", side_effect=fake_post):
+            out = server._translate_plain_text(text, "English", "Ukrainian",
+                                               threading.Event(), markdown=True)
+        self.assertEqual(out, "огляд захисної оболонки\n\n**жирний** текст")
+
+
 class HtmlEndpointParagraphTests(unittest.TestCase):
     def test_ui_html_endpoint_keeps_paragraphs(self):
         from fastapi.testclient import TestClient

@@ -10,3 +10,4 @@ html2text
 python-pptx
 regex
 openpyxl
+pymupdf-fonts

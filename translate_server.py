@@ -1240,6 +1240,7 @@ def _translate_json_segments(batch: dict, lang_to: str,
 
 
 _PARA_SPLIT = re.compile(r"(\n[ \t]*\n\s*)")
+_ADDED_EMPHASIS = re.compile(r"(?<![*\w])\*{1,2}([^*\n]+?)\*{1,2}(?![*\w])")
 
 
 def _translate_plain_text(text: str, lang_from: str, lang_to: str,
@@ -1290,7 +1291,12 @@ def _translate_plain_text(text: str, lang_from: str, lang_to: str,
         if stop_event.is_set():
             return None
         for n, i in enumerate(batch_ids):
-            out[i] = result[str(n + 1)].strip()
+            translated = result[str(n + 1)].strip()
+            if markdown and "*" not in paragraphs[i]:
+                # Models like to italicise glossary terms; drop emphasis that
+                # the source paragraph did not have.
+                translated = _ADDED_EMPHASIS.sub(r"\1", translated)
+            out[i] = translated
 
     pieces = []
     for n, para in enumerate(out):
@@ -1397,6 +1403,25 @@ def _find_cyrillic_font() -> str | None:
     return None
 
 
+def _pdf_font_kwargs() -> dict | None:
+    """Font for translated PDF text that covers Cyrillic, or None if absent.
+
+    Prefers a system TTF; otherwise Noto Sans from the pymupdf-fonts package
+    (a requirement), so a minimal server without fonts still works.
+    """
+    path = _find_cyrillic_font()
+    if path:
+        return {"fontfile": path, "fontname": "cyr"}
+    try:
+        import pymupdf_fonts  # noqa: F401  (registers the "notos" font)
+        import fitz
+        if fitz.Font("notos").has_glyph(ord("Ж")):
+            return {"fontname": "notos"}
+    except Exception:
+        pass
+    return None
+
+
 def translate_pdf_bytes(content, base_name, lang_from, lang_to, stop_event):
     try:
         import fitz
@@ -1410,10 +1435,11 @@ def translate_pdf_bytes(content, base_name, lang_from, lang_to, stop_event):
         yield ("error", f"Не вдалось відкрити PDF: {e}")
         return
 
-    cyrillic_font = _find_cyrillic_font()
-    font_kwargs = {"fontfile": cyrillic_font, "fontname": "cyr"} if cyrillic_font else {}
-    if not cyrillic_font:
-        yield ("log", "Увага: системний шрифт з кирилицею не знайдено, можливі '?' замість букв")
+    font_kwargs = _pdf_font_kwargs()
+    if font_kwargs is None:
+        yield ("error", "Не знайдено шрифт з кирилицею для PDF: встановіть пакет "
+                        "pymupdf-fonts (pip) або fonts-dejavu-core (apt)")
+        return
 
     total_pages = len(doc)
     yield ("log", f"PDF: {total_pages} сторінок")
