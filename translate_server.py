@@ -58,6 +58,10 @@ from fastapi import FastAPI, UploadFile, File, Form, Request
 from fastapi.responses import HTMLResponse, StreamingResponse, JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 
+from session_store import (
+    OWNER_COOKIE, ActiveJobs, ResultStore, new_owner_token, valid_owner_token,
+)
+
 logging.basicConfig(level=logging.INFO,
                     format='%(asctime)s %(levelname)s %(message)s')
 log = logging.getLogger("translator")
@@ -399,9 +403,47 @@ async def basic_auth(request: Request, call_next):
     )
 
 
-_active: dict[str, threading.Event] = {}
-_results: dict[str, tuple[str, bytes]] = {}
-_preview_cache: dict[str, bytes] = {}   # file_id -> HTML bytes from mammoth
+@app.middleware("http")
+async def client_owner_cookie(request: Request, call_next):
+    """Give every client an opaque owner token used to bind jobs and results."""
+    token = request.cookies.get(OWNER_COOKIE)
+    issued = not valid_owner_token(token)
+    if issued:
+        token = new_owner_token()
+    request.state.owner = token
+    response = await call_next(request)
+    if issued:
+        response.set_cookie(
+            OWNER_COOKIE, token,
+            httponly=True, samesite="strict", path="/",
+            secure=request.url.scheme == "https",
+        )
+    return response
+
+
+def _owner(request: Request) -> str | None:
+    return getattr(request.state, "owner", None)
+
+
+# Results are kept only in RAM, bound to the owner, and dropped on release
+# by the client, after RESULT_TTL seconds, or on restart.
+RESULT_TTL = max(60, int(os.environ.get("INTERPRES_RESULT_TTL", "900")))
+_active = ActiveJobs()
+_results = ResultStore(ttl_seconds=RESULT_TTL)
+
+
+def _result_janitor() -> None:
+    while True:
+        time.sleep(30)
+        try:
+            removed = _results.purge_expired()
+            if removed:
+                log.info(f"Expired {removed} translation result(s) from memory")
+        except Exception as e:  # never let the janitor die
+            log.warning(f"Result janitor error: {e}")
+
+
+threading.Thread(target=_result_janitor, daemon=True).start()
 _sessions: dict[str, tuple[float, str]] = {}  # session_id -> (last_seen, client_ip)
 _SESSION_TTL = 45                       # seconds before a session is considered gone
 _sessions_lock = threading.Lock()
@@ -2032,6 +2074,19 @@ let _fileRequestId = null;
 let _selectedFile = null;
 let _fileStartTime = null;
 let _previewUrl = null;
+let _myResultIds = [];
+
+// Ask the server to drop our finished results from memory.
+function releaseResults(useBeacon) {
+  if (!_myResultIds.length) return;
+  const body = JSON.stringify({ids: _myResultIds});
+  _myResultIds = [];
+  if (useBeacon && navigator.sendBeacon) {
+    navigator.sendBeacon('/results/release', body);
+  } else {
+    fetch('/results/release', {method: 'POST', body}).catch(() => {});
+  }
+}
 
 function dzClick() {
   if (!_selectedFile) document.getElementById('file-input').click();
@@ -2068,6 +2123,7 @@ function clearFile(e) {
 }
 
 function fileResetResult() {
+  releaseResults(false);
   _previewUrl = null;
   document.getElementById('download-link').classList.remove('visible');
   document.getElementById('btn-preview').classList.remove('visible');
@@ -2181,6 +2237,7 @@ async function doTranslateFile() {
           setProgress(100, '');
           showStats({ ...statsAccum, elapsed });
           const link = document.getElementById('download-link');
+          if (evt.result_id) _myResultIds.push(evt.result_id);
           link.href = evt.url;
           link.download = evt.filename;
           link.classList.add('visible');
@@ -2291,6 +2348,7 @@ async function sendHeartbeat() {
 
 function sendLeave() {
   navigator.sendBeacon('/heartbeat-leave', JSON.stringify({sid: _sessionId}));
+  releaseResults(true);
 }
 
 sendHeartbeat();
@@ -3243,6 +3301,7 @@ def admin_status():
         "online_clients": online_clients,
         "gpu": gpu,
         "active_jobs": len(_active),
+        "stored_results": len(_results),
         "queued_jobs": _job_queue.qsize(),
     })
 
@@ -3321,19 +3380,16 @@ def post_config(data: ConfigUpdate):
 
 
 @app.post("/stop/{request_id}")
-def stop_translation(request_id: str):
-    event = _active.get(request_id)
-    if event:
-        event.set()
+def stop_translation(request_id: str, request: Request):
+    if not _active.stop(request_id, _owner(request)):
+        return JSONResponse({"error": "not found"}, status_code=404)
     return JSONResponse({"ok": True})
 
 
 @app.post("/translate")
 def translate(req: TranslateRequest, request: Request):
     global _ticket_issued
-    request_id = str(uuid.uuid4())
-    stop_event = threading.Event()
-    _active[request_id] = stop_event
+    request_id, stop_event = _active.start(_owner(request))
     client_ip = request.client.host if request.client else None
 
     start_evt = threading.Event()
@@ -3426,7 +3482,7 @@ def translate(req: TranslateRequest, request: Request):
             yield f"data: {json.dumps({'type': 'done'})}\n\n"
         finally:
             done_evt.set()
-            _active.pop(request_id, None)
+            _active.finish(request_id)
             log_stat(
                 ip=client_ip,
                 kind="text",
@@ -3448,9 +3504,7 @@ def translate(req: TranslateRequest, request: Request):
 def translate_html(req: TranslateHtmlRequest, request: Request):
     """Translate HTML preserving formatting tags — text nodes only."""
     global _ticket_issued
-    request_id = str(uuid.uuid4())
-    stop_event = threading.Event()
-    _active[request_id] = stop_event
+    request_id, stop_event = _active.start(_owner(request))
     client_ip = request.client.host if request.client else None
 
     start_evt = threading.Event()
@@ -3547,7 +3601,7 @@ def translate_html(req: TranslateHtmlRequest, request: Request):
             yield f"data: {json.dumps({'type': 'done'})}\n\n"
         finally:
             done_evt.set()
-            _active.pop(request_id, None)
+            _active.finish(request_id)
             log_stat(
                 ip=client_ip, kind="text", filename=None, file_ext=None,
                 lang_from=req.lang_from, lang_to=req.lang_to,
@@ -3602,9 +3656,8 @@ async def translate_file_endpoint(
             status_code=413,
         )
 
-    request_id = str(uuid.uuid4())
-    stop_event = threading.Event()
-    _active[request_id] = stop_event
+    owner = _owner(request)
+    request_id, stop_event = _active.start(owner)
 
     def generate():
         def ts():
@@ -3656,16 +3709,15 @@ async def translate_file_endpoint(
                         return
                     elif kind == "done":
                         _, out_filename, mime, data = event
-                        file_id = str(uuid.uuid4())
-                        _results[file_id] = (out_filename, data, mime)
+                        file_id = _results.put(owner, out_filename, data, mime)
                         final_status = "success"
-                        yield f"data: {json.dumps({'type': 'download', 'url': f'/download/{file_id}', 'filename': out_filename})}\n\n"
+                        yield f"data: {json.dumps({'type': 'download', 'url': f'/download/{file_id}', 'filename': out_filename, 'result_id': file_id})}\n\n"
                         # Generate HTML preview for DOCX files
                         if ext == "docx":
                             try:
                                 import mammoth as _mammoth
                                 html_val = _mammoth.convert_to_html(io.BytesIO(data)).value
-                                _preview_cache[file_id] = html_val.encode("utf-8")
+                                _results.set_preview(file_id, owner, html_val.encode("utf-8"))
                                 yield f"data: {json.dumps({'type': 'preview', 'url': f'/preview/{file_id}'})}\n\n"
                             except ImportError:
                                 yield f"data: {json.dumps({'type': 'log', 'text': 'Перегляд недоступний: встановіть mammoth (pip install mammoth)'})}\n\n"
@@ -3689,7 +3741,7 @@ async def translate_file_endpoint(
                 return
 
         finally:
-            _active.pop(request_id, None)
+            _active.finish(request_id)
             log_stat(
                 ip=client_ip,
                 kind="file",
@@ -3707,22 +3759,42 @@ async def translate_file_endpoint(
     return StreamingResponse(generate(), media_type="text/event-stream")
 
 
+_NO_STORE = {"Cache-Control": "no-store", "Pragma": "no-cache"}
+
+
 @app.get("/download/{file_id}")
-def download_file(file_id: str):
-    entry = _results.get(file_id)
+def download_file(file_id: str, request: Request):
+    entry = _results.get(file_id, _owner(request))
     if not entry:
         return JSONResponse({"error": "not found"}, status_code=404)
-    filename, data, mime = entry
     return Response(
-        content=data,
-        media_type=mime,
-        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}"},
+        content=entry.data,
+        media_type=entry.mime,
+        headers={
+            "Content-Disposition": f"attachment; filename*=UTF-8''{quote(entry.filename)}",
+            **_NO_STORE,
+        },
     )
 
 
+@app.post("/results/release")
+async def release_results(request: Request):
+    """Drop the caller's own results from memory (called by the UI)."""
+    try:
+        data = json.loads(await request.body() or b"{}")
+        ids = data.get("ids", []) if isinstance(data, dict) else []
+    except (ValueError, UnicodeDecodeError):
+        ids = []
+    if not isinstance(ids, list):
+        ids = []
+    removed = _results.release(ids[:100], _owner(request))
+    return JSONResponse({"released": removed})
+
+
 @app.get("/preview/{file_id}")
-def preview_file(file_id: str):
-    html = _preview_cache.get(file_id)
+def preview_file(file_id: str, request: Request):
+    entry = _results.get(file_id, _owner(request))
+    html = entry.preview_html if entry else None
     if not html:
         return JSONResponse({"error": "not found"}, status_code=404)
     # Wrap in a minimal page with basic typography
@@ -3736,7 +3808,8 @@ def preview_file(file_id: str):
         + html.decode("utf-8")
         + "</body></html>"
     )
-    return Response(content=wrapped, media_type="text/html; charset=utf-8")
+    return Response(content=wrapped, media_type="text/html; charset=utf-8",
+                    headers=_NO_STORE)
 
 
 @app.post("/heartbeat")

@@ -1,0 +1,141 @@
+"""Per-client ownership and in-memory lifecycle for translation jobs and results.
+
+Every browser gets an opaque, server-issued owner token in an HttpOnly cookie.
+Running jobs and finished results are recorded together with that token, so a
+job/result ID on its own never grants access: stop, download and preview only
+work for the client that started the job.
+
+Finished results live only in RAM and are removed when the client releases
+them, when they expire (TTL), or on process restart.  Nothing is written to
+disk.
+"""
+
+from __future__ import annotations
+
+import re
+import secrets
+import threading
+import time
+from dataclasses import dataclass
+
+OWNER_COOKIE = "ia_sid"
+_OWNER_RE = re.compile(r"^[A-Za-z0-9_-]{32,128}$")
+
+
+def new_owner_token() -> str:
+    return secrets.token_urlsafe(32)
+
+
+def valid_owner_token(value: str | None) -> bool:
+    return bool(value) and bool(_OWNER_RE.match(value))
+
+
+@dataclass
+class StoredResult:
+    owner: str
+    filename: str
+    data: bytes
+    mime: str
+    expires_at: float
+    preview_html: bytes | None = None
+
+
+class ResultStore:
+    """Thread-safe, owner-bound, TTL-limited in-memory result storage."""
+
+    def __init__(self, ttl_seconds: float, clock=time.monotonic):
+        self.ttl_seconds = ttl_seconds
+        self._clock = clock
+        self._items: dict[str, StoredResult] = {}
+        self._lock = threading.Lock()
+
+    def put(self, owner: str, filename: str, data: bytes, mime: str) -> str:
+        result_id = secrets.token_urlsafe(24)
+        with self._lock:
+            self._items[result_id] = StoredResult(
+                owner=owner,
+                filename=filename,
+                data=data,
+                mime=mime,
+                expires_at=self._clock() + self.ttl_seconds,
+            )
+        return result_id
+
+    def set_preview(self, result_id: str, owner: str, html: bytes) -> bool:
+        with self._lock:
+            item = self._get_locked(result_id, owner)
+            if item is None:
+                return False
+            item.preview_html = html
+            return True
+
+    def get(self, result_id: str, owner: str | None) -> StoredResult | None:
+        with self._lock:
+            return self._get_locked(result_id, owner)
+
+    def release(self, result_ids, owner: str | None) -> int:
+        """Delete the given results if they belong to ``owner``."""
+        removed = 0
+        with self._lock:
+            for result_id in result_ids:
+                if not isinstance(result_id, str):
+                    continue
+                item = self._items.get(result_id)
+                if item is not None and owner and secrets.compare_digest(item.owner, owner):
+                    del self._items[result_id]
+                    removed += 1
+        return removed
+
+    def purge_expired(self) -> int:
+        now = self._clock()
+        with self._lock:
+            expired = [rid for rid, item in self._items.items() if item.expires_at <= now]
+            for rid in expired:
+                del self._items[rid]
+        return len(expired)
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._items)
+
+    def _get_locked(self, result_id: str, owner: str | None) -> StoredResult | None:
+        item = self._items.get(result_id)
+        if item is None:
+            return None
+        if item.expires_at <= self._clock():
+            del self._items[result_id]
+            return None
+        if not owner or not secrets.compare_digest(item.owner, owner):
+            return None
+        return item
+
+
+class ActiveJobs:
+    """Running jobs: request ID -> (owner, stop event)."""
+
+    def __init__(self):
+        self._jobs: dict[str, tuple[str, threading.Event]] = {}
+        self._lock = threading.Lock()
+
+    def start(self, owner: str) -> tuple[str, threading.Event]:
+        request_id = secrets.token_urlsafe(16)
+        event = threading.Event()
+        with self._lock:
+            self._jobs[request_id] = (owner, event)
+        return request_id, event
+
+    def finish(self, request_id: str) -> None:
+        with self._lock:
+            self._jobs.pop(request_id, None)
+
+    def stop(self, request_id: str, owner: str | None) -> bool:
+        with self._lock:
+            entry = self._jobs.get(request_id)
+        if entry is None or not owner or not secrets.compare_digest(entry[0], owner):
+            return False
+        entry[1].set()
+        return True
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._jobs)
