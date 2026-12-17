@@ -64,7 +64,6 @@ from session_store import (
     OWNER_COOKIE, ActiveJobs, JobLimitError, ResultStore,
     new_owner_token, valid_owner_token,
 )
-import glossary as glossary_mod
 from llm_scheduler import KIND_FILE, KIND_TEXT, LLMScheduler, SchedulerStopped
 
 logging.basicConfig(level=logging.INFO,
@@ -190,38 +189,6 @@ def save_config(cfg: dict) -> None:
 
 
 CFG = load_config()
-
-# ── Glossary ─────────────────────────────────────────────────────────────────
-GLOSSARY_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "glossaries")
-GLOSSARY_CUSTOM = os.path.join(os.path.dirname(os.path.abspath(CONFIG_FILE)),
-                               "glossary_custom.csv")
-GLOSSARY_ENABLED = os.environ.get("INTERPRES_GLOSSARY", "1") != "0"
-GLOSSARY = glossary_mod.Glossary()
-
-
-def _custom_glossary_entries() -> list:
-    try:
-        with open(GLOSSARY_CUSTOM, "rb") as fh:
-            return glossary_mod.parse_csv(fh.read())
-    except FileNotFoundError:
-        return []
-
-
-def reload_glossary() -> None:
-    """Custom entries come first, so they override built-in ones."""
-    GLOSSARY.replace(_custom_glossary_entries() + glossary_mod.load_dir(GLOSSARY_DIR))
-
-
-try:
-    reload_glossary()
-except Exception as _e:  # a broken file must not stop the service
-    logging.getLogger(__name__).error(f"Glossary load failed: {_e}")
-
-
-def _glossary_hint(text: str, lang_from: str, lang_to: str) -> str:
-    if not GLOSSARY_ENABLED:
-        return ""
-    return glossary_mod.prompt_hint(GLOSSARY.find(text, lang_from, lang_to), lang_to)
 
 
 class TranslationError(RuntimeError):
@@ -827,8 +794,7 @@ def _translate_unit(text: str, lang_from: str, lang_to: str,
     # Natural-language instruction matches what works for users in Open WebUI;
     # the model card's "To <Lang>:" anchor turned out to give worse term
     # choices than a plain "Translate to <Lang>" prompt.
-    content = (_glossary_hint(text, lang_from, target)
-               + f"Translate to {target}:\n\n{text}")
+    content = f"Translate to {target}:\n\n{text}"
     last_error = "невідома помилка"
     attempts = _retry_count()
     for attempt in range(attempts):
@@ -932,8 +898,7 @@ def _translate_unit_streaming(text: str, lang_from: str, lang_to: str,
         return
 
     target = lang_to if lang_to else "Ukrainian"
-    content = (_glossary_hint(text, lang_from, target)
-               + f"Translate to {target}:\n\n{text}")
+    content = f"Translate to {target}:\n\n{text}"
 
     last_error = "невідома помилка"
     attempts = _retry_count()
@@ -1029,8 +994,7 @@ def _translate_json_segments(batch: dict, lang_to: str,
         instruction = f"{custom_prompt}\n{base_instruction}"
     else:
         instruction = base_instruction
-    hint = _glossary_hint("\n".join(str(v) for v in batch.values()), "auto", lang_to)
-    prompt = f"{hint}{instruction}\n\n{json_input}"
+    prompt = f"{instruction}\n\n{json_input}"
 
     max_retries = _retry_count()
     for attempt in range(max_retries):
@@ -2826,33 +2790,6 @@ ADMIN_HTML = r"""<!DOCTYPE html>
   </details>
 </div>
 
-<!-- Glossary -->
-<div class="card">
-  <details id="glossary-details">
-    <summary>&#128218; Глосарій термінів <span id="glossary-summary" style="font-weight:normal; color:#64748b;"></span></summary>
-    <p style="font-size:.9em; color:#475569;">Терміни з глосарію, знайдені в тексті, передаються моделі разом із запитом.
-      Вбудовані словники: атомна енергетика, будівництво, проєктування. Власні терміни мають пріоритет над вбудованими.
-      Формат CSV: <code>en,uk,domain,note</code> (або TBX).</p>
-    <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
-      <input type="file" id="glossary-file" accept=".csv,.tsv,.txt,.tbx,.xml">
-      <select id="glossary-mode">
-        <option value="merge">Додати до власних</option>
-        <option value="replace">Замінити власні</option>
-      </select>
-      <button type="button" onclick="uploadGlossary()">Завантажити</button>
-      <a href="/admin/glossary/export">Експорт власних (CSV)</a>
-      <button type="button" onclick="clearGlossary()">Видалити власні</button>
-      <span id="glossary-status" class="status"></span>
-    </div>
-    <div style="max-height:260px; overflow:auto; margin-top:8px;">
-      <table style="width:100%; border-collapse:collapse; font-size:.85em;">
-        <thead><tr><th style="text-align:left">EN</th><th style="text-align:left">UK</th><th style="text-align:left">Галузь</th><th style="text-align:left">Примітка</th></tr></thead>
-        <tbody id="glossary-tbody"></tbody>
-      </table>
-    </div>
-  </details>
-</div>
-
 <!-- Settings -->
 <div class="card">
   <details id="settings-details">
@@ -3162,47 +3099,6 @@ function apiErrorMessage(data, status) {
   }
   return data?.error || data?.detail || `HTTP ${status}`;
 }
-
-async function loadGlossary() {
-  try {
-    const d = await fetchJson('/admin/glossary');
-    document.getElementById('glossary-summary').textContent =
-      `— ${d.active_terms} активних (вбудованих ${d.builtin_terms}, власних ${d.custom_terms})` +
-      (d.enabled ? '' : ' · вимкнено');
-    document.getElementById('glossary-tbody').innerHTML = d.custom.map(e =>
-      `<tr><td>${escapeHtml(e.en)}</td><td>${escapeHtml(e.uk)}</td><td>${escapeHtml(e.domain)}</td><td>${escapeHtml(e.note)}</td></tr>`
-    ).join('') || '<tr><td colspan="4" style="color:#94a3b8">Власних термінів немає</td></tr>';
-  } catch (e) {
-    document.getElementById('glossary-status').textContent = e.message;
-  }
-}
-
-async function uploadGlossary() {
-  const input = document.getElementById('glossary-file');
-  const status = document.getElementById('glossary-status');
-  if (!input.files.length) { status.textContent = 'Оберіть файл'; return; }
-  const form = new FormData();
-  form.append('file', input.files[0]);
-  form.append('mode', document.getElementById('glossary-mode').value);
-  try {
-    const d = await fetchJson('/admin/glossary', {method: 'POST', body: form});
-    status.textContent = `Збережено: ${d.custom_terms} власних термінів`;
-    input.value = '';
-    loadGlossary();
-  } catch (e) { status.textContent = 'Помилка: ' + e.message; }
-}
-
-async function clearGlossary() {
-  const status = document.getElementById('glossary-status');
-  if (!confirm('Видалити всі власні терміни глосарію?')) return;
-  try {
-    await fetchJson('/admin/glossary/clear', {method: 'POST'});
-    status.textContent = 'Власні терміни видалено';
-    loadGlossary();
-  } catch (e) { status.textContent = 'Помилка: ' + e.message; }
-}
-
-document.addEventListener('DOMContentLoaded', loadGlossary);
 
 async function fetchJson(url, options) {
   const response = await fetch(url, options);
@@ -3588,67 +3484,6 @@ def admin_stats(limit: int = 100):
         "summary": get_stats_summary(),
         "recent": get_recent_stats(limit),
     })
-
-
-@app.get("/admin/glossary")
-def admin_glossary():
-    custom = _custom_glossary_entries()
-    builtin = glossary_mod.load_dir(GLOSSARY_DIR)
-    domains: dict[str, int] = {}
-    for e in builtin:
-        domains[e.domain or "—"] = domains.get(e.domain or "—", 0) + 1
-    return JSONResponse({
-        "enabled": GLOSSARY_ENABLED,
-        "active_terms": len(GLOSSARY),
-        "builtin_terms": len(builtin),
-        "builtin_domains": domains,
-        "custom_terms": len(custom),
-        "custom": [{"en": e.en, "uk": e.uk, "domain": e.domain, "note": e.note}
-                   for e in custom[:500]],
-    })
-
-
-@app.post("/admin/glossary")
-async def admin_glossary_upload(file: UploadFile = File(...), mode: str = Form("merge")):
-    """Upload a CSV/TBX glossary; ``mode`` is ``merge`` (default) or ``replace``."""
-    data = await _read_upload_limited(file, 5 * 1024 * 1024)
-    await file.close()
-    if data is None:
-        return JSONResponse({"error": "Файл глосарію завеликий (максимум 5 MB)"}, status_code=413)
-    try:
-        entries = glossary_mod.parse_file(file.filename or "", data)
-    except (glossary_mod.GlossaryError, UnicodeDecodeError) as e:
-        return JSONResponse({"error": str(e)}, status_code=400)
-    if not entries:
-        return JSONResponse({"error": "У файлі не знайдено пар термінів EN/UK"}, status_code=400)
-    if mode == "merge":
-        new_keys = {e.en.lower() for e in entries}
-        entries = entries + [e for e in _custom_glossary_entries() if e.en.lower() not in new_keys]
-    tmp = GLOSSARY_CUSTOM + ".tmp"
-    with open(tmp, "wb") as fh:
-        fh.write(glossary_mod.to_csv(entries))
-    os.replace(tmp, GLOSSARY_CUSTOM)
-    reload_glossary()
-    return JSONResponse({"ok": True, "custom_terms": len(entries), "active_terms": len(GLOSSARY)})
-
-
-@app.get("/admin/glossary/export")
-def admin_glossary_export():
-    return Response(
-        content=glossary_mod.to_csv(_custom_glossary_entries()),
-        media_type="text/csv; charset=utf-8",
-        headers={"Content-Disposition": "attachment; filename=glossary_custom.csv"},
-    )
-
-
-@app.post("/admin/glossary/clear")
-def admin_glossary_clear():
-    try:
-        os.remove(GLOSSARY_CUSTOM)
-    except FileNotFoundError:
-        pass
-    reload_glossary()
-    return JSONResponse({"ok": True, "active_terms": len(GLOSSARY)})
 
 
 @app.post("/admin/stats/clear")
