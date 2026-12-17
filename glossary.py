@@ -216,7 +216,8 @@ def prompt_hint(matches, lang_to: str) -> str:
     """Instruction block listing the terms to use; empty if nothing matched."""
     if not matches:
         return ""
-    lines = [f"Use this terminology in the {lang_to} translation:"]
+    lines = [f"Use this terminology in the {lang_to} translation "
+             "(inflect the terms to fit the grammar of each sentence):"]
     for source, target, _note in matches:
         lines.append(f"- {source} = {target}")
     return "\n".join(lines) + "\n\n"
