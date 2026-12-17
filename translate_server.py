@@ -1550,7 +1550,7 @@ USER_HTML = r"""<!DOCTYPE html>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Interpres-Atom</title>
-<script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+<script src="/static/marked.min.js"></script>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
   :root {
@@ -3413,6 +3413,22 @@ class ConfigUpdate(BaseModel):
     insert_mode: str = Field(pattern="^(replace|append|prepend)$")
     separator: str = Field(max_length=100)
     custom_prompt: str = Field(max_length=10000)
+
+STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+_STATIC_FILES = {"marked.min.js": "application/javascript; charset=utf-8"}
+
+
+@app.get("/static/{name}")
+def static_file(name: str):
+    """Serve bundled front-end libraries, so the UI needs no internet access."""
+    mime = _STATIC_FILES.get(name)
+    if mime is None:
+        return JSONResponse({"error": "not found"}, status_code=404)
+    with open(os.path.join(STATIC_DIR, name), "rb") as fh:
+        data = fh.read()
+    return Response(content=data, media_type=mime,
+                    headers={"Cache-Control": "public, max-age=86400"})
+
 
 @app.get("/", response_class=HTMLResponse)
 def index():
