@@ -58,6 +58,10 @@ from fastapi import FastAPI, UploadFile, File, Form, Request
 from fastapi.responses import HTMLResponse, StreamingResponse, JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 
+from admin_auth import (
+    LoginThrottle, admin_password_configured, check_credentials, hash_password,
+    same_origin,
+)
 from session_store import (
     OWNER_COOKIE, ActiveJobs, ResultStore, new_owner_token, valid_owner_token,
 )
@@ -68,7 +72,8 @@ log = logging.getLogger("translator")
 
 # ── Configuration ────────────────────────────────────────────────────────────
 
-CONFIG_FILE = os.path.join(os.path.dirname(__file__), "translator_config.json")
+CONFIG_FILE = os.environ.get("INTERPRES_CONFIG_FILE") or os.path.join(
+    os.path.dirname(__file__), "translator_config.json")
 
 DEFAULTS = {
     "base_url":        "http://127.0.0.1:11434/v1",
@@ -82,7 +87,6 @@ DEFAULTS = {
     "separator":       "\n",
     "custom_prompt":   "",
     "auth_user":       "admin",
-    "auth_pass":       "translate",
     "max_pdf_pages":   10,
     "max_chars":       30000,
     "max_upload_mb":   50,
@@ -90,7 +94,7 @@ DEFAULTS = {
 
 HOST = os.environ.get("INTERPRES_HOST", "0.0.0.0")
 PORT = int(os.environ.get("INTERPRES_PORT", "7860"))
-APP_VERSION = "1.22.1"
+APP_VERSION = "1.23.0"
 
 LANG_NAMES_UK = {
     "Arabic":     "Арабська",
@@ -182,6 +186,10 @@ def load_config() -> dict:
 def save_config(cfg: dict) -> None:
     with open(CONFIG_FILE, "w", encoding="utf-8") as f:
         json.dump(cfg, f, ensure_ascii=False, indent=2)
+    try:
+        os.chmod(CONFIG_FILE, 0o600)
+    except OSError:
+        pass
 
 
 CFG = load_config()
@@ -199,7 +207,8 @@ def _retry_count() -> int:
 
 # ── Stats DB ─────────────────────────────────────────────────────────────────
 
-STATS_DB = os.path.join(os.path.dirname(__file__), "stats.db")
+STATS_DB = os.environ.get("INTERPRES_STATS_DB") or os.path.join(
+    os.path.dirname(__file__), "stats.db")
 _stats_lock = threading.Lock()
 
 
@@ -410,27 +419,66 @@ app = FastAPI()
 
 
 ADMIN_PATHS = ("/admin", "/config")
+ADMIN_ENV_PASSWORD = os.environ.get("INTERPRES_ADMIN_PASSWORD") or None
+# Fields that never leave the server through /config.
+SECRET_CONFIG_KEYS = ("auth_pass", "auth_pass_hash")
+_login_throttle = LoginThrottle()
+
+ADMIN_NOT_CONFIGURED_HTML = """<!doctype html><html lang="uk"><meta charset="utf-8">
+<title>Interpres-Atom — пароль не задано</title>
+<body style="font-family:sans-serif;max-width:640px;margin:40px auto;line-height:1.5">
+<h2>Пароль адміністратора не задано</h2>
+<p>Адмін-панель вимкнена, доки не задано власний пароль. Стандартний пароль більше не приймається.</p>
+<p>На сервері виконайте:</p>
+<pre style="background:#f1f5f9;padding:12px">cd /opt/interpres-atom
+sudo -u interpres .venv/bin/python translate_server.py --set-admin-password
+sudo systemctl restart interpres-atom</pre>
+<p>Або задайте змінну середовища <code>INTERPRES_ADMIN_PASSWORD</code> у systemd-сервісі.</p>
+</body></html>"""
+
+
+def _is_admin_path(path: str) -> bool:
+    return any(path == p or path.startswith(p + "/") for p in ADMIN_PATHS)
 
 
 @app.middleware("http")
 async def basic_auth(request: Request, call_next):
     path = request.url.path
-    if not any(path.startswith(p) for p in ADMIN_PATHS):
+    if not _is_admin_path(path):
         return await call_next(request)
+    if not admin_password_configured(CFG, ADMIN_ENV_PASSWORD):
+        return HTMLResponse(ADMIN_NOT_CONFIGURED_HTML, status_code=503)
+
+    client_ip = request.client.host if request.client else "unknown"
+    wait = _login_throttle.retry_after(client_ip)
+    if wait:
+        return Response(status_code=429, headers={"Retry-After": str(wait)})
+
     auth = request.headers.get("Authorization", "")
+    authorized = False
     if auth.startswith("Basic "):
         try:
             decoded = base64.b64decode(auth[6:]).decode("utf-8")
             user, _, pwd = decoded.partition(":")
-            if (secrets.compare_digest(user, CFG.get("auth_user", "admin")) and
-                    secrets.compare_digest(pwd, CFG.get("auth_pass", "translate"))):
-                return await call_next(request)
+            authorized = check_credentials(user, pwd, CFG, ADMIN_ENV_PASSWORD)
         except Exception:
-            pass
-    return Response(
-        status_code=401,
-        headers={"WWW-Authenticate": 'Basic realm="Translator Admin"'},
-    )
+            authorized = False
+        if not authorized:
+            _login_throttle.failure(client_ip)
+            log.warning("Admin login failed from %s", client_ip)
+    if not authorized:
+        return Response(
+            status_code=401,
+            headers={"WWW-Authenticate": 'Basic realm="Translator Admin", charset="UTF-8"'},
+        )
+    _login_throttle.success(client_ip)
+
+    if request.method not in ("GET", "HEAD", "OPTIONS") and not same_origin(
+        request.headers, request.headers.get("host")
+    ):
+        log.warning("Blocked cross-site admin request to %s from %s", path, client_ip)
+        return JSONResponse({"error": "cross-site request blocked"}, status_code=403)
+    return await call_next(request)
 
 
 @app.middleware("http")
@@ -1567,7 +1615,7 @@ USER_HTML = r"""<!DOCTYPE html>
   .dz-check svg { width: 20px; height: 20px; stroke: white; fill: none; stroke-width: 2.5; }
   .dz-file-info { text-align: left; flex: 1; min-width: 0; }
   .dz-file-name { font-weight: 600; font-size: 0.95rem; color: var(--text);
-    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    white-space: normal; overflow-wrap: anywhere; word-break: break-word; }
   .dz-file-meta { font-size: 0.8rem; color: var(--muted); margin-top: 2px; }
   .dz-clear { background: none; border: none; cursor: pointer; color: var(--muted);
     font-size: 1.2rem; padding: 4px; line-height: 1; flex-shrink: 0; }
@@ -2137,6 +2185,7 @@ function fileSelected(f) {
   if (f) {
     dz.classList.add('has-file');
     document.getElementById('dz-file-name').textContent = f.name;
+    document.getElementById('dz-file-name').title = f.name;
     document.getElementById('dz-file-meta').textContent =
       (f.size / 1024).toFixed(1) + ' KB · ' + (f.name.split('.').pop().toUpperCase());
   } else {
@@ -3210,13 +3259,13 @@ function renderStatsRows() {
         <td style="padding:5px 8px; border-bottom:1px solid #f1f5f9;">${escapeHtml(t)}</td>
         <td style="padding:5px 8px; border-bottom:1px solid #f1f5f9;">${escapeHtml(r.ip)}</td>
         <td style="padding:5px 8px; border-bottom:1px solid #f1f5f9;">${escapeHtml(kindLabels[r.kind] || r.kind)}</td>
-        <td style="padding:5px 8px; border-bottom:1px solid #f1f5f9; max-width:200px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(r.file_ext)}</td>
+        <td style="padding:5px 8px; border-bottom:1px solid #f1f5f9; white-space:nowrap;">${escapeHtml(r.file_ext)}</td>
         <td style="padding:5px 8px; border-bottom:1px solid #f1f5f9;">${escapeHtml(r.lang_from)}→${escapeHtml(r.lang_to)}</td>
         <td style="padding:5px 8px; border-bottom:1px solid #f1f5f9; text-align:right;">${escapeHtml(r.chars)}</td>
         <td style="padding:5px 8px; border-bottom:1px solid #f1f5f9; text-align:right;">${escapeHtml(r.pages)}</td>
         <td style="padding:5px 8px; border-bottom:1px solid #f1f5f9; text-align:right;">${escapeHtml(r.duration)}</td>
         <td style="padding:5px 8px; border-bottom:1px solid #f1f5f9; color:${statusColors[r.status]||'#64748b'}; font-weight:500;">${escapeHtml(statusLabels[r.status] || r.status)}</td>
-        <td style="padding:5px 8px; border-bottom:1px solid #f1f5f9; color:#dc2626; max-width:250px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${escapeHtml(r.error)}">${escapeHtml(r.error)}</td>
+        <td style="padding:5px 8px; border-bottom:1px solid #f1f5f9; color:#dc2626; max-width:320px; white-space:normal; overflow-wrap:anywhere;" title="${escapeHtml(r.error)}">${escapeHtml(r.error)}</td>
       </tr>`;
     }).join('');
   document.getElementById('stats-tbody').innerHTML = rows || '<tr><td colspan="10" style="padding:20px; text-align:center; color:#94a3b8;">Немає даних за вибраними фільтрами</td></tr>';
@@ -3338,6 +3387,7 @@ def admin_status():
 
 @app.get("/admin/stats")
 def admin_stats(limit: int = 100):
+    limit = max(1, min(limit, 1000))
     return JSONResponse({
         "summary": get_stats_summary(),
         "recent": get_recent_stats(limit),
@@ -3387,14 +3437,18 @@ def admin_gpu_history(hours: int = 3):
     })
 
 
+def _public_config(cfg: dict) -> dict:
+    return {k: v for k, v in cfg.items() if k not in SECRET_CONFIG_KEYS}
+
+
 @app.get("/config")
 def get_config():
-    return JSONResponse(CFG)
+    return JSONResponse(_public_config(CFG))
 
 
 @app.get("/config/defaults")
 def get_defaults():
-    return JSONResponse(DEFAULTS)
+    return JSONResponse(_public_config(DEFAULTS))
 
 
 @app.post("/config")
@@ -3865,6 +3919,26 @@ async def heartbeat_leave(request: Request):
     return JSONResponse({"ok": True})
 
 
+def _set_admin_password_cli() -> int:
+    import getpass
+    pwd = getpass.getpass("Новий пароль адміністратора: ")
+    if len(pwd) < 10:
+        print("Пароль має містити щонайменше 10 символів.")
+        return 1
+    if getpass.getpass("Повторіть пароль: ") != pwd:
+        print("Паролі не збігаються.")
+        return 1
+    cfg = load_config()
+    cfg["auth_pass_hash"] = hash_password(pwd)
+    cfg.pop("auth_pass", None)
+    save_config(cfg)
+    print(f"Пароль збережено як хеш у {CONFIG_FILE}. Перезапустіть сервіс.")
+    return 0
+
+
 if __name__ == "__main__":
+    import sys
+    if "--set-admin-password" in sys.argv[1:]:
+        sys.exit(_set_admin_password_cli())
     import uvicorn
     uvicorn.run(app, host=HOST, port=PORT)

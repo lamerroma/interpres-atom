@@ -109,7 +109,19 @@ sudo systemctl restart interpres-atom
 Налаштування зберігаються у `translator_config.json` (створюється автоматично при першому запуску).  
 Змінити параметри можна через веб-інтерфейс: `http://<IP>:7860/admin`
 
-Логін/пароль адмін-панелі за замовчуванням: `admin` / `translate`
+### Пароль адмін-панелі
+
+Стандартного пароля немає: доки пароль не задано, `/admin` повертає 503 з інструкцією.
+Задайте пароль (зберігається як scrypt-хеш у `translator_config.json`, файл отримує права 600):
+
+```bash
+cd /opt/interpres-atom
+sudo -u interpres .venv/bin/python translate_server.py --set-admin-password
+sudo systemctl restart interpres-atom
+```
+
+Або задайте `Environment=INTERPRES_ADMIN_PASSWORD=...` у systemd-сервісі (має пріоритет над хешем).
+Логін: `admin` (поле `auth_user` у конфігу). Після 10 невдалих спроб за 5 хв IP блокується на 5 хв.
 
 ---
 
