@@ -90,6 +90,7 @@ DEFAULTS = {
     "max_pdf_pages":   10,
     "max_chars":       30000,
     "max_upload_mb":   50,
+    "stats_retention_days": 30,
 }
 
 HOST = os.environ.get("INTERPRES_HOST", "0.0.0.0")
@@ -399,6 +400,23 @@ def get_stats_summary():
     return result
 
 
+def purge_old_stats(days: int | None = None, now: float | None = None) -> int:
+    """Delete per-request rows (they hold client IPs) older than the retention
+    period. Aggregated totals in stats_totals are kept."""
+    try:
+        days = int(CFG.get("stats_retention_days", 30) if days is None else days)
+    except (TypeError, ValueError):
+        days = 30
+    if days <= 0:
+        return 0
+    cutoff = datetime.datetime.fromtimestamp((now or time.time()) - days * 86400)
+    cutoff_str = cutoff.isoformat(timespec="seconds")
+    with _stats_lock, _stats_conn() as conn:
+        cur = conn.execute("DELETE FROM stats WHERE timestamp < ?", (cutoff_str,))
+        conn.commit()
+        return cur.rowcount or 0
+
+
 def clear_stats():
     with _stats_lock, _stats_conn() as conn:
         conn.execute("DELETE FROM stats")
@@ -446,6 +464,10 @@ async def basic_auth(request: Request, call_next):
     path = request.url.path
     if not _is_admin_path(path):
         return await call_next(request)
+    if path == "/admin/logout":
+        # Always 401 and no WWW-Authenticate, so the browser drops cached
+        # credentials without a new prompt. Not counted as a failed login.
+        return Response(status_code=401, headers={"Cache-Control": "no-store"})
     if not admin_password_configured(CFG, ADMIN_ENV_PASSWORD):
         return HTMLResponse(ADMIN_NOT_CONFIGURED_HTML, status_code=503)
 
@@ -510,15 +532,24 @@ _active = ActiveJobs()
 _results = ResultStore(ttl_seconds=RESULT_TTL)
 
 
+_STATS_PURGE_EVERY = 3600
+
+
 def _result_janitor() -> None:
+    next_stats_purge = 0.0
     while True:
-        time.sleep(30)
         try:
             removed = _results.purge_expired()
             if removed:
                 log.info(f"Expired {removed} translation result(s) from memory")
+            if time.monotonic() >= next_stats_purge:
+                next_stats_purge = time.monotonic() + _STATS_PURGE_EVERY
+                purged = purge_old_stats()
+                if purged:
+                    log.info(f"Removed {purged} statistics row(s) past retention")
         except Exception as e:  # never let the janitor die
             log.warning(f"Result janitor error: {e}")
+        time.sleep(30)
 
 
 threading.Thread(target=_result_janitor, daemon=True).start()
@@ -573,7 +604,7 @@ def _online_session_count(now: float | None = None) -> int:
     return _online_sessions_snapshot(now)[0]
 
 
-def _gpu_status() -> dict:
+def _local_gpu_status() -> dict:
     query = (
         "index,name,utilization.gpu,memory.used,memory.total,"
         "temperature.gpu,power.draw"
@@ -615,6 +646,60 @@ def _gpu_status() -> dict:
         return {"available": True, "gpus": gpus, "error": None}
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
         return {"available": False, "gpus": [], "error": str(exc)}
+
+
+def _ollama_gpu_status() -> dict:
+    """GPU view from a remote Ollama server: VRAM held by loaded models.
+
+    Ollama does not report utilisation, temperature or power, so those stay
+    None. Used when nvidia-smi is not available on this host.
+    """
+    host = _ollama_native_host()
+    try:
+        resp = req_lib.get(f"{host}/api/ps", timeout=3)
+        resp.raise_for_status()
+        loaded = resp.json().get("models", []) or []
+    except Exception as exc:
+        return {"available": False, "gpus": [], "error": f"Ollama /api/ps: {exc}",
+                "source": "ollama"}
+    models = []
+    vram_bytes = 0
+    for m in loaded:
+        size_vram = int(m.get("size_vram") or 0)
+        vram_bytes += size_vram
+        models.append({
+            "name": m.get("name") or m.get("model") or "?",
+            "vram_mib": round(size_vram / 1048576),
+            "expires_at": m.get("expires_at"),
+        })
+    total = CFG.get("gpu_vram_total_mib")
+    return {
+        "available": True,
+        "source": "ollama",
+        "error": None,
+        "models": models,
+        "gpus": [{
+            "index": 0,
+            "name": "Ollama (віддалений сервер)",
+            "utilization_percent": None,
+            "memory_used_mib": round(vram_bytes / 1048576),
+            "memory_total_mib": float(total) if total else None,
+            "temperature_c": None,
+            "power_w": None,
+        }],
+    }
+
+
+def _gpu_status() -> dict:
+    status = _local_gpu_status()
+    if status.get("available"):
+        status["source"] = "nvidia-smi"
+        return status
+    remote = _ollama_gpu_status()
+    if remote.get("available"):
+        return remote
+    remote["error"] = f"{status.get('error')}; {remote.get('error')}"
+    return remote
 
 
 def _store_gpu_metrics(status: dict, timestamp: float | None = None) -> None:
@@ -2591,7 +2676,10 @@ ADMIN_HTML = r"""<!DOCTYPE html>
     <h1>Interpres-Atom — Адміністрування</h1>
     <div class="page-subtitle">Стан сервісу, статистика та налаштування перекладу</div>
   </div>
-  <button id="btn-refresh-status" onclick="refreshSystemStatus(true)">&#8635; Перевірити з'єднання</button>
+  <div style="display:flex; gap:8px;">
+    <button id="btn-refresh-status" onclick="refreshSystemStatus(true)">&#8635; Перевірити з'єднання</button>
+    <button id="btn-logout" onclick="adminLogout()" style="background:#fff; color:#374151; border:1px solid #d1d5db;">Вийти</button>
+  </div>
 </div>
 
 <!-- System status -->
@@ -3073,6 +3161,18 @@ function collectCfg() {
   };
 }
 
+async function adminLogout() {
+  // Basic auth has no real logout: replace the browser's cached credentials
+  // with invalid ones, then leave the admin area.
+  try {
+    await fetch('/admin/logout', {
+      headers: { Authorization: 'Basic ' + btoa('logout:logout') },
+      cache: 'no-store',
+    });
+  } catch (_) {}
+  window.location.href = '/';
+}
+
 async function refreshSystemStatus(manual = false) {
   const button = document.getElementById('btn-refresh-status');
   const message = document.getElementById('system-message');
@@ -3096,7 +3196,17 @@ async function refreshSystemStatus(manual = false) {
       : 'Немає активних підключень';
     const gpuElement = document.getElementById('system-gpu');
     const gpus = data.gpu && Array.isArray(data.gpu.gpus) ? data.gpu.gpus : [];
-    if (data.gpu && data.gpu.available && gpus.length) {
+    if (data.gpu && data.gpu.available && data.gpu.source === 'ollama' && gpus.length) {
+      const used = gpus[0].memory_used_mib == null ? 0 : gpus[0].memory_used_mib / 1024;
+      const total = gpus[0].memory_total_mib ? ` / ${(gpus[0].memory_total_mib / 1024).toFixed(1)}` : '';
+      const models = Array.isArray(data.gpu.models) ? data.gpu.models : [];
+      gpuElement.textContent = models.length
+        ? `VRAM ${used.toFixed(1)}${total} GB · ${models.map(m => m.name).join(', ')}`
+        : 'Модель не завантажена у VRAM';
+      gpuElement.title = 'Дані з Ollama /api/ps: GPU на сервері Ollama. '
+        + 'Завантаження, температура й потужність недоступні без nvidia-smi на цьому хості.';
+      gpuElement.className = 'system-value ok';
+    } else if (data.gpu && data.gpu.available && gpus.length) {
       gpuElement.textContent = gpus.map(gpu => {
         const load = gpu.utilization_percent == null ? 'n/a' : `${gpu.utilization_percent}%`;
         const used = gpu.memory_used_mib == null ? '?' : (gpu.memory_used_mib / 1024).toFixed(1);
@@ -3124,10 +3234,12 @@ async function refreshSystemStatus(manual = false) {
       message.textContent = `З'єднання справне · ${data.ollama_latency_ms} мс · моделей: ${data.models_count}`;
       message.style.color = '#15803d';
     }
+    message.textContent += ` · перевірено о ${new Date().toLocaleTimeString('uk-UA')}`;
   } catch (error) {
     document.getElementById('system-ollama').className = 'system-value err';
     document.getElementById('system-ollama').innerHTML = '<span class="status-dot err"></span>Помилка';
-    message.textContent = 'Не вдалося отримати стан сервера: ' + error.message;
+    message.textContent = 'Не вдалося отримати стан сервера: ' + error.message
+      + ` · ${new Date().toLocaleTimeString('uk-UA')}`;
     message.style.color = '#dc2626';
   } finally {
     button.disabled = false;
