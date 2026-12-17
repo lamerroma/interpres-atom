@@ -1,4 +1,5 @@
 import io
+import re
 import csv
 import json
 import os
@@ -1194,6 +1195,65 @@ def _translate_json_segments(batch: dict, lang_to: str,
         f"Переклад документа не виконано: модель не повернула коректний JSON "
         f"після {max_retries} спроб"
     )
+
+
+_PARA_SPLIT = re.compile(r"(\n[ \t]*\n\s*)")
+
+
+def _translate_plain_text(text: str, lang_from: str, lang_to: str,
+                          stop_event: threading.Event) -> str | None:
+    """Translate plain text keeping its paragraph structure.
+
+    Models (notably TranslateGemma builds with a "\n\n" stop sequence) merge
+    paragraphs when given the whole text, so paragraphs are sent as JSON
+    segments in batches of up to ``chunk_size`` characters: context within a
+    batch is kept, and blank-line separators are restored exactly.
+    A single paragraph is translated directly.
+    """
+    parts = _PARA_SPLIT.split(text)
+    paragraphs = parts[0::2]
+    separators = parts[1::2]
+    indices = [i for i, p in enumerate(paragraphs) if p.strip()]
+    if len(indices) <= 1:
+        return _translate_unit(text, lang_from, lang_to, stop_event)
+
+    limit = int(CFG.get("chunk_size", 3000))
+    batches, current, size = [], [], 0
+    for i in indices:
+        if current and size + len(paragraphs[i]) > limit:
+            batches.append(current)
+            current, size = [], 0
+        current.append(i)
+        size += len(paragraphs[i])
+    if current:
+        batches.append(current)
+
+    out = list(paragraphs)
+    for batch_ids in batches:
+        if stop_event.is_set():
+            return None
+        batch = {str(n + 1): paragraphs[i] for n, i in enumerate(batch_ids)}
+        try:
+            result = _translate_json_segments(batch, lang_to, stop_event)
+        except TranslationError:
+            log.warning("JSON batch failed for text paragraphs; translating one by one")
+            result = {}
+            for key, para in batch.items():
+                translated = _translate_unit(para, lang_from, lang_to, stop_event)
+                if translated is None:
+                    return None
+                result[key] = translated
+        if stop_event.is_set():
+            return None
+        for n, i in enumerate(batch_ids):
+            out[i] = result[str(n + 1)].strip()
+
+    pieces = []
+    for n, para in enumerate(out):
+        pieces.append(para)
+        if n < len(separators):
+            pieces.append(separators[n])
+    return "".join(pieces)
 
 
 def translate_docx_bytes(content, base_name, lang_from, lang_to, stop_event):
@@ -3939,7 +3999,7 @@ def translate(req: TranslateRequest, request: Request):
                 # Single LLM call with whole text — preserves cross-paragraph
                 # context (terminology, document domain). The model keeps the
                 # paragraph breaks naturally in its output.
-                translated = _translate_unit(
+                translated = _translate_plain_text(
                     normalized, req.lang_from, req.lang_to, stop_event,
                 )
                 if translated is None:
