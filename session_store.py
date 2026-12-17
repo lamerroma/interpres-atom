@@ -118,6 +118,38 @@ class Job(threading.Event):
         self.request_id = request_id
         self.owner = owner
         self.kind = kind
+        self._progress_lock = threading.Lock()
+        self._started = time.monotonic()
+        self._work_started = None
+        self._total = 0
+        self._completed = 0
+        self._unit = ""
+
+    def begin_progress(self, total: int, unit: str) -> None:
+        with self._progress_lock:
+            self._total = max(0, total)
+            self._completed = 0
+            self._unit = unit
+            self._work_started = time.monotonic()
+
+    def advance_progress(self, count: int = 1) -> None:
+        with self._progress_lock:
+            self._completed = min(self._total, self._completed + max(0, count))
+
+    def progress(self) -> dict:
+        with self._progress_lock:
+            now = time.monotonic()
+            done, total = self._completed, self._total
+            eta = None
+            if self._work_started is not None and 0 < done < total:
+                eta = round(max(1, (now - self._work_started) * (total - done) / done))
+            return {
+                "completed": done, "total": total, "unit": self._unit,
+                # Reserve 100% for the actual downloadable result.
+                "pct": min(99, int(done * 100 / total)) if total else 0,
+                "elapsed": round(now - self._started),
+                "eta_seconds": eta,
+            }
 
 
 class JobLimitError(Exception):
@@ -153,10 +185,16 @@ class ActiveJobs:
         with self._lock:
             self._jobs.pop(request_id, None)
 
-    def stop(self, request_id: str, owner: str | None) -> bool:
+    def get(self, request_id: str, owner: str | None) -> Job | None:
         with self._lock:
             job = self._jobs.get(request_id)
         if job is None or not owner or not secrets.compare_digest(job.owner, owner):
+            return None
+        return job
+
+    def stop(self, request_id: str, owner: str | None) -> bool:
+        job = self.get(request_id, owner)
+        if job is None:
             return False
         job.set()
         return True
@@ -171,3 +209,4 @@ class ActiveJobs:
     def __len__(self) -> int:
         with self._lock:
             return len(self._jobs)
+
