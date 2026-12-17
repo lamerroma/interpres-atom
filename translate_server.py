@@ -8,7 +8,8 @@ import traceback
 import datetime
 import uuid
 import threading
-import queue as _queue_mod
+import functools
+import inspect
 import secrets
 import base64
 import time
@@ -64,8 +65,10 @@ from admin_auth import (
 )
 from announcement import AnnouncementStore, AnnouncementUpdate
 from session_store import (
-    OWNER_COOKIE, ActiveJobs, ResultStore, new_owner_token, valid_owner_token,
+    OWNER_COOKIE, ActiveJobs, JobLimitError, ResultStore,
+    new_owner_token, valid_owner_token,
 )
+from llm_scheduler import KIND_FILE, KIND_TEXT, LLMScheduler, SchedulerStopped
 
 logging.basicConfig(level=logging.INFO,
                     format='%(asctime)s %(levelname)s %(message)s')
@@ -533,7 +536,71 @@ def _owner(request: Request) -> str | None:
 # Results are kept only in RAM, bound to the owner, and dropped on release
 # by the client, after RESULT_TTL seconds, or on restart.
 RESULT_TTL = max(60, int(os.environ.get("INTERPRES_RESULT_TTL", "900")))
-_active = ActiveJobs()
+def _env_int(name: str, default: int, minimum: int = 0) -> int:
+    try:
+        return max(minimum, int(os.environ.get(name, default)))
+    except ValueError:
+        return default
+
+
+# Limits on running/queued jobs (0 = unlimited) and concurrent LLM requests.
+_active = ActiveJobs(
+    max_per_owner=_env_int("INTERPRES_MAX_JOBS_PER_USER", 3),
+    max_total=_env_int("INTERPRES_MAX_JOBS", 50),
+)
+# All requests to the LLM server, from every user and job, go through this
+# scheduler; one slot = one request on the GPU at a time.
+_llm = LLMScheduler(slots=_env_int("INTERPRES_LLM_SLOTS", 1, minimum=1))
+
+
+def _llm_bound(on_stop):
+    """Run an LLM-calling function only while holding a scheduler slot.
+
+    The job is the function's ``stop_event`` argument.  ``on_stop`` gives the
+    value to return if the job is stopped while waiting for its turn.
+    Generator functions keep the slot until they finish.
+    """
+    def decorate(fn):
+        sig = inspect.signature(fn)
+
+        def job_of(args, kwargs):
+            return sig.bind_partial(*args, **kwargs).arguments.get("stop_event")
+
+        if inspect.isgeneratorfunction(fn):
+            @functools.wraps(fn)
+            def gen_wrapper(*args, **kwargs):
+                try:
+                    with _llm.slot(job_of(args, kwargs)):
+                        yield from fn(*args, **kwargs)
+                except SchedulerStopped:
+                    return
+            return gen_wrapper
+
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            try:
+                with _llm.slot(job_of(args, kwargs)):
+                    return fn(*args, **kwargs)
+            except SchedulerStopped:
+                return on_stop(*args, **kwargs)
+        return wrapper
+    return decorate
+
+
+def _start_job(request: Request, kind: str):
+    """Register a job, or build an SSE 429 response if limits are reached."""
+    try:
+        request_id, job = _active.start(_owner(request), kind)
+    except JobLimitError as e:
+        message = str(e)
+
+        def reject():
+            yield f"data: {json.dumps({'type': 'error', 'text': message})}\n\n"
+            yield f"data: {json.dumps({'type': 'done'})}\n\n"
+
+        return None, None, StreamingResponse(
+            reject(), media_type="text/event-stream", status_code=429)
+    return request_id, job, None
 _results = ResultStore(ttl_seconds=RESULT_TTL)
 
 
@@ -562,23 +629,6 @@ _sessions: dict[str, tuple[float, str]] = {}  # session_id -> (last_seen, client
 _SESSION_TTL = 45                       # seconds before a session is considered gone
 _sessions_lock = threading.Lock()
 
-_job_queue: _queue_mod.Queue = _queue_mod.Queue()
-_ticket_lock = threading.Lock()
-_ticket_issued = 0
-_ticket_serving = 0
-
-
-def _queue_worker():
-    global _ticket_serving
-    while True:
-        start_evt, done_evt = _job_queue.get()
-        with _ticket_lock:
-            _ticket_serving += 1
-        start_evt.set()
-        done_evt.wait()
-
-
-threading.Thread(target=_queue_worker, daemon=True).start()
 
 
 def _online_sessions_snapshot(now: float | None = None) -> tuple[int, list[dict]]:
@@ -811,6 +861,7 @@ def split_chunks(text: str) -> list[str]:
     return [c for c in chunks if c.strip()]
 
 
+@_llm_bound(on_stop=lambda *a, **k: None)
 def call_llm(messages: list, stop_event: threading.Event) -> str | None:
     resp = req_lib.post(
         f"{CFG['base_url']}/chat/completions",
@@ -860,6 +911,7 @@ def _ollama_options() -> dict:
     }
 
 
+@_llm_bound(on_stop=lambda *a, **k: None)
 def _translate_unit(text: str, lang_from: str, lang_to: str,
                     stop_event: threading.Event) -> str | None:
     """Translate a single short piece of text (one run / one block).
@@ -972,6 +1024,7 @@ def _translate_html_nodes(html: str, lang_from: str, lang_to: str,
     return _reconstruct_html(parts, text_indices, translated)
 
 
+@_llm_bound(on_stop=None)
 def _translate_unit_streaming(text: str, lang_from: str, lang_to: str,
                               stop_event: threading.Event):
     """Generator that yields tokens from Ollama stream one by one."""
@@ -1046,6 +1099,7 @@ def _translate_unit_streaming(text: str, lang_from: str, lang_to: str,
 # ── DOCX translation — see docx_translate.py ─────────────────────────────────
 
 
+@_llm_bound(on_stop=lambda batch, *a, **k: batch)
 def _translate_json_segments(batch: dict, lang_to: str,
                               stop_event: threading.Event,
                               token_stats: dict | None = None) -> dict:
@@ -3714,7 +3768,9 @@ def admin_status():
         "gpu": gpu,
         "active_jobs": len(_active),
         "stored_results": len(_results),
-        "queued_jobs": _job_queue.qsize(),
+        "queued_jobs": _llm.stats()["waiting"],
+        "llm_slots": _llm.stats(),
+        "jobs_by_kind": _active.count_by_kind(),
     })
 
 
@@ -3828,16 +3884,10 @@ def stop_translation(request_id: str, request: Request):
 
 @app.post("/translate")
 def translate(req: TranslateRequest, request: Request):
-    global _ticket_issued
-    request_id, stop_event = _active.start(_owner(request))
+    request_id, stop_event, rejected = _start_job(request, KIND_TEXT)
+    if rejected:
+        return rejected
     client_ip = request.client.host if request.client else None
-
-    start_evt = threading.Event()
-    done_evt = threading.Event()
-    with _ticket_lock:
-        _ticket_issued += 1
-        my_ticket = _ticket_issued
-    _job_queue.put((start_evt, done_evt))
 
     def generate():
         def log_event(msg: str):
@@ -3849,6 +3899,7 @@ def translate(req: TranslateRequest, request: Request):
         started = time.time()
         final_status = "error"
         final_error = None
+        llm_ticket = None
 
         try:
             yield f"data: {json.dumps({'type': 'id', 'text': request_id})}\n\n"
@@ -3864,14 +3915,14 @@ def translate(req: TranslateRequest, request: Request):
                 yield f"data: {json.dumps({'type': 'done'})}\n\n"
                 return
 
-            # Wait in queue until our turn
-            while not start_evt.wait(timeout=2):
+            # Wait in the shared LLM queue until our turn
+            llm_ticket = _llm.request(stop_event)
+            while not llm_ticket.wait(timeout=2):
                 if stop_event.is_set():
                     final_status = "stopped"
                     yield f"data: {json.dumps({'type': 'done'})}\n\n"
                     return
-                with _ticket_lock:
-                    ahead = my_ticket - _ticket_serving
+                ahead = _llm.position(stop_event)
                 if ahead > 0:
                     yield f"data: {json.dumps({'type': 'queue', 'ahead': ahead})}\n\n"
 
@@ -3921,7 +3972,8 @@ def translate(req: TranslateRequest, request: Request):
 
             yield f"data: {json.dumps({'type': 'done'})}\n\n"
         finally:
-            done_evt.set()
+            if llm_ticket is not None:
+                llm_ticket.close()
             _active.finish(request_id)
             log_stat(
                 ip=client_ip,
@@ -3943,16 +3995,10 @@ def translate(req: TranslateRequest, request: Request):
 @app.post("/translate-html")
 def translate_html(req: TranslateHtmlRequest, request: Request):
     """Translate HTML preserving formatting tags — text nodes only."""
-    global _ticket_issued
-    request_id, stop_event = _active.start(_owner(request))
+    request_id, stop_event, rejected = _start_job(request, KIND_TEXT)
+    if rejected:
+        return rejected
     client_ip = request.client.host if request.client else None
-
-    start_evt = threading.Event()
-    done_evt = threading.Event()
-    with _ticket_lock:
-        _ticket_issued += 1
-        my_ticket = _ticket_issued
-    _job_queue.put((start_evt, done_evt))
 
     def generate():
         def log_event(msg):
@@ -3963,6 +4009,7 @@ def translate_html(req: TranslateHtmlRequest, request: Request):
         started = time.time()
         final_status = "error"
         final_error = None
+        llm_ticket = None
 
         try:
             yield f"data: {json.dumps({'type': 'id', 'text': request_id})}\n\n"
@@ -3974,12 +4021,12 @@ def translate_html(req: TranslateHtmlRequest, request: Request):
                 yield f"data: {json.dumps({'type': 'done'})}\n\n"
                 return
 
-            while not start_evt.wait(timeout=2):
+            llm_ticket = _llm.request(stop_event)
+            while not llm_ticket.wait(timeout=2):
                 if stop_event.is_set():
                     yield f"data: {json.dumps({'type': 'done'})}\n\n"
                     return
-                with _ticket_lock:
-                    ahead = my_ticket - _ticket_serving
+                ahead = _llm.position(stop_event)
                 if ahead > 0:
                     yield f"data: {json.dumps({'type': 'queue', 'ahead': ahead})}\n\n"
 
@@ -4040,7 +4087,8 @@ def translate_html(req: TranslateHtmlRequest, request: Request):
 
             yield f"data: {json.dumps({'type': 'done'})}\n\n"
         finally:
-            done_evt.set()
+            if llm_ticket is not None:
+                llm_ticket.close()
             _active.finish(request_id)
             log_stat(
                 ip=client_ip, kind="text", filename=None, file_ext=None,
@@ -4097,7 +4145,9 @@ async def translate_file_endpoint(
         )
 
     owner = _owner(request)
-    request_id, stop_event = _active.start(owner)
+    request_id, stop_event, rejected = _start_job(request, KIND_FILE)
+    if rejected:
+        return rejected
 
     def generate():
         def ts():
