@@ -447,10 +447,10 @@ ADMIN_NOT_CONFIGURED_HTML = """<!doctype html><html lang="uk"><meta charset="utf
 <body style="font-family:sans-serif;max-width:640px;margin:40px auto;line-height:1.5">
 <h2>Пароль адміністратора не задано</h2>
 <p>Адмін-панель вимкнена, доки не задано власний пароль. Стандартний пароль більше не приймається.</p>
-<p>На сервері виконайте:</p>
+<p>На сервері від root виконайте:</p>
 <pre style="background:#f1f5f9;padding:12px">cd /opt/interpres-atom
-sudo -u interpres .venv/bin/python translate_server.py --set-admin-password
-sudo systemctl restart interpres-atom</pre>
+runuser -u interpres -- .venv/bin/python translate_server.py --set-admin-password
+systemctl restart interpres-atom</pre>
 <p>Або задайте змінну середовища <code>INTERPRES_ADMIN_PASSWORD</code> у systemd-сервісі.</p>
 </body></html>"""
 

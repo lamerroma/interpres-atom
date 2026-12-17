@@ -116,7 +116,7 @@ sudo systemctl restart interpres-atom
 
 ```bash
 cd /opt/interpres-atom
-sudo -u interpres .venv/bin/python translate_server.py --set-admin-password
+runuser -u interpres -- .venv/bin/python translate_server.py --set-admin-password
 sudo systemctl restart interpres-atom
 ```
 
