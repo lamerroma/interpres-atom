@@ -60,6 +60,11 @@ from fastapi import FastAPI, UploadFile, File, Form, Request
 from fastapi.responses import HTMLResponse, StreamingResponse, JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 
+from admin_auth import (
+    LoginThrottle, admin_password_configured, check_credentials, hash_password,
+    same_origin,
+)
+from announcement import AnnouncementStore, AnnouncementUpdate
 from session_store import (
     OWNER_COOKIE, ActiveJobs, JobLimitError, ResultStore,
     new_owner_token, valid_owner_token,
@@ -72,7 +77,8 @@ log = logging.getLogger("translator")
 
 # ── Configuration ────────────────────────────────────────────────────────────
 
-CONFIG_FILE = os.path.join(os.path.dirname(__file__), "translator_config.json")
+CONFIG_FILE = os.environ.get("INTERPRES_CONFIG_FILE") or os.path.join(
+    os.path.dirname(__file__), "translator_config.json")
 
 DEFAULTS = {
     "base_url":        "http://127.0.0.1:11434/v1",
@@ -86,15 +92,19 @@ DEFAULTS = {
     "separator":       "\n",
     "custom_prompt":   "",
     "auth_user":       "admin",
-    "auth_pass":       "translate",
     "max_pdf_pages":   10,
     "max_chars":       30000,
     "max_upload_mb":   50,
+    "stats_retention_days": 30,
 }
+
+ANNOUNCEMENT_FILE = os.environ.get("INTERPRES_ANNOUNCEMENT_FILE") or os.path.join(
+    os.path.dirname(CONFIG_FILE), "announcement.json")
+ANNOUNCEMENT = AnnouncementStore(ANNOUNCEMENT_FILE)
 
 HOST = os.environ.get("INTERPRES_HOST", "0.0.0.0")
 PORT = int(os.environ.get("INTERPRES_PORT", "7860"))
-APP_VERSION = "1.22.1"
+APP_VERSION = "1.23.0"
 
 LANG_NAMES_UK = {
     "Arabic":     "Арабська",
@@ -186,6 +196,10 @@ def load_config() -> dict:
 def save_config(cfg: dict) -> None:
     with open(CONFIG_FILE, "w", encoding="utf-8") as f:
         json.dump(cfg, f, ensure_ascii=False, indent=2)
+    try:
+        os.chmod(CONFIG_FILE, 0o600)
+    except OSError:
+        pass
 
 
 CFG = load_config()
@@ -203,7 +217,8 @@ def _retry_count() -> int:
 
 # ── Stats DB ─────────────────────────────────────────────────────────────────
 
-STATS_DB = os.path.join(os.path.dirname(__file__), "stats.db")
+STATS_DB = os.environ.get("INTERPRES_STATS_DB") or os.path.join(
+    os.path.dirname(__file__), "stats.db")
 _stats_lock = threading.Lock()
 
 
@@ -394,6 +409,23 @@ def get_stats_summary():
     return result
 
 
+def purge_old_stats(days: int | None = None, now: float | None = None) -> int:
+    """Delete per-request rows (they hold client IPs) older than the retention
+    period. Aggregated totals in stats_totals are kept."""
+    try:
+        days = int(CFG.get("stats_retention_days", 30) if days is None else days)
+    except (TypeError, ValueError):
+        days = 30
+    if days <= 0:
+        return 0
+    cutoff = datetime.datetime.fromtimestamp((now or time.time()) - days * 86400)
+    cutoff_str = cutoff.isoformat(timespec="seconds")
+    with _stats_lock, _stats_conn() as conn:
+        cur = conn.execute("DELETE FROM stats WHERE timestamp < ?", (cutoff_str,))
+        conn.commit()
+        return cur.rowcount or 0
+
+
 def clear_stats():
     with _stats_lock, _stats_conn() as conn:
         conn.execute("DELETE FROM stats")
@@ -414,27 +446,70 @@ app = FastAPI()
 
 
 ADMIN_PATHS = ("/admin", "/config")
+ADMIN_ENV_PASSWORD = os.environ.get("INTERPRES_ADMIN_PASSWORD") or None
+# Fields that never leave the server through /config.
+SECRET_CONFIG_KEYS = ("auth_pass", "auth_pass_hash")
+_login_throttle = LoginThrottle()
+
+ADMIN_NOT_CONFIGURED_HTML = """<!doctype html><html lang="uk"><meta charset="utf-8">
+<title>Interpres-Atom — пароль не задано</title>
+<body style="font-family:sans-serif;max-width:640px;margin:40px auto;line-height:1.5">
+<h2>Пароль адміністратора не задано</h2>
+<p>Адмін-панель вимкнена, доки не задано власний пароль. Стандартний пароль більше не приймається.</p>
+<p>На сервері від root виконайте:</p>
+<pre style="background:#f1f5f9;padding:12px">cd /opt/interpres-atom
+runuser -u interpres -- .venv/bin/python translate_server.py --set-admin-password
+systemctl restart interpres-atom</pre>
+<p>Або задайте змінну середовища <code>INTERPRES_ADMIN_PASSWORD</code> у systemd-сервісі.</p>
+</body></html>"""
+
+
+def _is_admin_path(path: str) -> bool:
+    return any(path == p or path.startswith(p + "/") for p in ADMIN_PATHS)
 
 
 @app.middleware("http")
 async def basic_auth(request: Request, call_next):
     path = request.url.path
-    if not any(path.startswith(p) for p in ADMIN_PATHS):
+    if not _is_admin_path(path):
         return await call_next(request)
+    if path == "/admin/logout":
+        # Always 401 and no WWW-Authenticate, so the browser drops cached
+        # credentials without a new prompt. Not counted as a failed login.
+        return Response(status_code=401, headers={"Cache-Control": "no-store"})
+    if not admin_password_configured(CFG, ADMIN_ENV_PASSWORD):
+        return HTMLResponse(ADMIN_NOT_CONFIGURED_HTML, status_code=503)
+
+    client_ip = request.client.host if request.client else "unknown"
+    wait = _login_throttle.retry_after(client_ip)
+    if wait:
+        return Response(status_code=429, headers={"Retry-After": str(wait)})
+
     auth = request.headers.get("Authorization", "")
+    authorized = False
     if auth.startswith("Basic "):
         try:
             decoded = base64.b64decode(auth[6:]).decode("utf-8")
             user, _, pwd = decoded.partition(":")
-            if (secrets.compare_digest(user, CFG.get("auth_user", "admin")) and
-                    secrets.compare_digest(pwd, CFG.get("auth_pass", "translate"))):
-                return await call_next(request)
+            authorized = check_credentials(user, pwd, CFG, ADMIN_ENV_PASSWORD)
         except Exception:
-            pass
-    return Response(
-        status_code=401,
-        headers={"WWW-Authenticate": 'Basic realm="Translator Admin"'},
-    )
+            authorized = False
+        if not authorized:
+            _login_throttle.failure(client_ip)
+            log.warning("Admin login failed from %s", client_ip)
+    if not authorized:
+        return Response(
+            status_code=401,
+            headers={"WWW-Authenticate": 'Basic realm="Translator Admin", charset="UTF-8"'},
+        )
+    _login_throttle.success(client_ip)
+
+    if request.method not in ("GET", "HEAD", "OPTIONS") and not same_origin(
+        request.headers, request.headers.get("host")
+    ):
+        log.warning("Blocked cross-site admin request to %s from %s", path, client_ip)
+        return JSONResponse({"error": "cross-site request blocked"}, status_code=403)
+    return await call_next(request)
 
 
 @app.middleware("http")
@@ -530,15 +605,24 @@ def _start_job(request: Request, kind: str):
 _results = ResultStore(ttl_seconds=RESULT_TTL)
 
 
+_STATS_PURGE_EVERY = 3600
+
+
 def _result_janitor() -> None:
+    next_stats_purge = 0.0
     while True:
-        time.sleep(30)
         try:
             removed = _results.purge_expired()
             if removed:
                 log.info(f"Expired {removed} translation result(s) from memory")
+            if time.monotonic() >= next_stats_purge:
+                next_stats_purge = time.monotonic() + _STATS_PURGE_EVERY
+                purged = purge_old_stats()
+                if purged:
+                    log.info(f"Removed {purged} statistics row(s) past retention")
         except Exception as e:  # never let the janitor die
             log.warning(f"Result janitor error: {e}")
+        time.sleep(30)
 
 
 threading.Thread(target=_result_janitor, daemon=True).start()
@@ -576,7 +660,7 @@ def _online_session_count(now: float | None = None) -> int:
     return _online_sessions_snapshot(now)[0]
 
 
-def _gpu_status() -> dict:
+def _local_gpu_status() -> dict:
     query = (
         "index,name,utilization.gpu,memory.used,memory.total,"
         "temperature.gpu,power.draw"
@@ -618,6 +702,60 @@ def _gpu_status() -> dict:
         return {"available": True, "gpus": gpus, "error": None}
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
         return {"available": False, "gpus": [], "error": str(exc)}
+
+
+def _ollama_gpu_status() -> dict:
+    """GPU view from a remote Ollama server: VRAM held by loaded models.
+
+    Ollama does not report utilisation, temperature or power, so those stay
+    None. Used when nvidia-smi is not available on this host.
+    """
+    host = _ollama_native_host()
+    try:
+        resp = req_lib.get(f"{host}/api/ps", timeout=3)
+        resp.raise_for_status()
+        loaded = resp.json().get("models", []) or []
+    except Exception as exc:
+        return {"available": False, "gpus": [], "error": f"Ollama /api/ps: {exc}",
+                "source": "ollama"}
+    models = []
+    vram_bytes = 0
+    for m in loaded:
+        size_vram = int(m.get("size_vram") or 0)
+        vram_bytes += size_vram
+        models.append({
+            "name": m.get("name") or m.get("model") or "?",
+            "vram_mib": round(size_vram / 1048576),
+            "expires_at": m.get("expires_at"),
+        })
+    total = CFG.get("gpu_vram_total_mib")
+    return {
+        "available": True,
+        "source": "ollama",
+        "error": None,
+        "models": models,
+        "gpus": [{
+            "index": 0,
+            "name": "Ollama (віддалений сервер)",
+            "utilization_percent": None,
+            "memory_used_mib": round(vram_bytes / 1048576),
+            "memory_total_mib": float(total) if total else None,
+            "temperature_c": None,
+            "power_w": None,
+        }],
+    }
+
+
+def _gpu_status() -> dict:
+    status = _local_gpu_status()
+    if status.get("available"):
+        status["source"] = "nvidia-smi"
+        return status
+    remote = _ollama_gpu_status()
+    if remote.get("available"):
+        return remote
+    remote["error"] = f"{status.get('error')}; {remote.get('error')}"
+    return remote
 
 
 def _store_gpu_metrics(status: dict, timestamp: float | None = None) -> None:
@@ -1577,6 +1715,18 @@ USER_HTML = r"""<!DOCTYPE html>
     line-height: 1.5;
   }
   .container { width: 80%; max-width: 100%; margin: 0 auto; }
+  .announce { display: none; align-items: flex-start; gap: 10px; margin: -12px 0 20px;
+    padding: 10px 14px; border-radius: 10px; border: 1px solid; font-size: 0.92rem; }
+  .announce.visible { display: flex; }
+  .announce-icon { flex-shrink: 0; font-weight: 700; }
+  .announce-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  .announce-text a { color: inherit; text-decoration: underline; }
+  .announce-close { background: none; border: none; cursor: pointer; color: inherit;
+    font-size: 1.1rem; line-height: 1; padding: 0 2px; opacity: .7; }
+  .announce-close:hover { opacity: 1; }
+  .announce.info { background: #eff6ff; border-color: #bfdbfe; color: #1e3a8a; }
+  .announce.warning { background: #fffbeb; border-color: #fde68a; color: #92400e; }
+  .announce.critical { background: #fef2f2; border-color: #fecaca; color: #991b1b; }
   header { display: flex; align-items: flex-start; justify-content: space-between; margin-bottom: 32px; }
   header > div { text-align: left; }
   header h1 { font-size: 1.75rem; font-weight: 600; color: var(--text); }
@@ -1691,7 +1841,7 @@ USER_HTML = r"""<!DOCTYPE html>
   .dz-check svg { width: 20px; height: 20px; stroke: white; fill: none; stroke-width: 2.5; }
   .dz-file-info { text-align: left; flex: 1; min-width: 0; }
   .dz-file-name { font-weight: 600; font-size: 0.95rem; color: var(--text);
-    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    white-space: normal; overflow-wrap: anywhere; word-break: break-word; }
   .dz-file-meta { font-size: 0.8rem; color: var(--muted); margin-top: 2px; }
   .dz-clear { background: none; border: none; cursor: pointer; color: var(--muted);
     font-size: 1.2rem; padding: 4px; line-height: 1; flex-shrink: 0; }
@@ -1895,6 +2045,12 @@ USER_HTML = r"""<!DOCTYPE html>
       </span>
     </div>
   </header>
+
+  <div id="announce" class="announce" role="status" aria-live="polite">
+    <span class="announce-icon" id="announce-icon" aria-hidden="true"></span>
+    <div class="announce-text" id="announce-text"></div>
+    <button class="announce-close" id="announce-close" title="Сховати" aria-label="Сховати оголошення">&#x2715;</button>
+  </div>
 
   <div id="help-modal" class="help-modal" onclick="if(event.target===this)this.classList.remove('open')">
     <div class="help-box">
@@ -2261,6 +2417,7 @@ function fileSelected(f) {
   if (f) {
     dz.classList.add('has-file');
     document.getElementById('dz-file-name').textContent = f.name;
+    document.getElementById('dz-file-name').title = f.name;
     document.getElementById('dz-file-meta').textContent =
       (f.size / 1024).toFixed(1) + ' KB · ' + (f.name.split('.').pop().toUpperCase());
   } else {
@@ -2556,6 +2713,60 @@ function updateCharCounter() {
 
 document.getElementById('input').addEventListener('input', updateCharCounter);
 
+// ── Announcement banner ──────────────────────────────────────────────────────
+const ANNOUNCE_ICONS = { info: 'ℹ', warning: '⚠', critical: '⛔' };
+const ANNOUNCE_DISMISS_KEY = 'ia_announce_dismissed';
+
+function renderAnnouncementText(container, text) {
+  // Plain text only; http(s) links become anchors built from DOM nodes.
+  container.textContent = '';
+  const re = /https?:\/\/[^\s<>"']+/g;
+  let last = 0, m;
+  while ((m = re.exec(text)) !== null) {
+    let url = m[0].replace(/[.,;:!?)]+$/, '');
+    container.appendChild(document.createTextNode(text.slice(last, m.index)));
+    const a = document.createElement('a');
+    a.href = url; a.textContent = url;
+    a.target = '_blank'; a.rel = 'noopener noreferrer';
+    container.appendChild(a);
+    last = m.index + url.length;
+    re.lastIndex = last;
+  }
+  container.appendChild(document.createTextNode(text.slice(last)));
+}
+
+function showAnnouncement(data) {
+  const box = document.getElementById('announce');
+  let dismissed = null;
+  try { dismissed = localStorage.getItem(ANNOUNCE_DISMISS_KEY); } catch (_) {}
+  if (!data || !data.active || (data.dismissible && dismissed === data.id)) {
+    box.classList.remove('visible');
+    return;
+  }
+  box.className = 'announce visible ' + (['info','warning','critical'].includes(data.level) ? data.level : 'info');
+  document.getElementById('announce-icon').textContent = ANNOUNCE_ICONS[data.level] || ANNOUNCE_ICONS.info;
+  renderAnnouncementText(document.getElementById('announce-text'), String(data.text || ''));
+  const close = document.getElementById('announce-close');
+  close.style.display = data.dismissible ? '' : 'none';
+  close.onclick = () => {
+    try { localStorage.setItem(ANNOUNCE_DISMISS_KEY, data.id); } catch (_) {}
+    box.classList.remove('visible');
+  };
+}
+
+async function loadAnnouncement() {
+  try {
+    const r = await fetch('/announcement', { cache: 'no-store' });
+    if (r.ok) showAnnouncement(await r.json());
+  } catch (_) {}
+}
+
+loadAnnouncement();
+setInterval(loadAnnouncement, 60000);
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) loadAnnouncement();
+});
+
 initLangs();
 loadModels();
 loadAppConfig();
@@ -2666,7 +2877,10 @@ ADMIN_HTML = r"""<!DOCTYPE html>
     <h1>Interpres-Atom — Адміністрування</h1>
     <div class="page-subtitle">Стан сервісу, статистика та налаштування перекладу</div>
   </div>
-  <button id="btn-refresh-status" onclick="refreshSystemStatus(true)">&#8635; Перевірити з'єднання</button>
+  <div style="display:flex; gap:8px;">
+    <button id="btn-refresh-status" onclick="refreshSystemStatus(true)">&#8635; Перевірити з'єднання</button>
+    <button id="btn-logout" onclick="adminLogout()" style="background:#fff; color:#374151; border:1px solid #d1d5db;">Вийти</button>
+  </div>
 </div>
 
 <!-- System status -->
@@ -2702,6 +2916,52 @@ ADMIN_HTML = r"""<!DOCTYPE html>
     <span id="system-user-ips">—</span>
   </div>
   <div id="system-message" class="system-message" role="status" aria-live="polite"></div>
+</div>
+
+<!-- Announcement -->
+<div class="card" id="announce-card">
+  <div style="display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap;">
+    <div class="gpu-chart-title">Оголошення для користувачів</div>
+    <label style="display:flex; align-items:center; gap:8px; margin:0; cursor:pointer;">
+      <input type="checkbox" id="ann_enabled" onchange="annPreview()"> Показувати на головній сторінці
+    </label>
+  </div>
+  <div style="margin-top:12px;">
+    <label for="ann_text">Текст (лише звичайний текст; посилання http(s) стануть клікабельними)</label>
+    <textarea id="ann_text" maxlength="500" rows="2" style="width:100%;" oninput="annPreview()"
+      placeholder="Напр.: 18.12 з 13:00 до 14:00 сервіс перекладу буде недоступний через оновлення."></textarea>
+    <div id="ann_counter" style="text-align:right; font-size:.75rem; color:#6b7280;">0 / 500</div>
+  </div>
+  <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(180px, 1fr)); gap:12px; margin-top:8px;">
+    <div>
+      <label for="ann_level">Важливість</label>
+      <select id="ann_level" onchange="annPreview()">
+        <option value="info">Інформація (синій)</option>
+        <option value="warning">Попередження (жовтий)</option>
+        <option value="critical">Критично (червоний, не закривається)</option>
+      </select>
+    </div>
+    <div>
+      <label for="ann_starts">Показувати з (необов'язково)</label>
+      <input type="datetime-local" id="ann_starts">
+    </div>
+    <div>
+      <label for="ann_ends">Показувати до (необов'язково)</label>
+      <input type="datetime-local" id="ann_ends">
+    </div>
+    <div style="display:flex; align-items:end;">
+      <label style="display:flex; align-items:center; gap:8px; margin:0; cursor:pointer;">
+        <input type="checkbox" id="ann_dismissible" checked> Користувач може закрити
+      </label>
+    </div>
+  </div>
+  <div style="margin-top:12px; font-size:.75rem; color:#6b7280;">Попередній перегляд</div>
+  <div id="ann_preview" style="margin-top:4px; padding:10px 14px; border-radius:10px; border:1px solid #e5e7eb; color:#6b7280; overflow-wrap:anywhere;">—</div>
+  <div class="btn-row" style="margin-top:12px;">
+    <button id="btn-save-ann" onclick="saveAnnouncement()">Зберегти оголошення</button>
+    <span class="status" id="ann-status" role="status" aria-live="polite"></span>
+  </div>
+  <div id="ann_meta" style="margin-top:6px; font-size:.75rem; color:#6b7280;"></div>
 </div>
 
 <!-- GPU history -->
@@ -3148,6 +3408,115 @@ function collectCfg() {
   };
 }
 
+async function adminLogout() {
+  // Basic auth has no real logout: replace the browser's cached credentials
+  // with invalid ones, then leave the admin area.
+  try {
+    await fetch('/admin/logout', {
+      headers: { Authorization: 'Basic ' + btoa('logout:logout') },
+      cache: 'no-store',
+    });
+  } catch (_) {}
+  window.location.href = '/';
+}
+
+const ANN_STYLES = {
+  info: ['#eff6ff', '#bfdbfe', '#1e3a8a', 'ℹ'],
+  warning: ['#fffbeb', '#fde68a', '#92400e', '⚠'],
+  critical: ['#fef2f2', '#fecaca', '#991b1b', '⛔'],
+};
+
+function annPreview() {
+  const text = document.getElementById('ann_text').value;
+  const level = document.getElementById('ann_level').value;
+  const enabled = document.getElementById('ann_enabled').checked;
+  const dismiss = document.getElementById('ann_dismissible');
+  dismiss.disabled = level === 'critical';
+  if (level === 'critical') dismiss.checked = false;
+  document.getElementById('ann_counter').textContent = `${text.length} / 500`;
+  const box = document.getElementById('ann_preview');
+  const [bg, border, color, icon] = ANN_STYLES[level] || ANN_STYLES.info;
+  if (!text.trim()) {
+    box.style.cssText += ';background:#fff;border-color:#e5e7eb;color:#6b7280;';
+    box.textContent = '—';
+    return;
+  }
+  box.style.background = bg; box.style.borderColor = border; box.style.color = color;
+  box.style.opacity = enabled ? '1' : '.55';
+  box.textContent = `${icon}  ${text.split(/\s+/).join(' ')}` + (enabled ? '' : '   (вимкнено)');
+}
+
+function annSetStatus(text, color) {
+  const el = document.getElementById('ann-status');
+  el.textContent = text; el.style.color = color || '';
+}
+
+function annToInput(iso) {
+  // UTC ISO from the server -> value for <input type="datetime-local">.
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (isNaN(d)) return '';
+  const pad = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function annFromInput(value) {
+  // Local time typed by the admin -> UTC ISO, independent of server time zone.
+  if (!value) return null;
+  const d = new Date(value);
+  return isNaN(d) ? null : d.toISOString();
+}
+
+function annMeta(a, pub) {
+  const parts = [];
+  if (a.updated_at) parts.push(`Збережено: ${new Date(a.updated_at).toLocaleString('uk-UA')}`);
+  if (a.enabled && pub) parts.push(pub.active ? 'Зараз показується користувачам' : 'Зараз не показується (поза вказаним часом)');
+  document.getElementById('ann_meta').textContent = parts.join(' · ');
+}
+
+async function loadAnnouncementAdmin() {
+  try {
+    const [a, pub] = await Promise.all([
+      fetchJson('/admin/announcement'), fetchJson('/announcement'),
+    ]);
+    document.getElementById('ann_enabled').checked = !!a.enabled;
+    document.getElementById('ann_text').value = a.text || '';
+    document.getElementById('ann_level').value = a.level || 'info';
+    document.getElementById('ann_dismissible').checked = a.dismissible !== false;
+    document.getElementById('ann_starts').value = annToInput(a.starts_at);
+    document.getElementById('ann_ends').value = annToInput(a.ends_at);
+    annPreview();
+    annMeta(a, pub);
+  } catch (e) {
+    annSetStatus('Не вдалося завантажити: ' + e.message, '#dc2626');
+  }
+}
+
+async function saveAnnouncement() {
+  const btn = document.getElementById('btn-save-ann');
+  btn.disabled = true;
+  annSetStatus('Зберігаю...');
+  try {
+    const body = {
+      enabled: document.getElementById('ann_enabled').checked,
+      text: document.getElementById('ann_text').value,
+      level: document.getElementById('ann_level').value,
+      dismissible: document.getElementById('ann_dismissible').checked,
+      starts_at: annFromInput(document.getElementById('ann_starts').value),
+      ends_at: annFromInput(document.getElementById('ann_ends').value),
+    };
+    const res = await fetchJson('/admin/announcement', {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body),
+    });
+    annSetStatus('Збережено', '#15803d');
+    annMeta(res.announcement, res.public);
+  } catch (e) {
+    annSetStatus('Помилка: ' + e.message, '#dc2626');
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 async function refreshSystemStatus(manual = false) {
   const button = document.getElementById('btn-refresh-status');
   const message = document.getElementById('system-message');
@@ -3171,7 +3540,17 @@ async function refreshSystemStatus(manual = false) {
       : 'Немає активних підключень';
     const gpuElement = document.getElementById('system-gpu');
     const gpus = data.gpu && Array.isArray(data.gpu.gpus) ? data.gpu.gpus : [];
-    if (data.gpu && data.gpu.available && gpus.length) {
+    if (data.gpu && data.gpu.available && data.gpu.source === 'ollama' && gpus.length) {
+      const used = gpus[0].memory_used_mib == null ? 0 : gpus[0].memory_used_mib / 1024;
+      const total = gpus[0].memory_total_mib ? ` / ${(gpus[0].memory_total_mib / 1024).toFixed(1)}` : '';
+      const models = Array.isArray(data.gpu.models) ? data.gpu.models : [];
+      gpuElement.textContent = models.length
+        ? `VRAM ${used.toFixed(1)}${total} GB · ${models.map(m => m.name).join(', ')}`
+        : 'Модель не завантажена у VRAM';
+      gpuElement.title = 'Дані з Ollama /api/ps: GPU на сервері Ollama. '
+        + 'Завантаження, температура й потужність недоступні без nvidia-smi на цьому хості.';
+      gpuElement.className = 'system-value ok';
+    } else if (data.gpu && data.gpu.available && gpus.length) {
       gpuElement.textContent = gpus.map(gpu => {
         const load = gpu.utilization_percent == null ? 'n/a' : `${gpu.utilization_percent}%`;
         const used = gpu.memory_used_mib == null ? '?' : (gpu.memory_used_mib / 1024).toFixed(1);
@@ -3199,10 +3578,12 @@ async function refreshSystemStatus(manual = false) {
       message.textContent = `З'єднання справне · ${data.ollama_latency_ms} мс · моделей: ${data.models_count}`;
       message.style.color = '#15803d';
     }
+    message.textContent += ` · перевірено о ${new Date().toLocaleTimeString('uk-UA')}`;
   } catch (error) {
     document.getElementById('system-ollama').className = 'system-value err';
     document.getElementById('system-ollama').innerHTML = '<span class="status-dot err"></span>Помилка';
-    message.textContent = 'Не вдалося отримати стан сервера: ' + error.message;
+    message.textContent = 'Не вдалося отримати стан сервера: ' + error.message
+      + ` · ${new Date().toLocaleTimeString('uk-UA')}`;
     message.style.color = '#dc2626';
   } finally {
     button.disabled = false;
@@ -3334,13 +3715,13 @@ function renderStatsRows() {
         <td style="padding:5px 8px; border-bottom:1px solid #f1f5f9;">${escapeHtml(t)}</td>
         <td style="padding:5px 8px; border-bottom:1px solid #f1f5f9;">${escapeHtml(r.ip)}</td>
         <td style="padding:5px 8px; border-bottom:1px solid #f1f5f9;">${escapeHtml(kindLabels[r.kind] || r.kind)}</td>
-        <td style="padding:5px 8px; border-bottom:1px solid #f1f5f9; max-width:200px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(r.file_ext)}</td>
+        <td style="padding:5px 8px; border-bottom:1px solid #f1f5f9; white-space:nowrap;">${escapeHtml(r.file_ext)}</td>
         <td style="padding:5px 8px; border-bottom:1px solid #f1f5f9;">${escapeHtml(r.lang_from)}→${escapeHtml(r.lang_to)}</td>
         <td style="padding:5px 8px; border-bottom:1px solid #f1f5f9; text-align:right;">${escapeHtml(r.chars)}</td>
         <td style="padding:5px 8px; border-bottom:1px solid #f1f5f9; text-align:right;">${escapeHtml(r.pages)}</td>
         <td style="padding:5px 8px; border-bottom:1px solid #f1f5f9; text-align:right;">${escapeHtml(r.duration)}</td>
         <td style="padding:5px 8px; border-bottom:1px solid #f1f5f9; color:${statusColors[r.status]||'#64748b'}; font-weight:500;">${escapeHtml(statusLabels[r.status] || r.status)}</td>
-        <td style="padding:5px 8px; border-bottom:1px solid #f1f5f9; color:#dc2626; max-width:250px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${escapeHtml(r.error)}">${escapeHtml(r.error)}</td>
+        <td style="padding:5px 8px; border-bottom:1px solid #f1f5f9; color:#dc2626; max-width:320px; white-space:normal; overflow-wrap:anywhere;" title="${escapeHtml(r.error)}">${escapeHtml(r.error)}</td>
       </tr>`;
     }).join('');
   document.getElementById('stats-tbody').innerHTML = rows || '<tr><td colspan="10" style="padding:20px; text-align:center; color:#94a3b8;">Немає даних за вибраними фільтрами</td></tr>';
@@ -3377,6 +3758,7 @@ loadSettings();
 loadStats();
 loadGpuHistory();
 refreshSystemStatus();
+loadAnnouncementAdmin();
 setInterval(refreshSystemStatus, 15000);
 setInterval(loadGpuHistory, 60000);
 window.addEventListener('resize', drawGpuHistory);
@@ -3480,6 +3862,7 @@ def admin_status():
 
 @app.get("/admin/stats")
 def admin_stats(limit: int = 100):
+    limit = max(1, min(limit, 1000))
     return JSONResponse({
         "summary": get_stats_summary(),
         "recent": get_recent_stats(limit),
@@ -3491,6 +3874,29 @@ def admin_stats_clear():
     clear_stats()
     return JSONResponse({"ok": True})
 
+
+
+@app.get("/announcement")
+def get_announcement():
+    return JSONResponse(ANNOUNCEMENT.public(), headers={"Cache-Control": "no-store"})
+
+
+@app.get("/admin/announcement")
+def admin_get_announcement():
+    return JSONResponse(ANNOUNCEMENT.get(), headers={"Cache-Control": "no-store"})
+
+
+@app.post("/admin/announcement")
+def admin_set_announcement(data: AnnouncementUpdate):
+    try:
+        saved = ANNOUNCEMENT.update(data)
+    except ValueError as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+    except OSError as exc:
+        log.error(f"Announcement save failed: {exc}")
+        return JSONResponse({"ok": False, "error": "Не вдалося зберегти"}, status_code=500)
+    log.info("Announcement updated: enabled=%s level=%s", saved["enabled"], saved["level"])
+    return JSONResponse({"ok": True, "announcement": saved, "public": ANNOUNCEMENT.public()})
 
 
 @app.get("/languages")
@@ -3529,14 +3935,18 @@ def admin_gpu_history(hours: int = 3):
     })
 
 
+def _public_config(cfg: dict) -> dict:
+    return {k: v for k, v in cfg.items() if k not in SECRET_CONFIG_KEYS}
+
+
 @app.get("/config")
 def get_config():
-    return JSONResponse(CFG)
+    return JSONResponse(_public_config(CFG))
 
 
 @app.get("/config/defaults")
 def get_defaults():
-    return JSONResponse(DEFAULTS)
+    return JSONResponse(_public_config(DEFAULTS))
 
 
 @app.post("/config")
@@ -4013,6 +4423,26 @@ async def heartbeat_leave(request: Request):
     return JSONResponse({"ok": True})
 
 
+def _set_admin_password_cli() -> int:
+    import getpass
+    pwd = getpass.getpass("Новий пароль адміністратора: ")
+    if len(pwd) < 10:
+        print("Пароль має містити щонайменше 10 символів.")
+        return 1
+    if getpass.getpass("Повторіть пароль: ") != pwd:
+        print("Паролі не збігаються.")
+        return 1
+    cfg = load_config()
+    cfg["auth_pass_hash"] = hash_password(pwd)
+    cfg.pop("auth_pass", None)
+    save_config(cfg)
+    print(f"Пароль збережено як хеш у {CONFIG_FILE}. Перезапустіть сервіс.")
+    return 0
+
+
 if __name__ == "__main__":
+    import sys
+    if "--set-admin-password" in sys.argv[1:]:
+        sys.exit(_set_admin_password_cli())
     import uvicorn
     uvicorn.run(app, host=HOST, port=PORT)
