@@ -72,7 +72,7 @@ class AdminPageTests(unittest.TestCase):
         self.assertFalse(referenced_ids - element_ids)
 
     def test_stats_values_are_html_escaped(self):
-        self.assertIn("${escapeHtml(r.filename)}", server.ADMIN_HTML)
+        self.assertIn("${escapeHtml(r.file_ext)}", server.ADMIN_HTML)
         self.assertIn("${escapeHtml(r.error)}", server.ADMIN_HTML)
         self.assertNotIn("${r.filename||''}", server.ADMIN_HTML)
         self.assertNotIn(">${r.error||''}</td>", server.ADMIN_HTML)

@@ -207,6 +207,8 @@ _stats_lock = threading.Lock()
 def _stats_conn():
     conn = sqlite3.connect(STATS_DB)
     conn.row_factory = sqlite3.Row
+    # Overwrite deleted rows instead of leaving them in free pages.
+    conn.execute("PRAGMA secure_delete = ON")
     try:
         yield conn
     finally:
@@ -248,6 +250,11 @@ def init_stats_db():
             )
         """)
         conn.execute("INSERT OR IGNORE INTO stats_totals (id) VALUES (1)")
+        # File names are document data and must not be kept; scrub rows
+        # written by older versions (the column stays for compatibility).
+        scrubbed = conn.execute(
+            "UPDATE stats SET filename = NULL WHERE filename IS NOT NULL"
+        ).rowcount
         conn.execute("""
             CREATE TABLE IF NOT EXISTS gpu_metrics (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -266,6 +273,10 @@ def init_stats_db():
             ON gpu_metrics(timestamp)
         """)
         conn.commit()
+    if scrubbed:
+        with _stats_conn() as conn:
+            conn.execute("VACUUM")
+        log.info(f"Removed file names from {scrubbed} stats record(s)")
 
 
 def _rotate_stats(conn):
@@ -306,10 +317,29 @@ def _rotate_stats(conn):
     """, (overflow,))
 
 
+_STAT_ERROR_MAX = 300
+
+
+def _sanitize_stat_error(error, filename: str | None) -> str | None:
+    """Keep only a short error text with no trace of the document name."""
+    if not error:
+        return None
+    text = str(error)
+    if filename:
+        base = filename.rsplit(".", 1)[0]
+        for name in sorted({filename, base}, key=len, reverse=True):
+            if name:
+                text = text.replace(name, "<file>")
+    return text[:_STAT_ERROR_MAX]
+
+
 def log_stat(**kwargs):
+    """Record technical statistics only: never file names or document text."""
     fields = ["timestamp", "ip", "kind", "filename", "file_ext",
               "lang_from", "lang_to", "chars", "pages", "duration",
               "status", "error"]
+    kwargs["error"] = _sanitize_stat_error(kwargs.get("error"), kwargs.get("filename"))
+    kwargs["filename"] = None
     values = [kwargs.get(f) for f in fields]
     if not values[0]:
         values[0] = datetime.datetime.now().isoformat(timespec="seconds")
@@ -2616,7 +2646,7 @@ ADMIN_HTML = r"""<!DOCTYPE html>
               <th style="padding:6px 8px; border-bottom:1px solid #e2e8f0; position:sticky; top:0; background:#f1f5f9; z-index:1;">Час</th>
               <th style="padding:6px 8px; border-bottom:1px solid #e2e8f0; position:sticky; top:0; background:#f1f5f9; z-index:1;">IP</th>
               <th style="padding:6px 8px; border-bottom:1px solid #e2e8f0; position:sticky; top:0; background:#f1f5f9; z-index:1;">Тип</th>
-              <th style="padding:6px 8px; border-bottom:1px solid #e2e8f0; position:sticky; top:0; background:#f1f5f9; z-index:1;">Файл</th>
+              <th style="padding:6px 8px; border-bottom:1px solid #e2e8f0; position:sticky; top:0; background:#f1f5f9; z-index:1;">Формат</th>
               <th style="padding:6px 8px; border-bottom:1px solid #e2e8f0; position:sticky; top:0; background:#f1f5f9; z-index:1;">Мови</th>
               <th style="padding:6px 8px; border-bottom:1px solid #e2e8f0; position:sticky; top:0; background:#f1f5f9; z-index:1;">Симв.</th>
               <th style="padding:6px 8px; border-bottom:1px solid #e2e8f0; position:sticky; top:0; background:#f1f5f9; z-index:1;">Стор.</th>
@@ -3166,7 +3196,7 @@ function renderStatsRows() {
     if (kind && row.kind !== kind) return false;
     if (status && row.status !== status) return false;
     if (!query) return true;
-    const haystack = [row.filename, row.ip, row.lang_from, row.lang_to, row.error]
+    const haystack = [row.file_ext, row.ip, row.lang_from, row.lang_to, row.error]
       .map(value => String(value ?? '').toLowerCase()).join(' ');
     return haystack.includes(query);
   });
@@ -3180,7 +3210,7 @@ function renderStatsRows() {
         <td style="padding:5px 8px; border-bottom:1px solid #f1f5f9;">${escapeHtml(t)}</td>
         <td style="padding:5px 8px; border-bottom:1px solid #f1f5f9;">${escapeHtml(r.ip)}</td>
         <td style="padding:5px 8px; border-bottom:1px solid #f1f5f9;">${escapeHtml(kindLabels[r.kind] || r.kind)}</td>
-        <td style="padding:5px 8px; border-bottom:1px solid #f1f5f9; max-width:200px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(r.filename)}</td>
+        <td style="padding:5px 8px; border-bottom:1px solid #f1f5f9; max-width:200px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(r.file_ext)}</td>
         <td style="padding:5px 8px; border-bottom:1px solid #f1f5f9;">${escapeHtml(r.lang_from)}→${escapeHtml(r.lang_to)}</td>
         <td style="padding:5px 8px; border-bottom:1px solid #f1f5f9; text-align:right;">${escapeHtml(r.chars)}</td>
         <td style="padding:5px 8px; border-bottom:1px solid #f1f5f9; text-align:right;">${escapeHtml(r.pages)}</td>
@@ -3699,7 +3729,7 @@ async def translate_file_endpoint(
                         yield f"data: {json.dumps({'type': 'stats', 'tok_in': event[1], 'tok_out': event[2]})}\n\n"
                     elif kind == "error":
                         final_error = event[1]
-                        log.warning(f"[{filename}] {event[1]}")
+                        log.warning(f"[{ext} file] {_sanitize_stat_error(event[1], filename)}")
                         yield f"data: {json.dumps({'type': 'error', 'text': event[1]})}\n\n"
                         return
                     elif kind == "stopped":
@@ -3728,13 +3758,13 @@ async def translate_file_endpoint(
                         return
             except req_lib.exceptions.Timeout:
                 final_error = "Timeout від сервера перекладу"
-                log.error(f"[{filename}] Timeout")
+                log.error(f"[{ext} file] Timeout")
                 yield log_event("ERROR: Timeout")
                 yield f"data: {json.dumps({'type': 'error', 'text': 'Сервер не встиг відповісти. Спробуйте пізніше.'})}\n\n"
                 return
             except Exception as e:
                 final_error = str(e)
-                log.error(f"[{filename}] {e}\n{traceback.format_exc()}")
+                log.error(f"[{ext} file] {_sanitize_stat_error(e, filename)}\n{traceback.format_exc()}")
                 yield log_event(f"ERROR: {e}")
                 yield log_event(traceback.format_exc())
                 yield f"data: {json.dumps({'type': 'error', 'text': 'Помилка сервера. Деталі в адмін-логах.'})}\n\n"
