@@ -28,11 +28,30 @@ DEFAULT = {
 
 
 def _parse_local(value: str | None) -> datetime.datetime | None:
+    """Parse an ISO time into an aware UTC datetime.
+
+    The admin page sends UTC ("...Z") converted from the browser's local
+    time, so the schedule follows the admin's clock, not the server's
+    time zone. A naive value is taken as server-local time.
+    """
     if not value:
         return None
-    dt = datetime.datetime.fromisoformat(value)
-    # Times come from <input type="datetime-local"> and are server-local.
-    return dt.replace(tzinfo=None)
+    dt = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if dt.tzinfo is None:
+        dt = dt.astimezone()
+    return dt.astimezone(datetime.timezone.utc)
+
+
+def _utcnow() -> datetime.datetime:
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def _aware(now: datetime.datetime | None) -> datetime.datetime:
+    if now is None:
+        return _utcnow()
+    if now.tzinfo is None:
+        now = now.astimezone()
+    return now.astimezone(datetime.timezone.utc)
 
 
 class AnnouncementUpdate(BaseModel):
@@ -91,7 +110,7 @@ class AnnouncementStore:
             raise ValueError("Час завершення має бути пізніше за час початку")
         if values["level"] == "critical":
             values["dismissible"] = False
-        values["updated_at"] = (now or datetime.datetime.now()).isoformat(timespec="seconds")
+        values["updated_at"] = _aware(now).isoformat(timespec="seconds")
         with self._lock:
             self._data = {**DEFAULT, **values}
             tmp = self.path + ".tmp"
@@ -103,7 +122,7 @@ class AnnouncementStore:
     def public(self, now: datetime.datetime | None = None) -> dict:
         """What the main page may see: only an active announcement."""
         data = self.get()
-        now = now or datetime.datetime.now()
+        now = _aware(now)
         active = bool(data["enabled"] and data["text"])
         try:
             starts, ends = _parse_local(data["starts_at"]), _parse_local(data["ends_at"])

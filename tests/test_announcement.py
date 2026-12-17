@@ -52,6 +52,17 @@ class StoreTests(unittest.TestCase):
         self.assertTrue(self.store.public(NOW.replace(hour=13, minute=30))["active"])
         self.assertFalse(self.store.public(NOW.replace(hour=14))["active"])
 
+    def test_time_zone_aware_window(self):
+        # 11:00Z..12:00Z is 13:00..14:00 in Kyiv (UTC+2).
+        self.store.update(upd(starts_at="2026-12-17T11:00:00.000Z",
+                              ends_at="2026-12-17T12:00:00.000Z"))
+        utc = datetime.timezone.utc
+        self.assertFalse(self.store.public(datetime.datetime(2026, 12, 17, 10, 59, tzinfo=utc))["active"])
+        self.assertTrue(self.store.public(datetime.datetime(2026, 12, 17, 11, 30, tzinfo=utc))["active"])
+        kyiv = datetime.timezone(datetime.timedelta(hours=2))
+        self.assertTrue(self.store.public(datetime.datetime(2026, 12, 17, 13, 30, tzinfo=kyiv))["active"])
+        self.assertFalse(self.store.public(datetime.datetime(2026, 12, 17, 14, 0, tzinfo=kyiv))["active"])
+
     def test_end_before_start_rejected(self):
         with self.assertRaises(ValueError):
             self.store.update(upd(starts_at="2026-12-17T14:00", ends_at="2026-12-17T13:00"))

@@ -3327,9 +3327,25 @@ function annSetStatus(text, color) {
   el.textContent = text; el.style.color = color || '';
 }
 
+function annToInput(iso) {
+  // UTC ISO from the server -> value for <input type="datetime-local">.
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (isNaN(d)) return '';
+  const pad = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function annFromInput(value) {
+  // Local time typed by the admin -> UTC ISO, independent of server time zone.
+  if (!value) return null;
+  const d = new Date(value);
+  return isNaN(d) ? null : d.toISOString();
+}
+
 function annMeta(a, pub) {
   const parts = [];
-  if (a.updated_at) parts.push(`Збережено: ${a.updated_at.replace('T', ' ')}`);
+  if (a.updated_at) parts.push(`Збережено: ${new Date(a.updated_at).toLocaleString('uk-UA')}`);
   if (a.enabled && pub) parts.push(pub.active ? 'Зараз показується користувачам' : 'Зараз не показується (поза вказаним часом)');
   document.getElementById('ann_meta').textContent = parts.join(' · ');
 }
@@ -3343,8 +3359,8 @@ async function loadAnnouncementAdmin() {
     document.getElementById('ann_text').value = a.text || '';
     document.getElementById('ann_level').value = a.level || 'info';
     document.getElementById('ann_dismissible').checked = a.dismissible !== false;
-    document.getElementById('ann_starts').value = a.starts_at || '';
-    document.getElementById('ann_ends').value = a.ends_at || '';
+    document.getElementById('ann_starts').value = annToInput(a.starts_at);
+    document.getElementById('ann_ends').value = annToInput(a.ends_at);
     annPreview();
     annMeta(a, pub);
   } catch (e) {
@@ -3362,8 +3378,8 @@ async function saveAnnouncement() {
       text: document.getElementById('ann_text').value,
       level: document.getElementById('ann_level').value,
       dismissible: document.getElementById('ann_dismissible').checked,
-      starts_at: document.getElementById('ann_starts').value || null,
-      ends_at: document.getElementById('ann_ends').value || null,
+      starts_at: annFromInput(document.getElementById('ann_starts').value),
+      ends_at: annFromInput(document.getElementById('ann_ends').value),
     };
     const res = await fetchJson('/admin/announcement', {
       method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body),
