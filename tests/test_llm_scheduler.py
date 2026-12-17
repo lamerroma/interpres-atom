@@ -1,4 +1,5 @@
 import json
+import unittest.mock
 import threading
 import time
 import unittest
@@ -182,3 +183,22 @@ class ServerIntegrationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HealthTests(unittest.TestCase):
+    def test_health_is_public_and_minimal(self):
+        resp = TestClient(server.app).get("/health")
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertEqual(body["status"], "ok")
+        self.assertEqual(body["version"], server.APP_VERSION)
+        self.assertNotIn(server.CFG["base_url"], resp.text)
+
+    def test_deep_health_reports_llm(self):
+        client = TestClient(server.app)
+        with patch.object(server.req_lib, "get", return_value=unittest.mock.Mock(status_code=200)):
+            self.assertEqual(client.get("/health?deep=1").json()["llm"], "ok")
+        with patch.object(server.req_lib, "get", side_effect=OSError("down")):
+            resp = client.get("/health?deep=1")
+        self.assertEqual(resp.status_code, 503)
+        self.assertEqual(resp.json()["status"], "degraded")

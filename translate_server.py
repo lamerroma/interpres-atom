@@ -3899,6 +3899,28 @@ def admin_set_announcement(data: AnnouncementUpdate):
     return JSONResponse({"ok": True, "announcement": saved, "public": ANNOUNCEMENT.public()})
 
 
+@app.get("/health")
+def health(deep: bool = False):
+    """Liveness check for monitoring. ``?deep=1`` also checks the LLM server.
+
+    Unauthenticated, so it reveals no addresses, model names or user data.
+    """
+    body = {"status": "ok", "version": APP_VERSION,
+            "active_jobs": len(_active), "llm_waiting": _llm.stats()["waiting"]}
+    if not deep:
+        return JSONResponse(body, headers={"Cache-Control": "no-store"})
+    try:
+        resp = req_lib.get(f"{_ollama_native_host()}/api/tags", timeout=3)
+        llm_ok = resp.status_code == 200
+    except Exception:
+        llm_ok = False
+    body["llm"] = "ok" if llm_ok else "unreachable"
+    if not llm_ok:
+        body["status"] = "degraded"
+    return JSONResponse(body, status_code=200 if llm_ok else 503,
+                        headers={"Cache-Control": "no-store"})
+
+
 @app.get("/languages")
 def get_languages():
     langs = sorted(LANG_MAP.keys(), key=lambda k: LANG_NAMES_UK[k].lower())

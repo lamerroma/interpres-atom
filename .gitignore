@@ -8,3 +8,7 @@ server-working-copy/
 translate_server – копія.txt
 announcement.json
 announcement.json.tmp
+.venv/
+*.whl
+*.tar.gz
+bench-results/
