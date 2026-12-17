@@ -1,0 +1,18 @@
+Interpres Atom
+Copyright 2026 lamerroma
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Third-party code
+----------------
+Code copied or adapted from other projects keeps its original license and
+copyright notice. Each such file or component is listed below with its
+source, license and the files it appears in.
+
+(none yet)
+
+Separate services (not part of this distribution)
+-------------------------------------------------
+PDFMathTranslate-next (AGPL-3.0) may be run alongside Interpres Atom as a
+separate container and called over its interface. Its code is not copied
+into this repository.
