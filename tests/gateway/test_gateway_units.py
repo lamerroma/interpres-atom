@@ -157,3 +157,56 @@ def test_client_helpers():
     assert gateway_api_key("t" * 20) == "t" * 20
     assert gateway_api_key("t" * 20, o, "j1", "file") == f"{'t' * 20}:{o}:j1:file"
     assert gateway_headers("t" * 20, job="j")["Authorization"] == f"Bearer {'t' * 20}::j"
+
+
+def test_grace_state_is_not_shortened():
+    async def go():
+        s = FairScheduler(1)
+        t = s.submit("m", "o", "J", "file")
+        await s.wait(t, 1)
+        w = s.submit("m", "p", None, "text")
+        s.release_after_grace(t, 0.1)
+        assert t.state == "grace"
+        s.release(t)                              # disconnect / finally again
+        assert s.cancel_job("m", "J") == 0        # repeated cancel
+        assert w.state == "waiting" and s.snapshot()["in_grace"] == 1
+        assert s.job_state("m", "J")["state"] == "cancelled"
+        await asyncio.sleep(0.15)
+        assert t.state == "done" and w.state == "active"
+        s.release(w)
+    run(go())
+
+
+def test_owner_memory_and_tombstones_are_bounded():
+    async def go():
+        s = FairScheduler(1, owner_ttl=0.0, max_cancelled_jobs=5, cancelled_job_ttl=0.05)
+        for i in range(600):
+            t = s.submit("m", f"owner{i}", None, "text")
+            s.release(t)
+        assert s.tracked()["owners"] < 300
+        for i in range(20):
+            s.cancel_job("m", f"j{i}")
+        assert s.tracked()["cancelled_jobs"] <= 5
+        await asyncio.sleep(0.06)
+        s.cancel_job("m", "late")
+        assert s.tracked()["cancelled_jobs"] == 1
+        # an expired tombstone no longer blocks the job tag
+        s.release(s.submit("m", "o", "j19", "text"))
+    run(go())
+
+
+def test_memory_budget_lease():
+    from ollama_gateway.budget import BudgetExceeded, MemoryBudget
+    b = MemoryBudget(max_bytes=100, max_requests=2)
+    a = b.acquire()
+    a.grow(60)
+    c = b.acquire()
+    with pytest.raises(BudgetExceeded):
+        c.grow(50)
+    with pytest.raises(BudgetExceeded):
+        b.acquire()                               # request count
+    a.release()
+    a.release()                                   # idempotent
+    c.grow(50)
+    c.release()
+    assert b.snapshot()["bytes"] == 0 and b.snapshot()["requests"] == 0

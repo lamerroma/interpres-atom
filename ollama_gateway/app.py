@@ -21,6 +21,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse, Response
 from starlette.types import Receive, Scope, Send
 
 from ollama_gateway import __version__, metrics
+from ollama_gateway.budget import BudgetExceeded, Lease, MemoryBudget
 from ollama_gateway.config import TAG_RE, Client, Settings
 from ollama_gateway.policy import KINDS
 from ollama_gateway.scheduler import (FairScheduler, JobCancelled, QueueFull,
@@ -78,6 +79,8 @@ class Gateway:
         self.scheduler = FairScheduler(settings.slots, settings.max_waiting,
                                        settings.max_waiting_per_owner,
                                        settings.cancelled_job_ttl)
+        self.budget = MemoryBudget(settings.max_inflight_bytes,
+                                   settings.max_inflight_requests)
         self._transport = transport
         self.http: Optional[httpx.AsyncClient] = None
         self._status_cache: tuple[float, dict] | None = None
@@ -160,17 +163,58 @@ class Gateway:
             raise GatewayError(403, "forbidden", "Admin token required.")
 
     # ── request body ────────────────────────────────────────────────────────
-    async def read_body(self, request: Request) -> bytes:
-        limit = self.settings.max_body_bytes
+    def lease(self) -> Lease:
+        """Count a request in the memory budget before its body is read."""
+        try:
+            return self.budget.acquire()
+        except BudgetExceeded:
+            self.scheduler.counters["rejected_memory_budget"] += 1
+            raise GatewayError(429, "busy", "Gateway is busy, try again later.",
+                               {"Retry-After": "10"}) from None
+
+    async def read_body(self, request: Request, lease: Lease,
+                        limit: Optional[int] = None) -> bytes:
+        """Read the body into RAM, reserving its bytes in ``lease`` first.
+
+        ``Content-Length`` is reserved before anything is read; chunked
+        bodies are reserved chunk by chunk before a chunk is kept.  Bounded
+        by ``limit`` (413), the shared budget (429) and ``body_timeout`` (408).
+        """
+        limit = self.settings.max_body_bytes if limit is None else limit
         declared = request.headers.get("content-length")
-        if declared and declared.isdigit() and int(declared) > limit:
-            raise GatewayError(413, "too_large", "Request body is too large.")
-        buf = bytearray()
-        async for chunk in request.stream():
-            buf += chunk
-            if len(buf) > limit:
+        expected = None
+        if declared is not None:
+            if not declared.isdigit():
+                raise GatewayError(400, "bad_request", "Bad Content-Length.")
+            expected = int(declared)
+            if expected > limit:
                 raise GatewayError(413, "too_large", "Request body is too large.")
-        return bytes(buf)
+        try:
+            if expected:
+                lease.grow(expected)
+            chunks: list[bytes] = []
+            size = 0
+            async with asyncio.timeout(self.settings.body_timeout):
+                async for chunk in request.stream():
+                    if not chunk:
+                        continue
+                    size += len(chunk)
+                    if size > limit or (expected is not None and size > expected):
+                        raise GatewayError(413, "too_large", "Request body is too large.")
+                    if expected is None:
+                        lease.grow(len(chunk))
+                    chunks.append(chunk)
+        except BudgetExceeded:
+            self.scheduler.counters["rejected_memory_budget"] += 1
+            raise GatewayError(429, "busy", "Gateway is busy, try again later.",
+                               {"Retry-After": "10"}) from None
+        except TimeoutError:
+            self.scheduler.counters["body_timeouts"] += 1
+            raise GatewayError(408, "body_timeout",
+                               "Request body was not received in time.") from None
+        body = b"".join(chunks)
+        chunks.clear()
+        return body
 
     def check_model(self, body: bytes) -> None:
         try:
@@ -202,6 +246,7 @@ class Gateway:
             "ollama": upstream["ollama"],
             "queue": self.scheduler.snapshot(),
             "counters": dict(self.scheduler.counters),
+            "memory": self.budget.snapshot(),
             "models": upstream["models"],
             "gpu": upstream["gpu"],
         }
@@ -260,10 +305,12 @@ class GatewayCall(Response):
     """
 
     def __init__(self, gw: Gateway, ident: Identity, path: str, body: bytes,
-                 content_type: str):
+                 content_type: str, lease: Lease):
         # not calling Response.__init__: status and headers come from Ollama
         self.background = None
         self.gw, self.ident, self.path, self.body = gw, ident, path, body
+        self.lease = lease
+        self.bytes_in = len(body)
         self.content_type = content_type or "application/json"
         self.disconnected = False
         self.outcome = "?"
@@ -285,6 +332,8 @@ class GatewayCall(Response):
         finally:
             watcher.cancel()
             results = await asyncio.gather(work, watcher, return_exceptions=True)
+            self.body = b""
+            self.lease.release()
             err = results[0]
             if isinstance(err, Exception) and not isinstance(err, ConnectionAbortedError):
                 # type only: exception messages could quote upstream data
@@ -293,7 +342,7 @@ class GatewayCall(Response):
                      "bytes_in=%d bytes_out=%d seconds=%.2f",
                      self.ident.client.name, self.ident.kind, self.path,
                      self.status, "disconnected" if self.disconnected else self.outcome,
-                     len(self.body), self.bytes_out, time.monotonic() - started)
+                     self.bytes_in, self.bytes_out, time.monotonic() - started)
 
     async def _send_error(self, send: Send, err: GatewayError) -> None:
         self.status = err.status
@@ -307,6 +356,9 @@ class GatewayCall(Response):
         upstream: Optional[httpx.Response] = None
         response_started = False
         upstream_complete = False
+        # True from the moment the request may have reached Ollama (even
+        # before response headers) until its body has been fully read
+        maybe_generating = False
         upstream_ct = ""
         try:
             try:
@@ -338,9 +390,11 @@ class GatewayCall(Response):
             req = gw.http.build_request("POST", self.path, content=self.body,
                                         headers={"content-type": self.content_type})
             try:
+                maybe_generating = True
                 async with asyncio.timeout_at(deadline):
                     upstream = await gw.http.send(req, stream=True)
             except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+                maybe_generating = False   # no connection: nothing reached Ollama
                 gw.last_upstream_ok = False
                 sched.counters["upstream_unavailable"] += 1
                 await self._send_error(send, GatewayError(
@@ -388,6 +442,7 @@ class GatewayCall(Response):
                                    "Ollama connection broke.")
                 return
             upstream_complete = True
+            maybe_generating = False
             await send({"type": "http.response.body", "body": b"", "more_body": False})
             self.outcome = "ok" if upstream.status_code < 400 else "upstream_status"
             sched.counters["completed"] += 1
@@ -404,18 +459,18 @@ class GatewayCall(Response):
             except Exception:
                 pass
         finally:
-            aborted = upstream is not None and not upstream_complete
-            if upstream is not None:
-                # closing an unfinished stream drops the TCP connection; Ollama
-                # then stops the generation at its next token
-                await upstream.aclose()
+            try:
+                if upstream is not None:
+                    # closing an unfinished stream drops the TCP connection;
+                    # Ollama then stops the generation at its next token
+                    await upstream.aclose()
+            except BaseException:  # noqa: BLE001 - the slot must still be freed
+                pass
             if ticket is not None:
-                if aborted and s.abort_grace > 0:
-                    # keep the slot a moment so the cancelled inference has
-                    # really left the GPU before the next call starts
-                    sched.counters["aborted_generations"] += 1
-                    asyncio.get_running_loop().call_later(
-                        s.abort_grace, sched.release, ticket)
+                if maybe_generating and not upstream_complete:
+                    # aborted after the request may have reached Ollama (also
+                    # before headers): hold the slot for the grace period
+                    sched.release_after_grace(ticket, s.abort_grace)
                 else:
                     sched.release(ticket)
 
@@ -483,8 +538,13 @@ def create_app(settings: Settings,
     @app.put("/gateway/v1/slots")
     async def set_slots(request: Request):
         gw.require_admin(request)
+        lease = gw.lease()
         try:
-            slots = int((await request.json()).get("slots"))
+            raw = await gw.read_body(request, lease, limit=1024)
+        finally:
+            lease.release()
+        try:
+            slots = int(json.loads(raw).get("slots"))
         except (ValueError, TypeError, AttributeError):
             raise GatewayError(400, "bad_request", "Body must be {\"slots\": N}.") from None
         if not 1 <= slots <= 64:
@@ -502,8 +562,10 @@ def create_app(settings: Settings,
         gw.identify(request)
         assert gw.http is not None
         path = request.url.path
-        body = await gw.read_body(request) if method == "POST" else None
+        lease = gw.lease()
         try:
+            body = (await gw.read_body(request, lease, limit=64 * 1024)
+                    if method == "POST" else None)
             resp = await gw.http.request(
                 method, path, content=body,
                 headers={"content-type": request.headers.get("content-type",
@@ -512,6 +574,8 @@ def create_app(settings: Settings,
         except httpx.HTTPError:
             raise GatewayError(502, "ollama_unavailable",
                                "Ollama server is unavailable.") from None
+        finally:
+            lease.release()
         if path in ("/api/tags", "/v1/models") and settings.allowed_models:
             return JSONResponse(_filter_models(path, resp, settings.allowed_models),
                                 status_code=resp.status_code)
@@ -530,10 +594,17 @@ def create_app(settings: Settings,
 
     async def queued(request: Request):
         ident = gw.identify(request)
-        body = await gw.read_body(request)
-        gw.check_model(body)
+        lease = gw.lease()
+        try:
+            body = await gw.read_body(request, lease)
+            gw.check_model(body)
+        except BaseException:
+            lease.release()
+            raise
+        # from here the lease is released by GatewayCall on every path
         return GatewayCall(gw, ident, request.url.path, body,
-                           request.headers.get("content-type", "application/json"))
+                           request.headers.get("content-type", "application/json"),
+                           lease)
 
     for p in QUEUED_PATHS:
         app.add_api_route(p, queued, methods=["POST"])

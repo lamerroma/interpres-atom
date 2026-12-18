@@ -10,7 +10,9 @@ Behaves like Ollama where the gateway cares:
   that the next call starts only after the previous inference really ended.
 
 Per-request knobs in ``options``: ``fake_tokens`` (default 5),
-``fake_delay`` seconds per token (default 0.01), ``fake_status`` (HTTP code).
+``fake_delay`` seconds per token (default 0.01), ``fake_status`` (HTTP code),
+``fake_header_delay`` seconds of "prompt processing" before response headers
+(the generation already counts as running and stops on disconnect).
 """
 
 from __future__ import annotations
@@ -131,7 +133,15 @@ class FakeOllama:
         watcher = asyncio.ensure_future(watch())
         openai = path.startswith("/v1/")
         stream = data.get("stream", not openai)
+        header_delay = float(opts.get("fake_header_delay", 0))
         try:
+            waited = 0.0
+            while waited < header_delay:
+                await asyncio.sleep(0.01)
+                waited += 0.01
+                if disconnected.is_set():
+                    gen.outcome = "disconnected"
+                    return
             if stream:
                 ctype = b"text/event-stream" if openai else b"application/x-ndjson"
                 await send({"type": "http.response.start", "status": 200,

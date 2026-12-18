@@ -471,3 +471,129 @@ def test_no_texts_or_tokens_in_logs(gw, fake, caplog):
     assert "call client=" in text                 # the gateway does log calls…
     for leak in (secret, IA, DT, MON, ADM, "ECHO"):
         assert leak not in text                   # …but never texts or tokens
+
+
+# ── review fixes (PR 13): memory budget, grace before headers / repeated cancel
+
+import socket  # noqa: E402
+
+
+def _raw_request(port, path, headers, body_parts, pause=0.0, close_early=False):
+    """Send a request with a chunked or slow body over a raw socket."""
+    s = socket.create_connection(("127.0.0.1", port), timeout=10)
+    head = f"POST {path} HTTP/1.1\r\nHost: x\r\n" + "".join(
+        f"{k}: {v}\r\n" for k, v in headers.items()) + "\r\n"
+    s.sendall(head.encode())
+    for part in body_parts:
+        s.sendall(part)
+        if pause:
+            time.sleep(pause)
+    if close_early:
+        s.close()
+        return None
+    data = b""
+    try:
+        while b"\r\n\r\n" not in data:
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+    finally:
+        s.close()
+    return int(data.split(b" ", 2)[1]) if data else None
+
+
+def _chunked(payload: bytes, size=500):
+    parts = [f"{len(payload[i:i + size]):x}\r\n".encode() + payload[i:i + size] + b"\r\n"
+             for i in range(0, len(payload), size)]
+    return parts + [b"0\r\n\r\n"]
+
+
+def test_memory_budget_refuses_instead_of_growing(fake):
+    fake.state.reset()
+    srv = make_gateway(fake.url, max_body_bytes=4000, max_inflight_bytes=6000,
+                       max_inflight_requests=50, body_timeout=0.5)
+    try:
+        t, _ = _stream_in_thread(srv, "holder", tokens=60, delay=0.02)
+        assert wait_until(lambda: "holder" in gens_by_text(fake))
+        big = "x" * 3000
+        results = []
+
+        def send():
+            r = post(srv, big, token=DT, owner=f"o{threading.get_ident()}")
+            results.append(r.status_code)
+
+        th = [threading.Thread(target=send) for _ in range(4)]
+        for x in th:
+            x.start()
+        assert wait_until(lambda: status(srv)["queue"]["waiting"] >= 1)
+        time.sleep(0.2)
+        mem = status(srv)["memory"]
+        assert mem["bytes"] <= 6000                  # never above the budget
+        # chunked body larger than what is left in the budget -> 429
+        code = _raw_request(srv.port, "/api/chat",
+                            {"Authorization": f"Bearer {IA}", "Transfer-Encoding": "chunked",
+                             "Content-Type": "application/json"},
+                            _chunked(json.dumps(body("y" * 3500)).encode()))
+        assert code == 429
+        for x in th:
+            x.join(20)
+        t.join(10)
+        assert sorted(results).count(429) >= 2 and 200 in results
+        # slow body -> 408 and its reservation is returned
+        code = _raw_request(srv.port, "/api/chat",
+                            {"Authorization": f"Bearer {IA}", "Content-Length": "100",
+                             "Content-Type": "application/json"},
+                            [b"{", b'"a'], pause=0.4)
+        assert code == 408
+        # client that disconnects in the middle of its body
+        _raw_request(srv.port, "/api/chat",
+                     {"Authorization": f"Bearer {IA}", "Content-Length": "3000"},
+                     [b"{" * 100], close_early=True)
+        assert wait_until(lambda: status(srv)["memory"]["bytes"] == 0
+                          and status(srv)["memory"]["requests"] == 0, timeout=3)
+        # oversized declared body -> 413 before reading
+        code = _raw_request(srv.port, "/api/chat",
+                            {"Authorization": f"Bearer {IA}", "Content-Length": "999999"}, [])
+        assert code == 413
+        assert ndjson_text(post(srv, "still fine").text) == "ECHO:still fine"
+    finally:
+        srv.stop()
+
+
+def test_admin_body_is_bounded(gw):
+    r = httpx.put(gw.url + "/gateway/v1/slots", content=b"{" + b" " * 5000 + b"}",
+                  headers={"Authorization": f"Bearer {ADM}"})
+    assert r.status_code == 413
+
+
+def test_cancel_before_headers_keeps_grace(gw, fake):
+    b = body("slow prompt eval", tokens=5)
+    b["options"]["fake_header_delay"] = 3.0
+    box = {}
+
+    def run():
+        box["r"] = httpx.post(gw.url + "/api/chat", json=b,
+                              headers=auth(DT, "a", "PRE", "file"), timeout=10)
+
+    t = threading.Thread(target=run)
+    t.start()
+    assert wait_until(lambda: "slow prompt eval" in gens_by_text(fake))
+    nxt, nbox = _stream_in_thread(gw, "after pre-header cancel", token=IA, owner="b")
+    assert wait_until(lambda: status(gw)["queue"]["waiting"] == 1)
+    t_cancel = time.monotonic()
+    assert httpx.delete(gw.url + "/gateway/v1/jobs/PRE", headers=auth(DT)).json() == {"cancelled": 1}
+    # repeated cancel during the grace period changes nothing
+    assert httpx.delete(gw.url + "/gateway/v1/jobs/PRE", headers=auth(DT)).json() == {"cancelled": 0}
+    q = status(gw)["queue"]
+    assert q["in_grace"] == 1 and q["waiting"] == 1
+    t.join(5)
+    nxt.join(10)
+    assert box["r"].status_code == 409
+    gens = gens_by_text(fake)
+    pre, after = gens["slow prompt eval"], gens["after pre-header cancel"]
+    assert pre.outcome == "disconnected"
+    assert after.started >= pre.ended
+    assert after.started - t_cancel >= 0.2 * 0.9      # abort_grace in make_gateway
+    assert ndjson_text(nbox["resp"].text) == "ECHO:after pre-header cancel"
+    assert status(gw)["counters"]["aborted_generations"] == 1

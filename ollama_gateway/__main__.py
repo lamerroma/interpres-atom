@@ -42,6 +42,9 @@ def main() -> int:
         access_log=False,          # paths only, but keep logs minimal
         server_header=False,
         proxy_headers=False,
+        # bound open connections: request bodies are additionally bounded
+        # by GATEWAY_MAX_INFLIGHT_BYTES / _REQUESTS; extra room for status
+        limit_concurrency=settings.max_inflight_requests + 32,
         ssl_certfile=cert or None,
         ssl_keyfile=key or None,
         log_level=os.environ.get("GATEWAY_LOG_LEVEL", "info").lower(),

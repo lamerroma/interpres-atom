@@ -52,7 +52,14 @@ class Settings:
     abort_grace: float = 1.0
     # how long a cancelled job tag stays refused (late retries of its chunks)
     cancelled_job_ttl: float = 600.0
-    max_body_bytes: int = 8 * 1024 * 1024
+    max_body_bytes: int = 2 * 1024 * 1024
+    # total RAM for request bodies held by the gateway (inbound + queued +
+    # active); keep well below the process memory limit (Compose: 256 MiB)
+    max_inflight_bytes: int = 64 * 1024 * 1024
+    # requests holding a body at once (inbound + queued + active + grace)
+    max_inflight_requests: int = 256
+    # time allowed to receive one request body
+    body_timeout: float = 30.0
     allowed_models: tuple[str, ...] = ()
     clients: tuple[Client, ...] = ()
     monitor_token: Optional[str] = field(default=None, repr=False)
@@ -71,6 +78,12 @@ class Settings:
             raise ConfigError("GATEWAY_SLOTS must be >= 1")
         if self.max_waiting < 1 or self.max_waiting_per_owner < 1:
             raise ConfigError("queue limits must be >= 1")
+        if self.max_body_bytes < 1 or self.max_inflight_bytes < self.max_body_bytes:
+            raise ConfigError("GATEWAY_MAX_INFLIGHT_BYTES must be >= GATEWAY_MAX_BODY_BYTES >= 1")
+        if self.max_inflight_requests < self.slots:
+            raise ConfigError("GATEWAY_MAX_INFLIGHT_REQUESTS must be >= GATEWAY_SLOTS")
+        if self.body_timeout <= 0:
+            raise ConfigError("GATEWAY_BODY_TIMEOUT must be > 0")
         if self.abort_grace < 0 or self.cancelled_job_ttl < 0:
             raise ConfigError("abort_grace and cancelled_job_ttl must be >= 0")
         for name in ("queue_timeout", "connect_timeout", "read_timeout",
@@ -180,7 +193,10 @@ def from_env(env: Optional[Mapping[str, str]] = None) -> Settings:
         request_timeout=_num(env, "GATEWAY_REQUEST_TIMEOUT", 1800.0),
         abort_grace=_num(env, "GATEWAY_ABORT_GRACE", 1.0),
         cancelled_job_ttl=_num(env, "GATEWAY_CANCELLED_JOB_TTL", 600.0),
-        max_body_bytes=_num(env, "GATEWAY_MAX_BODY_BYTES", 8 * 1024 * 1024, int),
+        max_body_bytes=_num(env, "GATEWAY_MAX_BODY_BYTES", 2 * 1024 * 1024, int),
+        max_inflight_bytes=_num(env, "GATEWAY_MAX_INFLIGHT_BYTES", 64 * 1024 * 1024, int),
+        max_inflight_requests=_num(env, "GATEWAY_MAX_INFLIGHT_REQUESTS", 256, int),
+        body_timeout=_num(env, "GATEWAY_BODY_TIMEOUT", 30.0),
         allowed_models=models,
         clients=tuple(clients),
         monitor_token=_secret(env, "GATEWAY_MONITOR_TOKEN"),

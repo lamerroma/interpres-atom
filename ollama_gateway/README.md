@@ -38,9 +38,12 @@ read-only FS, без swap, без capabilities).
 | `GATEWAY_QUEUE_TIMEOUT` | `900` с | Найдовше очікування в черзі (інакше 503 + `Retry-After`). |
 | `GATEWAY_CONNECT_TIMEOUT` / `GATEWAY_READ_TIMEOUT` | `10` / `300` с | З'єднання з Ollama / пауза між фрагментами відповіді. |
 | `GATEWAY_REQUEST_TIMEOUT` | `1800` с | Загальна межа одного виклику. |
-| `GATEWAY_ABORT_GRACE` | `1.0` с | Після перерваної генерації слот утримується стільки, щоб Ollama встигла зупинити інференс. |
+| `GATEWAY_ABORT_GRACE` | `1.0` с | Якщо виклик перервано після того, як запит міг дійти до Ollama (також до отримання headers), слот переходить у стан `grace` і утримується стільки часу; повторний cancel, розрив чи release його не скорочують. Евристика, не гарантія зупинки GPU. |
 | `GATEWAY_CANCELLED_JOB_TTL` | `600` с | Скільки нові виклики скасованого завдання відхиляються (409). |
-| `GATEWAY_MAX_BODY_BYTES` | 8 MiB | Розмір тіла запиту (інакше 413). |
+| `GATEWAY_MAX_BODY_BYTES` | 2 MiB | Розмір тіла одного запиту (інакше 413). |
+| `GATEWAY_MAX_INFLIGHT_BYTES` | 64 MiB | Загальна квота RAM для тіл усіх запитів (прийом + черга + виконання). Байти резервуються до читання (`Content-Length`) або по фрагментах (chunked); перевищення — 429 `busy`. Має бути значно меншою за ліміт пам'яті процесу (Compose: 256 MiB). |
+| `GATEWAY_MAX_INFLIGHT_REQUESTS` | `256` | Запитів із тілом одночасно (прийом + черга + виконання + grace), інакше 429; uvicorn додатково обмежує з'єднання (`limit_concurrency` = це значення + 32). |
+| `GATEWAY_BODY_TIMEOUT` | `30` с | Час на отримання тіла запиту (інакше 408). |
 | `GATEWAY_ALLOWED_MODELS` | усі | Перелік дозволених моделей через кому (інакше 403); фільтрує `/api/tags`, `/v1/models`. |
 | `GATEWAY_GPU_METRICS` | `auto` | `auto` / `nvidia-smi` / `off`. |
 | `GATEWAY_TLS_CERT` / `GATEWAY_TLS_KEY` | — | Увімкнути HTTPS. |
@@ -81,7 +84,7 @@ Authorization: Bearer <токен>[:<власник>[:<завдання>[:<ви�
 Помилки шлюзу: для `/api/*` — `{"error": "...", "code": "..."}`, для `/v1/*` —
 `{"error": {"message", "type", "code"}}`. Коди: `unauthorized` 401,
 `kind_not_allowed`/`model_not_allowed`/`forbidden` 403, `cancelled` 409,
-`too_large` 413, `queue_full` 429, `ollama_unavailable`/`ollama_error` 502,
+`body_timeout` 408, `too_large` 413, `queue_full`/`busy` 429, `ollama_unavailable`/`ollama_error` 502,
 `queue_timeout` 503, `ollama_timeout` 504. Якщо потік уже почався, помилка
 приходить останнім рядком потоку (NDJSON або `data:`-подія SSE) з тим самим
 `code`; для не-потокового JSON з'єднання обривається.
@@ -94,7 +97,7 @@ Authorization: Bearer <токен>[:<власник>[:<завдання>[:<ви�
 |---|---|---|
 | `GET /gateway/health` | без токена | `{"status":"ok"}` — лише «процес живий» |
 | `GET /gateway/v1/status` | монітор, адмін або модуль | див. нижче |
-| `GET /gateway/v1/jobs/{job}` | модуль-власник | `{"state":"running\|waiting\|idle\|cancelled","ahead":N,"active":N,"waiting":N}` |
+| `GET /gateway/v1/jobs/{job}` | модуль-власник | `{"state":"running\|waiting\|stopping\|idle\|cancelled","ahead":N,"active":N,"waiting":N}` |
 | `DELETE /gateway/v1/jobs/{job}` | модуль-власник | `{"cancelled": N}` — скасовано очікуваних і активних викликів |
 | `PUT /gateway/v1/slots` `{"slots":N}` | адмін | `{"slots":N}`, 1…64 |
 
@@ -108,7 +111,9 @@ Authorization: Bearer <токен>[:<власник>[:<завдання>[:<ви�
             "active_by_kind": {"text": 0, "file": 1},
             "waiting_by_kind": {"text": 1, "file": 2},
             "owners_waiting": 2, "oldest_wait_seconds": 4.2,
-            "max_waiting": 200, "max_waiting_per_owner": 20},
+            "in_grace": 0, "max_waiting": 200, "max_waiting_per_owner": 20},
+  "memory": {"requests": 4, "max_requests": 256, "bytes": 18432,
+             "max_bytes": 67108864, "rejected": 0},
   "counters": {"submitted": 120, "granted": 117, "completed": 110,
                "cancelled_by_api": 2, "client_disconnects": 1, "aborted_generations": 3,
                "upstream_unavailable": 0, "queue_timeouts": 0, "rejected_queue_full": 0},
