@@ -65,7 +65,7 @@ from admin_auth import (
 )
 from announcement import AnnouncementStore, AnnouncementUpdate
 from session_store import (
-    OWNER_COOKIE, ActiveJobs, Job, JobLimitError, ResultStore,
+    OWNER_COOKIE, ActiveJobs, Job, JobLimitError, ResultQuotaError, ResultStore,
     new_owner_token, valid_owner_token,
 )
 import glossary as glossary_mod
@@ -653,7 +653,15 @@ def _start_job(request: Request, kind: str):
         return None, None, StreamingResponse(
             reject(), media_type="text/event-stream", status_code=429)
     return request_id, job, None
-_results = ResultStore(ttl_seconds=RESULT_TTL)
+_MIB = 1024 * 1024
+# RAM quotas for finished results (file + preview), see session_store.
+RESULT_MAX_MB = _env_int("INTERPRES_RESULT_MAX_MB", 1024, 1)
+RESULT_MAX_MB_PER_USER = _env_int("INTERPRES_RESULT_MAX_MB_PER_USER", 200, 1)
+RESULT_MAX_PER_USER = _env_int("INTERPRES_RESULT_MAX_PER_USER", 10, 1)
+_results = ResultStore(ttl_seconds=RESULT_TTL,
+                       max_total_bytes=RESULT_MAX_MB * _MIB,
+                       max_owner_bytes=RESULT_MAX_MB_PER_USER * _MIB,
+                       max_owner_items=RESULT_MAX_PER_USER)
 
 
 _STATS_PURGE_EVERY = 3600
@@ -5008,7 +5016,15 @@ async def translate_file_endpoint(
                         return
                     elif kind == "done":
                         _, out_filename, mime, data = event
-                        file_id = _results.put(owner, out_filename, data, mime)
+                        try:
+                            file_id = _results.put(owner, out_filename, data, mime)
+                        except ResultQuotaError:
+                            final_error = "result_quota"
+                            log.warning(f"[{ext} file] result quota exceeded "
+                                        f"({len(data)} bytes)")
+                            yield f"data: {json.dumps({'type': 'error', 'text': error_codes.message('result_quota')})}\n\n"
+                            yield f"data: {json.dumps({'type': 'done'})}\n\n"
+                            return
                         final_status = "success"
                         yield f"data: {json.dumps({'type': 'download', 'url': f'/download/{file_id}', 'filename': out_filename, 'result_id': file_id})}\n\n"
                         # Generate HTML preview for DOCX files
@@ -5016,8 +5032,10 @@ async def translate_file_endpoint(
                             try:
                                 import mammoth as _mammoth
                                 html_val = sanitize_html(_mammoth.convert_to_html(io.BytesIO(data)).value)
-                                _results.set_preview(file_id, owner, html_val.encode("utf-8"))
-                                yield f"data: {json.dumps({'type': 'preview', 'url': f'/preview/{file_id}'})}\n\n"
+                                if _results.set_preview(file_id, owner, html_val.encode("utf-8")):
+                                    yield f"data: {json.dumps({'type': 'preview', 'url': f'/preview/{file_id}'})}\n\n"
+                                else:
+                                    yield f"data: {json.dumps({'type': 'log', 'text': 'Перегляд не створено: перевищено ліміт пам’яті для результатів'})}\n\n"
                             except ImportError:
                                 yield f"data: {json.dumps({'type': 'log', 'text': 'Перегляд недоступний: встановіть mammoth (pip install mammoth)'})}\n\n"
                             except Exception as _e:
