@@ -402,6 +402,73 @@ class OllamaClientTests(unittest.TestCase):
             send_chunk(conn, b'{"message": {"content": "ha')   # no newline, then silence
         self._cancel_after(self._stalled(partial))
 
+    def test_cancel_after_headers_when_response_closes_connection(self):
+        # HTTP/1.0 and "Connection: close": http.client detaches conn.sock and
+        # the response reads from the socket alone; cancel must still work.
+        for head in (b"HTTP/1.0 200 OK\r\nContent-Type: application/x-ndjson\r\n\r\n",
+                     b"HTTP/1.1 200 OK\r\nConnection: close\r\n"
+                     b"Content-Type: application/x-ndjson\r\n\r\n"):
+            with self.subTest(head=head[:20]):
+                def stalled(conn, head=head):
+                    conn.sendall(head + b'{"message": {"content": "a"}}\n')
+                self._cancel_after(self._stalled(stalled))
+
+    def test_deadline_after_headers_when_response_closes_connection(self):
+        def stalled(conn):
+            conn.sendall(b"HTTP/1.0 200 OK\r\n\r\n")
+        srv = self._stalled(stalled)
+        t0 = time.monotonic()
+        with self.assertRaises(EngineTimeout):
+            self.client(srv, read_timeout=60, total_timeout=0.5).chat("p", threading.Event())
+        self.assertLess(time.monotonic() - t0, 2)
+        self.assertTrue(srv.closed_by_client.wait(2))
+
+    def _hanging_connect(self):
+        """A listener whose backlog is full: new connects hang in SYN_SENT."""
+        lst = socket.socket()
+        lst.bind(("127.0.0.1", 0))
+        lst.listen(0)
+        port = lst.getsockname()[1]
+        fill = []
+        for _ in range(6):
+            c = socket.socket()
+            c.setblocking(False)
+            c.connect_ex(("127.0.0.1", port))
+            fill.append(c)
+        time.sleep(0.2)
+        self.addCleanup(lambda: [x.close() for x in fill + [lst]])
+        return f"http://127.0.0.1:{port}"
+
+    def test_cancel_during_connect(self):
+        url = self._hanging_connect()
+        cancel = threading.Event()
+        threading.Timer(0.3, cancel.set).start()
+        t0 = time.monotonic()
+        with self.assertRaises(Cancelled):
+            OllamaChatClient(url, "m", connect_timeout=30).chat("p", cancel)
+        self.assertLess(time.monotonic() - t0, 2)
+
+    def test_deadline_and_connect_timeout_during_connect(self):
+        url = self._hanging_connect()
+        t0 = time.monotonic()
+        with self.assertRaises(EngineTimeout):
+            OllamaChatClient(url, "m", connect_timeout=30, read_timeout=60,
+                             total_timeout=0.5).chat("p", threading.Event())
+        self.assertLess(time.monotonic() - t0, 2)
+        t0 = time.monotonic()
+        with self.assertRaises((EngineTimeout, EngineUnavailable)):
+            OllamaChatClient(url, "m", connect_timeout=0.4).chat("p", threading.Event())
+        self.assertLess(time.monotonic() - t0, 2)
+
+    def test_no_worker_threads_left(self):
+        before = {t for t in threading.enumerate() if t.name == "ollama-watch"}
+        self.test_cancel_after_headers_when_response_closes_connection()
+        self.test_cancel_during_connect()
+        self.test_streams_and_collects()
+        time.sleep(0.2)
+        left = {t for t in threading.enumerate() if t.name == "ollama-watch"} - before
+        self.assertEqual(left, set())
+
     def test_cancel_mid_stream_from_token_callback(self):
         cancel = threading.Event()
         srv = self.serve(send_lines(ndjson("a", "b", "c")))

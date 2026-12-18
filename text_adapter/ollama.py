@@ -5,10 +5,13 @@ Transport is the standard library ``http.client`` on purpose:
 * it goes only to the configured host and port: no proxy from the
   environment (``HTTP_PROXY``/``HTTPS_PROXY``/``ALL_PROXY``), no redirects
   (a 3xx answer is an error), no ``.netrc`` credentials;
-* the adapter owns the socket, so cancellation and the total deadline are
-  enforced from a watcher thread by shutting the socket down.  This also
-  interrupts a request that is still waiting for headers, a stalled peer and
-  a line that never ends.  Closing the connection is how Ollama is told to
+* the adapter creates and owns the raw socket before connecting (a polled
+  non-blocking connect), hands it to ``HTTPConnection`` and keeps its own
+  reference: http.client detaches ``conn.sock`` when the response closes
+  the connection (HTTP/1.0, ``Connection: close``), but the watcher still
+  shuts the real socket down.  Cancellation and the total deadline thus
+  interrupt connecting, waiting for headers, a stalled peer and a line
+  that never ends.  Closing the connection is how Ollama is told to
   stop generating; whether the GPU is freed at once must be confirmed with
   the live test (docs/v2/adapters/TEXT.md).
 
@@ -22,10 +25,13 @@ No text, prompt or response is logged; log lines carry only codes.
 
 from __future__ import annotations
 
+import errno
 import http.client
 import json
 import logging
+import select
 import socket
+import ssl
 import threading
 import time
 from dataclasses import dataclass
@@ -75,7 +81,7 @@ class _Watch:
         self.clock = clock
         self.poll = poll
         self.reason: Optional[str] = None     # "cancel" | "deadline"
-        self.conn: Optional[http.client.HTTPConnection] = None
+        self.sock: Optional[socket.socket] = None
         self._done = threading.Event()
         self._thread = threading.Thread(target=self._run, name="ollama-watch", daemon=True)
 
@@ -100,18 +106,22 @@ class _Watch:
             return
 
     def kill(self):
-        conn = self.conn
-        sock = getattr(conn, "sock", None) if conn is not None else None
+        # The raw socket, not conn.sock: http.client detaches conn.sock when
+        # the response will close the connection (HTTP/1.0, Connection:
+        # close) but the response still reads from this socket.
+        sock = self.sock
         if sock is not None:
             try:
                 sock.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
-        if conn is not None:
             try:
-                conn.close()
+                sock.close()
             except OSError:
                 pass
+
+    def stopped(self) -> bool:
+        return self.cancel.is_set() or self.clock() >= self.deadline
 
     def check(self):
         """Raise the error that matches why the connection was killed."""
@@ -143,20 +153,61 @@ class OllamaChatClient:
         self._clock = clock
 
     # ── transport ───────────────────────────────────────────────────────────
-    def _connection(self, timeout: float) -> http.client.HTTPConnection:
-        cls = (http.client.HTTPSConnection if self.scheme == "https"
-               else http.client.HTTPConnection)
-        return cls(self.hostname, self.port, timeout=timeout)
+    def _open_socket(self, watch: Optional["_Watch"], timeout: float) -> socket.socket:
+        """Connect with a socket the watcher owns from the start.
 
-    def _request(self, conn, method: str, path: str, body: Optional[bytes],
-                 read_timeout: float):
-        conn.connect()                      # bounded by connect timeout
-        conn.sock.settimeout(read_timeout)  # then per-recv read timeout
-        headers = {"Accept": "application/x-ndjson, application/json"}
+        The connect is non-blocking and polled, so a cancel or the deadline
+        interrupts it too.  (Name resolution itself is not interruptible;
+        use an IP address or a local resolver for the Ollama host.)"""
+        infos = socket.getaddrinfo(self.hostname, self.port, type=socket.SOCK_STREAM)
+        last: Optional[Exception] = None
+        for family, kind, proto, _, addr in infos:
+            sock = socket.socket(family, kind, proto)
+            if watch is not None:
+                watch.sock = sock
+            try:
+                sock.setblocking(False)
+                err = sock.connect_ex(addr)
+                limit = time.monotonic() + timeout
+                while err in (errno.EINPROGRESS, errno.EALREADY, errno.EWOULDBLOCK):
+                    if watch is not None and watch.stopped():
+                        watch.check()
+                    if time.monotonic() >= limit:
+                        raise socket.timeout("connect")
+                    _, writable, _ = select.select([], [sock], [], 0.05)
+                    if writable:
+                        err = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                        break
+                if err not in (0, errno.EISCONN):
+                    raise OSError(err, "connect failed")
+                sock.setblocking(True)
+                if self.scheme == "https":
+                    sock.settimeout(timeout)
+                    sock = ssl.create_default_context().wrap_socket(
+                        sock, server_hostname=self.hostname)
+                    if watch is not None:
+                        watch.sock = sock
+                return sock
+            except (OSError, Cancelled, EngineTimeout) as e:
+                sock.close()
+                if not isinstance(e, OSError):
+                    raise
+                last = e
+        raise last or OSError("no address")
+
+    def _request(self, method: str, path: str, body: Optional[bytes],
+                 connect_timeout: float, read_timeout: float,
+                 watch: Optional["_Watch"] = None):
+        sock = self._open_socket(watch, connect_timeout)
+        sock.settimeout(read_timeout)           # per-recv read timeout
+        conn = http.client.HTTPConnection(self.hostname, self.port)
+        conn.sock = sock                         # never connects by itself
+        headers = {"Accept": "application/x-ndjson, application/json",
+                   "Connection": "close"}
         if body is not None:
             headers["Content-Type"] = "application/json"
         conn.request(method, self.prefix + path, body=body, headers=headers)
-        return conn.getresponse()
+        return conn, conn.getresponse()
 
     # ── chat ────────────────────────────────────────────────────────────────
     def chat(self, prompt: str, cancel: threading.Event,
@@ -177,12 +228,11 @@ class OllamaChatClient:
                 "num_predict": self.num_predict,
             },
         }, ensure_ascii=False).encode("utf-8")
-        conn = self._connection(self.connect_timeout)
         watch = _Watch(cancel, self._clock() + self.total_timeout, self._clock)
-        watch.conn = conn
         with watch:
             try:
-                resp = self._request(conn, "POST", "/api/chat", body, self.read_timeout)
+                _, resp = self._request("POST", "/api/chat", body,
+                                        self.connect_timeout, self.read_timeout, watch)
                 watch.check()
                 self._check_status(resp.status)
                 return self._collect(resp, on_token, watch)
@@ -195,7 +245,7 @@ class OllamaChatClient:
                 raise EngineTimeout() from e
             except Exception as e:
                 # OSError, HTTPException, or what http.client raises when the
-                # watcher closes the connection under it (ValueError,
+                # watcher closes the socket under it (ValueError,
                 # AttributeError): report why it was closed, else unavailable.
                 watch.check()
                 log.warning("Ollama chat transport error: %s", type(e).__name__)
@@ -263,13 +313,17 @@ class OllamaChatClient:
         """Reachability and model presence, without the server address."""
         info = {"ok": False, "engine": "ollama", "model": self.model,
                 "model_available": None, "error": None}
-        conn = self._connection(timeout)
+        watch = _Watch(threading.Event(), self._clock() + 2 * timeout, self._clock)
         try:
-            resp = self._request(conn, "GET", "/api/tags", None, timeout)
-            if resp.status != 200:
-                info["error"] = f"HTTP {resp.status}"
-                return info
-            data = json.loads(resp.read(_MAX_BODY))
+            with watch:
+                try:
+                    _, resp = self._request("GET", "/api/tags", None, timeout, timeout, watch)
+                    if resp.status != 200:
+                        info["error"] = f"HTTP {resp.status}"
+                        return info
+                    data = json.loads(resp.read(_MAX_BODY))
+                finally:
+                    watch.kill()
             names = {m.get("name") for m in data.get("models", []) if isinstance(m, dict)}
             wanted = {self.model}
             if ":" not in self.model:
@@ -278,10 +332,8 @@ class OllamaChatClient:
             info["ok"] = info["model_available"]
             if not info["ok"]:
                 info["error"] = "model not found"
-        except (OSError, http.client.HTTPException):
+        except (OSError, http.client.HTTPException, EngineTimeout):
             info["error"] = "unreachable"
-        except (ValueError, AttributeError):
+        except (ValueError, AttributeError, TypeError):
             info["error"] = "bad response"
-        finally:
-            conn.close()
         return info
