@@ -13,10 +13,15 @@ mkdir secrets
 python3 - <<'PY'
 import json, secrets
 ia = secrets.token_urlsafe(32)
+dt = secrets.token_urlsafe(32)
 with open("secrets/interpres_gateway_token", "w") as f:
     f.write(ia + "\n")
+with open("secrets/docutranslate_gateway_token", "w") as f:
+    f.write(dt + "\n")
+# least privilege: text for Interpres-Atom, file for DocuTranslate jobs
 with open("secrets/gateway_clients.json", "w") as f:
-    json.dump([{"name": "interpres", "token": ia, "kinds": ["text", "file"]}], f)
+    json.dump([{"name": "interpres", "token": ia, "kinds": ["text"]},
+               {"name": "docutranslate", "token": dt, "kinds": ["file"]}], f)
 with open("secrets/gateway_monitor_token", "w") as f:
     f.write(secrets.token_urlsafe(32) + "\n")
 PY

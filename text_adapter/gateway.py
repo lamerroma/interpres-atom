@@ -29,7 +29,7 @@ import secrets
 from typing import Optional
 from urllib.parse import quote, urlsplit
 
-from ollama_gateway.client import gateway_headers, job_tag, owner_tag
+from ollama_gateway.client import gateway_api_key, gateway_headers, job_tag, owner_tag
 
 log = logging.getLogger("translator.text_adapter")
 
@@ -65,8 +65,13 @@ class GatewayLink:
     def owner(self, session_id: Optional[str]) -> Optional[str]:
         return owner_tag(session_id, self._salt) if session_id else None
 
-    def credentials(self, session_id: Optional[str], job: str) -> dict:
-        return gateway_headers(self._token, self.owner(session_id), job, KIND_TEXT)
+    def credentials(self, session_id: Optional[str], job: str,
+                    kind: str = KIND_TEXT) -> dict:
+        return gateway_headers(self._token, self.owner(session_id), job, kind)
+
+    def api_key(self, session_id: Optional[str], job: str, kind: str) -> str:
+        """The same credential as an OpenAI ``api_key`` (for DocuTranslate)."""
+        return gateway_api_key(self._token, self.owner(session_id), job, kind)
 
     # ── job API ─────────────────────────────────────────────────────────────
     def cancel(self, job: str) -> Optional[int]:

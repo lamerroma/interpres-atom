@@ -132,6 +132,10 @@ class Job(threading.Event):
             self._unit = unit
             self._work_started = time.monotonic()
 
+    def set_completed(self, count: int) -> None:
+        with self._progress_lock:
+            self._completed = min(self._total, max(0, count))
+
     def advance_progress(self, count: int = 1) -> None:
         with self._progress_lock:
             self._completed = min(self._total, self._completed + max(0, count))

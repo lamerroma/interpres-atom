@@ -1,0 +1,341 @@
+"""Text and documents through one authorized Ollama Gateway (Issues #4, #7, #8).
+
+Real processes on 127.0.0.1: fake Ollama (``/api/chat`` for text and
+``/v1/chat/completions`` for DocuTranslate), the real gateway (one slot),
+a real DocuTranslate server with ``TMPDIR`` in a test directory, and
+Interpres-Atom.  Browsers are ``httpx`` clients with their own cookies.
+Synthetic documents only; no GPU.
+
+DocuTranslate is started from ``INTERPRES_IT_DOCUTRANSLATE_BIN`` or the
+``docutranslate`` command on PATH (``pip install docutranslate==1.7.11``);
+without it the module is skipped.
+
+Covered: document translation via the web UI endpoint, text + document at
+once in one fair queue, cancel of an active and of a queued document, a
+browser disconnect, backend failures, a foreign job id, and no document
+files left in DocuTranslate's temporary directory.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import shutil
+import socket
+import subprocess
+import threading
+import time
+from unittest.mock import patch
+
+import httpx
+import pytest
+from docx import Document
+
+import text_adapter
+import translate_server as server
+from adapters.docutranslate import DocuTranslateAdapter, DocuTranslateConfig
+from ollama_gateway.app import create_app
+from ollama_gateway.config import Client, Settings
+from tests.gateway.servers import ServerThread, free_port
+from tests.integration.fake_ollama import FakeOllama
+from tests.integration.synthetic_docs import long_docx, short_docx
+
+IA = "ia-token-0123456789abcdef"
+DT = "dt-token-0123456789abcdef"
+MODEL = "rinex20/translategemma3:12b"
+DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+
+DT_BIN = os.environ.get("INTERPRES_IT_DOCUTRANSLATE_BIN") or shutil.which("docutranslate")
+pytestmark = pytest.mark.skipif(not DT_BIN, reason="DocuTranslate is not installed")
+
+
+# ── servers ─────────────────────────────────────────────────────────────────
+@pytest.fixture(scope="module")
+def ollama():
+    srv = FakeOllama().start()
+    yield srv
+    srv.stop()
+
+
+@pytest.fixture(scope="module")
+def gateway(ollama):
+    s = Settings(ollama_url=ollama.url,
+                 clients=(Client("interpres", IA, ("text",)),
+                          Client("docutranslate", DT, ("file",))),
+                 gpu_metrics="off", status_cache_seconds=0, abort_grace=0.1,
+                 connect_timeout=2.0, read_timeout=20.0).validate()
+    srv = ServerThread(create_app(s)).start()
+    yield srv
+    srv.stop()
+
+
+@pytest.fixture(scope="module")
+def docutranslate(tmp_path_factory):
+    tmp = tmp_path_factory.mktemp("dt_tmp")
+    port = free_port()
+    env = {k: v for k, v in os.environ.items() if "proxy" not in k.lower()}
+    env.update(TMPDIR=str(tmp), NO_PROXY="*", DOCUTRANSLATE_TEMP_CLEANUP_AGE_HOURS="0.01")
+    proc = subprocess.Popen([DT_BIN, "-i", "-p", str(port)], env=env,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    url = f"http://127.0.0.1:{port}"
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        try:
+            if httpx.get(url + "/service/meta", timeout=1).status_code == 200:
+                break
+        except httpx.HTTPError:
+            time.sleep(0.3)
+    else:
+        proc.kill()
+        pytest.skip("DocuTranslate did not start")
+    proc.url, proc.tmp = url, tmp
+    yield proc
+    proc.terminate()
+    proc.wait(10)
+
+
+@pytest.fixture
+def ia(gateway, docutranslate, ollama):
+    ollama.delay = ollama.doc_delay = 0
+    ollama.prompts.clear()
+    ollama.doc_prompts.clear()
+    ollama.calls.clear()
+    text_link = text_adapter.GatewayLink(gateway.url, IA, queue_timeout=60)
+    doc_link = text_adapter.GatewayLink(gateway.url, DT, queue_timeout=60)
+    adapter = DocuTranslateAdapter(DocuTranslateConfig.from_mapping({
+        "base_url": docutranslate.url, "llm_base_url": gateway.url + "/v1",
+        "model": MODEL, "formats": ["docx"], "llm_timeout": 30, "llm_retry": 0,
+        "result_ttl": 60}))
+    cfg = {"base_url": "http://127.0.0.1:9/v1", "model": MODEL, "llm_timeout": 20, "retry": 1}
+    with patch.dict(server.CFG, cfg), \
+            patch.object(server, "_GATEWAY", text_link), \
+            patch.object(server, "_GATEWAY_CONFIGURED", True), \
+            patch.object(server, "_DOC_ADAPTER", adapter), \
+            patch.object(server, "_DOC_GATEWAY", doc_link), \
+            patch.object(server, "_DOC_POLL", 0.2), \
+            patch.object(server._llm, "request", side_effect=AssertionError("local queue")), \
+            patch.object(server._llm, "slot", side_effect=AssertionError("local slot")), \
+            patch.dict("os.environ", {"INTERPRES_TEXT_ENGINE": ""}):
+        srv = ServerThread(server.app).start()
+        srv.adapter, srv.doc_link = adapter, doc_link
+        yield srv
+        srv.stop()
+    assert wait_until(lambda: not leftovers(docutranslate), 10), leftovers(docutranslate)
+
+
+def session(srv) -> httpx.Client:
+    c = httpx.Client(base_url=srv.url, timeout=60)
+    c.get("/limits")
+    return c
+
+
+def leftovers(dt) -> list:
+    return [p.name for p in dt.tmp.iterdir() if p.name.startswith("docutranslate_")]
+
+
+def wait_until(pred, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if pred():
+            return True
+        time.sleep(0.05)
+    return pred()
+
+
+class Stream:
+    """One streamed request (text or document) in a background thread."""
+
+    def __init__(self, client, *, text=None, doc=None, name="test.docx"):
+        self.client = client
+        self.events: list[dict] = []
+        self.finished_at = None
+        if text is not None:
+            self.args = dict(method="POST", url="/translate", json={
+                "text": text, "lang_from": "English", "lang_to": "Ukrainian"})
+        else:
+            self.args = dict(method="POST", url="/translate-file",
+                             files={"file": (name, doc, DOCX)},
+                             data={"lang_from": "English", "lang_to": "Ukrainian"})
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        with self.client.stream(**self.args) as resp:
+            for line in resp.iter_lines():
+                if line.startswith("data: "):
+                    self.events.append(json.loads(line[6:]))
+        self.finished_at = time.monotonic()
+
+    def wait_for(self, pred, timeout=20.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if any(pred(e) for e in list(self.events)):
+                return True
+            time.sleep(0.02)
+        return False
+
+    @property
+    def id(self):
+        assert self.wait_for(lambda e: e["type"] == "id")
+        return next(e["text"] for e in self.events if e["type"] == "id")
+
+    def join(self, timeout=60.0):
+        self.thread.join(timeout)
+        assert not self.thread.is_alive(), "request did not finish"
+        return self
+
+    def of(self, kind):
+        return [e for e in self.events if e["type"] == kind]
+
+
+def gw_job(gateway, token, job):
+    return httpx.get(f"{gateway.url}/gateway/v1/jobs/{job}",
+                     headers={"Authorization": "Bearer " + token}, timeout=5).json()
+
+
+def doc_text(data: bytes) -> str:
+    doc = Document(io.BytesIO(data))
+    parts = [p.text for p in doc.paragraphs]
+    for t in doc.tables:
+        parts += [c.text for row in t.rows for c in row.cells]
+    return "\n".join(parts)
+
+
+# ── tests ───────────────────────────────────────────────────────────────────
+def test_document_through_web_ui_and_gateway(ia, ollama, docutranslate):
+    client = session(ia)
+    run = Stream(client, doc=short_docx()).join()
+    assert not run.of("error"), run.events
+    dl = run.of("download")[0]
+    assert dl["filename"] == "test_uk.docx"
+    resp = client.get(dl["url"])
+    assert resp.status_code == 200
+    text = doc_text(resp.content)
+    assert "[UK]" in text and "1 234" in text and "DN 300" in text
+    assert run.events[-1]["type"] == "done"
+    assert ollama.doc_prompts, "DocuTranslate did not call the model through the gateway"
+    for h in ollama.headers:
+        assert "authorization" not in h
+    # internal ids never reach the browser
+    body = json.dumps(run.events)
+    assert "docutranslate" not in body.lower() and docutranslate.url not in body
+    assert wait_until(lambda: not leftovers(docutranslate), 5)
+    assert ia.adapter.active_jobs() == 0
+
+
+def test_text_and_document_share_one_fair_queue(ia, ollama):
+    ollama.doc_delay = 0.25
+    doc = Stream(session(ia), doc=long_docx(30))
+    assert wait_until(lambda: ollama.doc_prompts, 30)
+    text = Stream(session(ia), text="Short text.")
+    text.join(60)
+    assert text.of("result"), text.events
+    doc.join(120)
+    assert doc.of("download"), doc.events
+    assert text.finished_at < doc.finished_at, "text waited for the whole document"
+    calls = sorted(ollama.calls, key=lambda c: c[1])
+    # one slot: model calls never overlap
+    assert all(a[2] <= b[1] + 0.05 for a, b in zip(calls, calls[1:]))
+    # the text call ran between two document calls
+    i = next(n for n, c in enumerate(calls) if c[0] == "/api/chat")
+    assert 0 < i < len(calls) - 1
+    assert calls[i - 1][0] == calls[i + 1][0] == "/v1/chat/completions"
+
+
+def test_cancel_active_document(ia, gateway, ollama, docutranslate):
+    ollama.doc_delay = 0.5
+    client = session(ia)
+    run = Stream(client, doc=long_docx(30))
+    assert wait_until(lambda: ollama.doc_prompts, 30)
+    started = time.monotonic()
+    assert client.post(f"/stop/{run.id}").status_code == 200
+    run.join(20)
+    assert time.monotonic() - started < 10
+    assert not run.of("download")
+    assert run.events[-1]["type"] == "done"
+    assert wait_until(lambda: gw_job(gateway, DT, run.id)["state"] == "cancelled", 5)
+    assert wait_until(lambda: ollama.active == 0, 5)
+    assert wait_until(lambda: not leftovers(docutranslate), 10)
+    assert wait_until(lambda: ia.adapter.active_jobs() == 0, 10)
+
+
+def test_cancel_queued_document(ia, gateway, ollama):
+    ollama.delay = 0.05
+    text = Stream(session(ia), text="SLOW long text that holds the only GPU slot. " * 3)
+    assert text.wait_for(lambda e: e["type"] == "partial")
+    client = session(ia)
+    doc = Stream(client, doc=short_docx())
+    assert wait_until(lambda: gw_job(gateway, DT, doc.id)["state"] == "waiting", 20)
+    progress = client.get(f"/jobs/{doc.id}/progress").json()
+    assert progress["state"] == "waiting" and progress["ahead"] >= 1
+    assert client.post(f"/stop/{doc.id}").status_code == 200
+    doc.join(20)
+    assert not doc.of("download")
+    text.join(60)
+    assert text.of("result")
+    assert not ollama.doc_prompts, "a cancelled queued call reached the model"
+
+
+def test_disconnect_cancels_document(ia, gateway, ollama, docutranslate):
+    ollama.doc_delay = 0.5
+    client = session(ia)
+    request_id = None
+    with client.stream("POST", "/translate-file",
+                       files={"file": ("x.docx", long_docx(30), DOCX)},
+                       data={"lang_to": "Ukrainian"}) as resp:
+        for line in resp.iter_lines():
+            if line.startswith("data: "):
+                evt = json.loads(line[6:])
+                if evt["type"] == "id":
+                    request_id = evt["text"]
+                if evt["type"] == "progress" and ollama.doc_prompts:
+                    break                      # tab closed
+    assert wait_until(lambda: gw_job(gateway, DT, request_id)["state"] == "cancelled", 15)
+    assert wait_until(lambda: ia.adapter.active_jobs() == 0, 15)
+    assert wait_until(lambda: not leftovers(docutranslate), 15)
+
+
+def test_foreign_job_id(ia, ollama):
+    ollama.doc_delay = 0.3
+    alice, bob = session(ia), session(ia)
+    run = Stream(alice, doc=short_docx())
+    rid = run.id
+    assert bob.post(f"/stop/{rid}").status_code == 404
+    assert bob.get(f"/jobs/{rid}/progress").status_code == 404
+    run.join(60)
+    url = run.of("download")[0]["url"]
+    assert bob.get(url).status_code == 404
+    assert alice.get(url).status_code == 200
+
+
+def test_docutranslate_down(ia):
+    dead = DocuTranslateAdapter(DocuTranslateConfig.from_mapping({
+        "base_url": f"http://127.0.0.1:{free_port()}", "llm_base_url": "http://127.0.0.1:9/v1",
+        "formats": ["docx"], "retries": 0}))
+    with patch.object(server, "_DOC_ADAPTER", dead):
+        run = Stream(session(ia), doc=short_docx()).join()
+    err = run.of("error")[0]["text"]
+    assert "недоступний" in err and "127.0.0.1" not in err
+    assert run.events[-1]["type"] == "done"
+
+
+def test_model_backend_down(ia, docutranslate):
+    """The gateway cannot be reached by DocuTranslate: user-safe error, no files."""
+    broken = DocuTranslateAdapter(DocuTranslateConfig.from_mapping({
+        "base_url": docutranslate.url, "llm_base_url": f"http://127.0.0.1:{free_port()}/v1",
+        "formats": ["docx"], "llm_timeout": 3, "llm_retry": 0}))
+    with patch.object(server, "_DOC_ADAPTER", broken):
+        run = Stream(session(ia), doc=short_docx()).join(120)
+    assert not run.of("download")
+    errors = run.of("error")
+    # DocuTranslate itself reports "completed" with the source text kept; the
+    # adapter must not hand that out as a translation
+    assert errors and "не переклала" in errors[0]["text"]
+    assert "http" not in errors[0]["text"]
+    assert wait_until(lambda: not leftovers(docutranslate), 10)
+
+
+def test_unsupported_format_keeps_legacy_path(ia):
+    assert server._doc_engine_for("pdf") is None
+    assert server._doc_engine_for("docx") is ia.adapter

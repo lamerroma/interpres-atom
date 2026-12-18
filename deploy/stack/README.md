@@ -1,12 +1,16 @@
-# Interpres-Atom + Ollama Gateway у Docker Compose (лабораторія)
+# Interpres-Atom + Ollama Gateway + DocuTranslate у Docker Compose (лабораторія)
 
-Два контейнери в одній мережі `backend`:
+Три контейнери:
 
-* `ollama-gateway` — спільна черга GPU; порт **не публікується**, доступний лише з контейнерів мережі;
-* `interpres-atom` — вебінтерфейс на порту 7862; текст перекладає лише через шлюз (Bearer-токен), документи поки напряму на `base_url`.
+* `interpres-atom` — вебінтерфейс на порту 7862 (мережі `front` і `backend`); текст — через шлюз, DOCX — через DocuTranslate, решта форматів — старим шляхом на `base_url`;
+* `ollama-gateway` — спільна черга GPU (`backend` + `egress` до Ollama); порт не публікується;
+* `docutranslate` — лише в `backend` (внутрішня мережа без виходу назовні: ні CDN, ні інших адрес); порт не публікується.
 
-Обидва: read-only FS, без swap (`memswap_limit = mem_limit`), без capabilities, tmpfs `/tmp`.
-Записуваний лише том `interpres-data` (`/data`: `stats.db`, `translator_config.json`, глосарій, оголошення). Документи на диск не пишуться.
+Усі: read-only FS, без swap (`memswap_limit = mem_limit`), без capabilities, без core dump.
+DocuTranslate пише лише в tmpfs `/tmp` (файли завдання до release), його журнали не зберігаються (`logging: none`, бо помилки моделі можуть цитувати текст).
+Записуваний диск — лише том `interpres-data` (`/data`: `stats.db`, `translator_config.json`, глосарій, оголошення). Документи на диск не пишуться.
+
+Токени (`make-secrets.sh`): `interpres` — лише `text`, `docutranslate` — лише `file`.
 
 ## Запуск
 
@@ -14,7 +18,7 @@
 cd deploy/stack
 ./make-secrets.sh                      # токени в ./secrets (каталог 0700, у .gitignore); токени не друкуються
 cp gateway.env.example gateway.env     # GATEWAY_OLLAMA_URL = поточна Ollama
-docker compose build
+docker compose build                   # DocuTranslate 1.7.11, версія — build-arg DOCUTRANSLATE_VERSION
 docker compose run --rm --entrypoint python interpres-atom \
     -c "import shutil; shutil.copy('/app/translator_config.example.json', '/data/translator_config.json')"
 docker compose run --rm interpres-atom --set-admin-password
@@ -30,6 +34,11 @@ docker compose up -d
 ```bash
 docker compose exec ollama-gateway python -c "import urllib.request as u;r=u.Request('http://127.0.0.1:11435/gateway/v1/status',headers={'Authorization':'Bearer '+open('/run/secrets/gateway_monitor_token').read().strip()});print(u.urlopen(r).read().decode())"
 ```
+
+## Відкат
+
+* DOCX знову старим рушієм: `INTERPRES_DOC_ENGINE=legacy docker compose up -d interpres-atom`.
+* Увесь стек: `docker compose down` (том `interpres-data` лишається; `down -v` видаляє статистику й конфіг). v1 і поточні сервіси лабораторії стек не чіпає.
 
 ## Що не змінюється
 

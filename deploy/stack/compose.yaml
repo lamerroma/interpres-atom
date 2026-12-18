@@ -1,10 +1,13 @@
-# Interpres-Atom + Ollama Gateway together (lab stack, Docker Compose v2).
+# Interpres-Atom + Ollama Gateway + DocuTranslate (lab stack, Compose v2).
 #
-# The gateway is the only way the text adapter reaches Ollama: Bearer token,
-# one shared GPU queue, cancellation.  Its port is NOT published: only
-# containers on the "backend" network reach it.  Interpres-Atom publishes the
-# web UI (7862).  Documents still use ``base_url`` from translator_config.json
-# (direct Ollama + local queue) until their modules move to the gateway.
+# Users reach only the Interpres-Atom web UI (7862).  Text (Interpres-Atom)
+# and DOCX (DocuTranslate, called by Interpres-Atom) reach Ollama only
+# through the gateway: Bearer tokens, one shared GPU queue, cancellation.
+# "backend" is an internal network: the gateway and DocuTranslate ports are
+# not published and DocuTranslate has no route outside it (no CDN, no other
+# egress).  Only the gateway is also on "egress" to reach Ollama.
+# Formats not sent to DocuTranslate (PDF, TXT, XLSX/PPTX until enabled) still
+# use ``base_url`` from translator_config.json (direct Ollama + local queue).
 #
 # First start (from this directory; see README.md):
 #   ./make-secrets.sh                       # tokens into ./secrets (not in Git)
@@ -34,7 +37,7 @@ services:
       GATEWAY_CLIENTS_FILE: /run/secrets/gateway_clients.json
       GATEWAY_MONITOR_TOKEN_FILE: /run/secrets/gateway_monitor_token
     secrets: [gateway_clients.json, gateway_monitor_token]
-    networks: [backend]
+    networks: [backend, egress]
     restart: unless-stopped
     read_only: true
     tmpfs:
@@ -58,17 +61,25 @@ services:
       INTERPRES_GATEWAY_URL: http://ollama-gateway:11435
       INTERPRES_GATEWAY_TOKEN_FILE: /run/secrets/interpres_gateway_token
       INTERPRES_GATEWAY_QUEUE_TIMEOUT: ${GATEWAY_QUEUE_TIMEOUT:-900}
+      # DOCX through DocuTranslate (rollback: INTERPRES_DOC_ENGINE=legacy)
+      INTERPRES_DOC_ENGINE: ${INTERPRES_DOC_ENGINE:-docutranslate}
+      INTERPRES_DOCUTRANSLATE_URL: http://docutranslate:8010
+      INTERPRES_DOCUTRANSLATE_LLM_URL: http://ollama-gateway:11435/v1
+      INTERPRES_DOCUTRANSLATE_FORMATS: ${INTERPRES_DOCUTRANSLATE_FORMATS:-docx}
+      INTERPRES_GATEWAY_DOC_TOKEN_FILE: /run/secrets/docutranslate_gateway_token
       # writable data outside the read-only code
       INTERPRES_STATS_DB: /data/stats.db
       INTERPRES_CONFIG_FILE: /data/translator_config.json
-    secrets: [interpres_gateway_token]
+    secrets: [interpres_gateway_token, docutranslate_gateway_token]
     volumes:
       - interpres-data:/data
     ports:
       - "${INTERPRES_BIND:-0.0.0.0}:7862:7862"
-    networks: [backend]
+    networks: [front, backend]
     depends_on:
       ollama-gateway:
+        condition: service_healthy
+      docutranslate:
         condition: service_healthy
     restart: unless-stopped
     read_only: true
@@ -85,8 +96,34 @@ services:
       driver: json-file
       options: {max-size: "10m", max-file: "3"}
 
+  docutranslate:
+    build:
+      context: ../..
+      dockerfile: deploy/stack/docutranslate/Dockerfile
+    image: interpres/docutranslate:1.7.11
+    networks: [backend]          # internal only: no egress, port not published
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      # the only path DocuTranslate writes (export files of a job until release)
+      - /tmp:size=512m,mode=1777,noexec,nosuid
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 2g              # includes the tmpfs pages
+    memswap_limit: 2g          # no swap: documents never reach disk
+    pids_limit: 128
+    ulimits:
+      core: 0
+    # DocuTranslate may log model errors that quote document text: its logs
+    # are not stored.  For a diagnosis switch temporarily to json-file.
+    logging:
+      driver: none
+
 networks:
-  backend: {}
+  front: {}                    # published web UI; Interpres-Atom egress for v1 paths
+  backend:
+    internal: true             # gateway, DocuTranslate, Interpres-Atom only
+  egress: {}                   # the gateway's way to Ollama
 
 volumes:
   interpres-data: {}           # stats.db, config, glossary, announcement; no documents
@@ -94,6 +131,8 @@ volumes:
 secrets:
   interpres_gateway_token:
     file: ./secrets/interpres_gateway_token
+  docutranslate_gateway_token:
+    file: ./secrets/docutranslate_gateway_token
   gateway_clients.json:
     file: ./secrets/gateway_clients.json
   gateway_monitor_token:

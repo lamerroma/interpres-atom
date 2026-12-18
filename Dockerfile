@@ -24,6 +24,7 @@ RUN pip install -r /app/requirements.txt \
 # Application code: owned by root, read-only for the service user.
 COPY *.py /app/
 COPY text_adapter/*.py /app/text_adapter/
+COPY adapters/*.py /app/adapters/
 COPY ollama_gateway/__init__.py ollama_gateway/client.py ollama_gateway/policy.py /app/ollama_gateway/
 COPY glossaries/ /app/glossaries/
 COPY static/ /app/static/
