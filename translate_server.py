@@ -15,7 +15,7 @@ import secrets
 import base64
 import time
 import subprocess
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from urllib.parse import quote
 
 # ── Dependency check ─────────────────────────────────────────────────────────
@@ -72,6 +72,7 @@ from session_store import (
 import glossary as glossary_mod
 import postprocess
 from llm_scheduler import KIND_FILE, KIND_TEXT, LLMScheduler, SchedulerStopped
+import text_adapter
 
 logging.basicConfig(level=logging.INFO,
                     format='%(asctime)s %(levelname)s %(message)s')
@@ -1893,6 +1894,7 @@ USER_HTML = r"""<!DOCTYPE html>
     box-sizing: border-box; overflow-y: auto; overflow-x: hidden;
     word-break: break-word; overflow-wrap: break-word;
   }
+  .result-content.plain { white-space: pre-wrap; tab-size: 4; }
   .result-content b, .result-content strong { font-weight: bold; }
   .result-content i, .result-content em { font-style: italic; }
   .result-content u { text-decoration: underline; }
@@ -2034,6 +2036,7 @@ USER_HTML = r"""<!DOCTYPE html>
   .status { font-size: 0.85rem; color: var(--muted); display: flex; align-items: center; gap: 8px; }
   .status.error { color: var(--danger); }
   .status.success { color: var(--success); }
+  .status.warning { color: #b45309; }
   .spinner {
     width: 14px; height: 14px; border: 2px solid var(--border); border-top-color: var(--primary);
     border-radius: 50%; animation: spin 0.8s linear infinite; display: none;
@@ -2376,16 +2379,34 @@ let _textController = null;
 let _textRequestId = null;
 let _textTokens = '';
 
+// Text of the editor with its line structure.  innerText is not used:
+// Chromium stores pasted lines as <div> blocks and innerText reports an
+// extra newline for every blank line.
+function editorPlainText(root) {
+  let out = '';
+  const walk = (node) => {
+    for (const n of node.childNodes) {
+      if (n.nodeType === Node.TEXT_NODE) { out += n.nodeValue; continue; }
+      if (n.nodeName === 'BR') { out += '\n'; continue; }
+      if (n.nodeType !== Node.ELEMENT_NODE) continue;
+      const block = /^(DIV|P|LI|TR|H[1-6]|PRE|BLOCKQUOTE)$/.test(n.nodeName);
+      if (block && out && !out.endsWith('\n')) out += '\n';
+      walk(n);
+      if (block && !out.endsWith('\n')) out += '\n';
+    }
+  };
+  walk(root);
+  return out;
+}
+
 async function doTranslate() {
   const inputEl = document.getElementById('input');
   if (_textController) return;
-  const text = inputEl.innerText.trim();
-  // Only send plain text, even if a browser allowed rich content.
-  const escape = document.createElement('div');
-  escape.textContent = text;
-  const html = '<p>' + escape.innerHTML.replace(/\n[ \t]*\n/g, '</p><p>').replace(/\n/g, '<br>') + '</p>';
+  // Plain text only: the editor is plaintext-only and paste/drop insert
+  // text/plain, so no HTML or images reach the server.
+  const text = editorPlainText(inputEl).replace(/\u00a0/g, ' ').replace(/^\n+|\s+$/g, '');
 
-  if (!text) { setStatus('text-status', 'Введіть текст', 'error'); return; }
+  if (!text.trim()) { setStatus('text-status', 'Введіть текст', 'error'); return; }
 
   setWorking('text', true);
   setStatus('text-status', 'Перекладаю...');
@@ -2394,12 +2415,12 @@ async function doTranslate() {
   _textController = new AbortController();
 
   try {
-    const resp = await fetch('/translate-html', {
+    const resp = await fetch('/translate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       signal: _textController.signal,
       body: JSON.stringify({
-        html,
+        text,
         lang_from: document.getElementById('lang_from').value,
         lang_to: document.getElementById('lang_to').value,
       }),
@@ -2419,6 +2440,14 @@ async function doTranslate() {
         if (evt.type === 'id') _textRequestId = evt.text;
         else if (evt.type === 'queue' && evt.ahead > 0) setStatus('text-status', `У черзі: попереду ${evt.ahead}`);
         else if (evt.type === 'queue' && evt.ahead === 0) setStatus('text-status', 'Перекладаю...');
+        else if (evt.type === 'progress' && evt.total > 1) {
+          setStatus('text-status', `Перекладаю... частина ${Math.min(evt.done + 1, evt.total)} з ${evt.total}`);
+        }
+        else if (evt.type === 'partial') {
+          const resultEl = document.getElementById('result');
+          resultEl.classList.add('streaming', 'plain');
+          resultEl.textContent = evt.text;
+        }
         else if (evt.type === 'token') {
           // Stream tokens into result as plain text (fast visual feedback)
           _textTokens += evt.text;
@@ -2428,7 +2457,8 @@ async function doTranslate() {
         }
         else if (evt.type === 'result') {
           showResult(evt.text, evt.format);
-          setStatus('text-status', 'Готово', 'success');
+          if (evt.warnings && evt.warnings.length) setStatus('text-status', 'Готово. ' + evt.warnings.join(' '), 'warning');
+          else setStatus('text-status', 'Готово', 'success');
         }
         else if (evt.type === 'error') {
           setStatus('text-status', 'Помилка: ' + (evt.text || 'невідома'), 'error');
@@ -2447,9 +2477,12 @@ function showResult(text, format) {
   const resultEl = document.getElementById('result');
   resultEl.classList.remove('streaming');
   if (format === 'markdown' && typeof marked !== 'undefined') {
+    resultEl.classList.remove('plain');
     resultEl.innerHTML = marked.parse(text);
   } else {
-    resultEl.innerHTML = text;
+    // Plain text: never interpreted as HTML or Markdown.
+    resultEl.classList.add('plain');
+    resultEl.textContent = text;
   }
 }
 
@@ -4338,8 +4371,139 @@ def stop_translation(request_id: str, request: Request):
     return JSONResponse({"ok": True})
 
 
+# ── Text translation adapter v2 (Issue #6, docs/v2/adapters/TEXT.md) ────────
+def _text_engine() -> str:
+    """"v2" (text_adapter) or "legacy" (the v1 code path) for /translate.
+
+    INTERPRES_TEXT_ENGINE overrides ``text_engine`` in translator_config.json;
+    "legacy" is the rollback switch.
+    """
+    value = (os.environ.get("INTERPRES_TEXT_ENGINE")
+             or str(CFG.get("text_engine") or "v2")).strip().lower()
+    return "legacy" if value == "legacy" else "v2"
+
+
+@contextmanager
+def _text_slot(stop_event):
+    try:
+        with _llm.slot(stop_event):
+            yield
+    except SchedulerStopped:
+        raise text_adapter.Cancelled()
+
+
+def _text_translator(stop_event) -> "text_adapter.TextTranslator":
+    timeout = float(CFG.get("llm_timeout", 180))
+    client = text_adapter.OllamaChatClient(
+        CFG["base_url"], CFG["model"],
+        temperature=float(CFG.get("temperature", 0.1)),
+        num_predict=int(CFG.get("max_tokens", 4096)),
+        read_timeout=timeout,
+    )
+    settings = text_adapter.TranslatorSettings(
+        max_chars=int(CFG.get("max_chars", 30000)),
+        batch_chars=int(CFG.get("chunk_size", 3000)),
+        retries=_retry_count(),
+        custom_prompt=str(CFG.get("custom_prompt") or ""),
+    )
+    return text_adapter.TextTranslator(
+        client, settings, glossary_hint=_glossary_hint,
+        slot=lambda: _text_slot(stop_event),
+    )
+
+
+def _translate_v2(req: "TranslateRequest", request: Request):
+    """/translate with the v2 text adapter; same SSE protocol as v1 plus
+    ``progress`` and ``partial`` events.  Logs carry no text."""
+    request_id, stop_event, rejected = _start_job(request, KIND_TEXT)
+    if rejected:
+        return rejected
+    client_ip = request.client.host if request.client else None
+
+    def sse(data: dict) -> str:
+        return f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+    def generate():
+        started = time.time()
+        final_status = "error"
+        final_error = None
+        llm_ticket = None
+        try:
+            yield sse({"type": "id", "text": request_id})
+            translator = _text_translator(stop_event)
+            max_chars = translator.settings.max_chars
+            if len(req.text) > max_chars:
+                final_error = f"Text too long: {len(req.text)} > {max_chars}"
+                yield sse({"type": "error", "text": f"Текст занадто довгий: "
+                           f"{len(req.text)} символів (максимум {max_chars})"})
+                yield sse({"type": "done"})
+                return
+            if not req.text.strip():
+                final_error = "Empty text"
+                yield sse({"type": "error", "text": "Введіть текст"})
+                yield sse({"type": "done"})
+                return
+
+            # Wait in the shared LLM queue (shown to the user); each model
+            # call inside the adapter also holds a scheduler slot.
+            llm_ticket = _llm.request(stop_event)
+            while not llm_ticket.wait(timeout=2):
+                if stop_event.is_set():
+                    final_status = "stopped"
+                    yield sse({"type": "done"})
+                    return
+                ahead = _llm.position(stop_event)
+                if ahead > 0:
+                    yield sse({"type": "queue", "ahead": ahead})
+            yield sse({"type": "queue", "ahead": 0})
+
+            try:
+                events = translator.translate(req.text, req.lang_from,
+                                              req.lang_to, stop_event)
+                with closing(events):
+                    for event in events:
+                        if event.type == "progress":
+                            yield sse({"type": "progress", "done": event.done,
+                                       "total": event.total})
+                        elif event.type == "partial":
+                            yield sse({"type": "partial", "text": event.text})
+                        elif event.type == "result":
+                            final_status = "success"
+                            yield sse({"type": "result", "text": event.text,
+                                       "format": "text", "warnings": event.warnings})
+            except text_adapter.Cancelled:
+                final_status = "stopped"
+            except text_adapter.TextAdapterError as e:
+                final_error = e.code
+                log.warning(f"Text translation failed: {e.code}")
+                yield sse({"type": "error", "text": e.message})
+            except Exception as e:
+                final_error = type(e).__name__
+                log.error(f"Text translation error: {type(e).__name__}\n"
+                          f"{traceback.format_exc()}")
+                yield sse({"type": "error",
+                           "text": "Помилка сервера. Деталі в адмін-логах."})
+            yield sse({"type": "done"})
+        finally:
+            if llm_ticket is not None:
+                llm_ticket.close()
+            _active.finish(request_id)
+            log_stat(
+                ip=client_ip, kind="text", filename=None, file_ext=None,
+                lang_from=req.lang_from, lang_to=req.lang_to,
+                chars=len(req.text), pages=None,
+                duration=round(time.time() - started, 2),
+                status=final_status, error=final_error,
+            )
+
+    return StreamingResponse(generate(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-store"})
+
+
 @app.post("/translate")
 def translate(req: TranslateRequest, request: Request):
+    if _text_engine() == "v2":
+        return _translate_v2(req, request)
     request_id, stop_event, rejected = _start_job(request, KIND_TEXT)
     if rejected:
         return rejected
