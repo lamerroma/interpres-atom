@@ -2,13 +2,14 @@
 
 import json
 import logging
+import os
+import re
+import socket
 import threading
 import time
 import unittest
 from contextlib import contextmanager
-from unittest.mock import Mock
-
-import requests
+from unittest.mock import patch
 
 from text_adapter import (
     Cancelled,
@@ -22,6 +23,7 @@ from text_adapter import (
 )
 from text_adapter import checks, prompts, segments
 from text_adapter.ollama import ChatReply, OllamaChatClient, native_host
+from tests.integration.fake_ollama import FakeOllama
 
 
 # ── fakes ────────────────────────────────────────────────────────────────────
@@ -147,6 +149,33 @@ class CheckTests(unittest.TestCase):
                "ДБН В.2.6-98:2009; 100 % при 17.6 МПа, 1 250 м³")
         self.assertEqual(checks.missing_tokens(self.SRC, out), [])
 
+    def test_compare_counts_repeated_values(self):
+        i = checks.compare("Valves 5 and 5 open, TH-01 and TH-01.", "Клапани 5 відкриті, TH-01.")
+        self.assertEqual(i.missing, ["TH-01", "5"])
+        self.assertEqual(i.extra, [])
+
+    def test_compare_reports_added_numbers(self):
+        # benchmark u05: "в приміщенні 2,3 мЗв/год" became "room 2" + "3"
+        i = checks.compare("Dose 2,3 mSv/h in the room", "Доза 2,3 мЗв/год у приміщенні 2")
+        self.assertEqual((i.missing, i.extra), ([], ["2"]))
+        i = checks.compare("Dose 2,3 mSv/h", "Dose in room 2, 3 mSv/h")
+        self.assertEqual((i.missing, sorted(i.extra)), (["2,3"], ["2", "3"]))
+
+    def test_compare_flags_permuted_values(self):
+        i = checks.compare("Set A to 5 and B to 10.", "Встановіть A на 10, а B на 5.")
+        self.assertTrue(i.reordered)
+        self.assertEqual(i.count, 0)
+        self.assertFalse(checks.compare("Set A to 5 and B to 10.", "A на 5, B на 10.").reordered)
+
+    def test_compare_equivalent_spellings_are_not_issues(self):
+        for out in ("Тиск 17,6 МПа, 1250 м³, болт М20, DN300",
+                    "Тиск 17.6 МПа, 1 250 м³, болт M20, DN 300"):
+            self.assertFalse(checks.compare("Pressure 17.6 MPa, 1 250 m³, bolt M20, DN 300", out), out)
+
+    def test_rewritten_identifier_is_reported_once(self):
+        i = checks.compare("Pipe DN 300", "Труба діаметром 300 мм")
+        self.assertEqual((i.missing, i.extra), (["DN 300"], []))
+
     def test_clean_reply_removes_chatter_seen_in_benchmark(self):
         self.assertEqual(checks.clean_reply(
             "Close the valve.",
@@ -170,22 +199,65 @@ class CheckTests(unittest.TestCase):
         self.assertTrue(p.endswith('\n\n{"1": "a"}'))
 
 
-# ── Ollama client ────────────────────────────────────────────────────────────
-class FakeResp:
-    def __init__(self, status=200, lines=(), raise_after=None):
-        self.status_code = status
-        self._lines = list(lines)
-        self.closed = False
-        self.raise_after = raise_after
+# ── Ollama client (real sockets on 127.0.0.1) ───────────────────────────────
+class RawServer:
+    """One-shot TCP server: ``handler(conn)`` answers each connection."""
 
-    def iter_lines(self):
-        for n, line in enumerate(self._lines):
-            if self.raise_after is not None and n == self.raise_after:
-                raise requests.exceptions.ReadTimeout()
-            yield line
+    def __init__(self, handler):
+        self.handler = handler
+        self.hits = 0
+        self.closed_by_client = threading.Event()
+        self.sock = socket.socket()
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(8)
+        self.port = self.sock.getsockname()[1]
+        self.url = f"http://127.0.0.1:{self.port}"
+        threading.Thread(target=self._serve, daemon=True).start()
 
-    def close(self):
-        self.closed = True
+    def _serve(self):
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            self.hits += 1
+            threading.Thread(target=self._one, args=(conn,), daemon=True).start()
+
+    def _one(self, conn):
+        try:
+            read_request(conn)
+            self.handler(conn, self)
+        except OSError:
+            pass
+        finally:
+            conn.close()
+
+    def wait_client_close(self, conn, timeout=5.0):
+        conn.settimeout(timeout)
+        try:
+            while conn.recv(1024):
+                pass
+            self.closed_by_client.set()
+        except OSError:
+            self.closed_by_client.set()
+
+    def stop(self):
+        self.sock.close()
+
+
+def read_request(conn):
+    data = b""
+    while b"\r\n\r\n" not in data:
+        chunk = conn.recv(4096)
+        if not chunk:
+            return data
+        data += chunk
+    head, _, body = data.partition(b"\r\n\r\n")
+    m = re.search(rb"content-length:\s*(\d+)", head, re.I)
+    need = int(m.group(1)) if m else 0
+    while len(body) < need:
+        body += conn.recv(4096)
+    return head
 
 
 def ndjson(*tokens, done_reason="stop"):
@@ -195,87 +267,189 @@ def ndjson(*tokens, done_reason="stop"):
     return lines
 
 
+def stream_head(conn, status="200 OK"):
+    conn.sendall(f"HTTP/1.1 {status}\r\nContent-Type: application/x-ndjson\r\n"
+                 "Transfer-Encoding: chunked\r\n\r\n".encode())
+
+
+def send_chunk(conn, data: bytes):
+    conn.sendall(f"{len(data):X}\r\n".encode() + data + b"\r\n")
+
+
+def send_lines(lines, end=True):
+    def handler(conn, srv):
+        stream_head(conn)
+        for line in lines:
+            send_chunk(conn, line + b"\n")
+        if end:
+            conn.sendall(b"0\r\n\r\n")
+    return handler
+
+
+def status_only(status, headers=""):
+    def handler(conn, srv):
+        conn.sendall(f"HTTP/1.1 {status}\r\n{headers}Content-Length: 0\r\n\r\n".encode())
+    return handler
+
+
 class OllamaClientTests(unittest.TestCase):
-    def client(self, resp=None, exc=None, **kw):
-        http = Mock()
-        if exc:
-            http.post.side_effect = exc
-        else:
-            http.post.return_value = resp
-        return OllamaChatClient("http://ollama:11434/v1", "translategemma:12b",
-                                session=http, **kw), http
+    def serve(self, handler):
+        srv = RawServer(handler)
+        self.addCleanup(srv.stop)
+        return srv
+
+    def client(self, srv, **kw):
+        return OllamaChatClient(srv.url + "/v1", "translategemma:12b", **kw)
 
     def test_streams_and_collects(self):
-        resp = FakeResp(lines=ndjson("При", "віт"))
-        c, http = self.client(resp)
+        seen = {}
+
+        def handler(conn, srv):
+            send_lines(ndjson("При", "віт"))(conn, srv)
+
+        srv = self.serve(handler)
         tokens = []
-        reply = c.chat("p", threading.Event(), on_token=tokens.append)
+        reply = self.client(srv).chat("p", threading.Event(), on_token=tokens.append)
         self.assertEqual((reply.text, reply.prompt_tokens, reply.output_tokens), ("Привіт", 7, 3))
         self.assertEqual(tokens, ["При", "віт"])
-        self.assertTrue(resp.closed)
-        url = http.post.call_args.args[0]
-        body = http.post.call_args.kwargs["json"]
-        self.assertEqual(url, "http://ollama:11434/api/chat")
-        self.assertTrue(body["stream"])
-        self.assertEqual(body["options"], {"temperature": 0.1, "num_predict": 4096})
+
+    def test_request_body(self):
+        ollama = FakeOllama().start()
+        self.addCleanup(ollama.stop)
+        c = OllamaChatClient(ollama.url + "/v1", "rinex20/translategemma3:12b")
+        reply = c.chat("Translate to Ukrainian:\n\nPump", threading.Event())
+        self.assertEqual(reply.text, "UK<Pump>")
+        self.assertEqual(ollama.prompts, ["Translate to Ukrainian:\n\nPump"])
 
     def test_native_host(self):
         self.assertEqual(native_host("http://h:11434/v1/"), "http://h:11434")
         self.assertEqual(native_host("http://h:11434"), "http://h:11434")
+        with self.assertRaises(ValueError):
+            OllamaChatClient("file:///etc/passwd", "m")
 
-    def test_cancel_mid_stream_closes_connection(self):
-        cancel = threading.Event()
-        resp = FakeResp(lines=ndjson("a", "b", "c"))
-        c, _ = self.client(resp)
-        with self.assertRaises(Cancelled):
-            c.chat("p", cancel, on_token=lambda t: cancel.set())
-        self.assertTrue(resp.closed)
+    def test_proxy_environment_is_ignored(self):
+        proxy = self.serve(status_only("502 Bad Gateway"))
+        ollama = FakeOllama().start()
+        self.addCleanup(ollama.stop)
+        env = {k: proxy.url for k in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY",
+                                       "https_proxy", "ALL_PROXY", "all_proxy")}
+        env.update({"NO_PROXY": "", "no_proxy": ""})
+        with patch.dict(os.environ, env):
+            c = OllamaChatClient(ollama.url, "translategemma:12b")
+            self.assertEqual(c.chat("Translate to X:\n\nA", threading.Event()).text, "UK<A>")
+            self.assertTrue(c.health()["ok"])
+        self.assertEqual(proxy.hits, 0)
+
+    def test_redirects_are_not_followed(self):
+        target = self.serve(send_lines(ndjson("leak")))
+        for status in ("301 Moved Permanently", "302 Found", "307 Temporary Redirect",
+                       "308 Permanent Redirect"):
+            srv = self.serve(status_only(status, f"Location: {target.url}/api/chat\r\n"))
+            with self.assertRaises(EngineRejected):
+                self.client(srv).chat("secret", threading.Event())
+            self.assertEqual(self.client(srv).health()["ok"], False)
+        self.assertEqual(target.hits, 0)
 
     def test_errors_are_mapped_to_safe_errors(self):
         cases = [
-            (dict(exc=requests.exceptions.ConnectionError("refused http://secret:1")), EngineUnavailable),
-            (dict(exc=requests.exceptions.ConnectTimeout()), EngineUnavailable),
-            (dict(exc=requests.exceptions.ReadTimeout()), EngineTimeout),
-            (dict(resp=FakeResp(404)), EngineRejected),
-            (dict(resp=FakeResp(500)), EngineUnavailable),
-            (dict(resp=FakeResp(400)), EngineRejected),
-            (dict(resp=FakeResp(lines=ndjson("a")[:-1])), TranslationFailed),
-            (dict(resp=FakeResp(lines=ndjson("a", "b"), raise_after=1)), EngineTimeout),
-            (dict(resp=FakeResp(lines=[b'{"error":"boom"}'])), EngineRejected),
+            (status_only("404 Not Found"), EngineRejected),
+            (status_only("500 Internal Server Error"), EngineUnavailable),
+            (status_only("400 Bad Request"), EngineRejected),
+            (send_lines(ndjson("a")[:-1]), TranslationFailed),          # no "done"
+            (send_lines([b'{"error":"boom"}']), EngineRejected),
+            (lambda conn, srv: conn.sendall(b"garbage\r\n\r\n"), EngineUnavailable),
         ]
-        for kw, err in cases:
-            c, _ = self.client(**kw)
+        for handler, err in cases:
+            srv = self.serve(handler)
             with self.assertRaises(err) as ctx:
-                c.chat("p", threading.Event())
-            self.assertNotIn("secret", ctx.exception.message)
-            self.assertNotIn("ollama", ctx.exception.message.lower())
+                self.client(srv).chat("p", threading.Event())
+            self.assertNotIn("127.0.0.1", ctx.exception.message)
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        sock.close()
+        with self.assertRaises(EngineUnavailable) as ctx:
+            OllamaChatClient(f"http://127.0.0.1:{port}", "m").chat("p", threading.Event())
+        self.assertNotIn(str(port), ctx.exception.message)
 
-    def test_total_deadline(self):
-        t = [0.0]
+    def _stalled(self, before_stall):
+        """A server that sends ``before_stall`` and then nothing; records when
+        the client closes the connection."""
+        def handler(conn, srv):
+            before_stall(conn)
+            srv.wait_client_close(conn, timeout=10)
+        return self.serve(handler)
 
-        def clock():
-            t[0] += 100
-            return t[0]
+    def _cancel_after(self, srv, delay=0.3):
+        cancel = threading.Event()
+        threading.Timer(delay, cancel.set).start()
+        t0 = time.monotonic()
+        with self.assertRaises(Cancelled):
+            self.client(srv, read_timeout=60).chat("p", cancel)
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 2, "cancel waited for the read timeout")
+        self.assertTrue(srv.closed_by_client.wait(2), "connection left open")
 
-        c, _ = self.client(FakeResp(lines=ndjson("a", "b", "c")), read_timeout=60, clock=clock)
+    def test_cancel_while_waiting_for_headers(self):
+        self._cancel_after(self._stalled(lambda conn: None))
+
+    def test_cancel_before_first_token(self):
+        self._cancel_after(self._stalled(stream_head))
+
+    def test_cancel_inside_unfinished_line(self):
+        def partial(conn):
+            stream_head(conn)
+            send_chunk(conn, b'{"message": {"content": "ha')   # no newline, then silence
+        self._cancel_after(self._stalled(partial))
+
+    def test_cancel_mid_stream_from_token_callback(self):
+        cancel = threading.Event()
+        srv = self.serve(send_lines(ndjson("a", "b", "c")))
+        with self.assertRaises(Cancelled):
+            self.client(srv).chat("p", cancel, on_token=lambda t: cancel.set())
+
+    def test_absolute_deadline_on_trickle(self):
+        def trickle(conn, srv):
+            stream_head(conn)
+            try:
+                for _ in range(200):          # one token every 0.05 s, forever
+                    send_chunk(conn, json.dumps({"message": {"content": "x"}}).encode() + b"\n")
+                    time.sleep(0.05)
+            except OSError:
+                srv.closed_by_client.set()
+
+        srv = self.serve(trickle)
+        t0 = time.monotonic()
         with self.assertRaises(EngineTimeout):
-            c.chat("p", threading.Event())
+            self.client(srv, read_timeout=5, total_timeout=0.6).chat("p", threading.Event())
+        self.assertLess(time.monotonic() - t0, 2)
+        self.assertTrue(srv.closed_by_client.wait(3))
+
+    def test_read_timeout_when_peer_stalls(self):
+        srv = self._stalled(stream_head)
+        t0 = time.monotonic()
+        with self.assertRaises(EngineTimeout):
+            self.client(srv, read_timeout=0.3, total_timeout=30).chat("p", threading.Event())
+        self.assertLess(time.monotonic() - t0, 2)
 
     def test_truncated_reply_is_flagged(self):
-        c, _ = self.client(FakeResp(lines=ndjson("a", done_reason="length")))
-        self.assertTrue(c.chat("p", threading.Event()).truncated)
+        srv = self.serve(send_lines(ndjson("a", done_reason="length")))
+        self.assertTrue(self.client(srv).chat("p", threading.Event()).truncated)
 
     def test_health(self):
-        http = Mock()
-        http.get.return_value = Mock(status_code=200, json=lambda: {"models": [
-            {"name": "translategemma:12b"}, {"name": "rinex20/translategemma3:12b"}]})
+        ollama = FakeOllama().start()
+        self.addCleanup(ollama.stop)
         for model, ok in (("translategemma:12b", True), ("rinex20/translategemma3:12b", True),
                           ("other:1b", False)):
-            info = OllamaChatClient("http://h:11434", model, session=http).health()
+            info = OllamaChatClient(ollama.url, model).health()
             self.assertEqual(info["ok"], ok, model)
-            self.assertNotIn("h:11434", json.dumps(info))
-        http.get.side_effect = requests.exceptions.ConnectionError()
-        self.assertEqual(OllamaChatClient("http://h", "m", session=http).health()["error"], "unreachable")
+            self.assertNotIn("127.0.0.1", json.dumps(info))
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        sock.close()
+        self.assertEqual(OllamaChatClient(f"http://127.0.0.1:{port}", "m").health()["error"],
+                         "unreachable")
 
 
 # ── engine ───────────────────────────────────────────────────────────────────
@@ -342,6 +516,46 @@ class EngineTests(unittest.TestCase):
         tr, client = make(answer)
         self.assertEqual(result(run(tr, "A one.\nB two.")).text, 'UK<A one.>\nUK<B two.>')
         self.assertEqual(len(client.prompts), 3)
+
+    def test_explicit_source_language_is_in_prompts(self):
+        hints = []
+
+        def hint(text, src, tgt):
+            hints.append(src)
+            return ""
+
+        client = FakeClient()
+        tr = TextTranslator(client, glossary_hint=hint, postprocess=lambda s, o, t: o)
+        list(tr.translate("One.\n\nTwo.", "English", "Ukrainian"))
+        list(tr.translate("Three.", "English", "Ukrainian"))
+        self.assertIn("Translate each JSON value from English into Ukrainian.", client.prompts[0])
+        self.assertTrue(client.prompts[1].endswith("Translate from English to Ukrainian:\n\nThree."))
+        self.assertEqual(hints, ["English", "English"])
+
+    def test_auto_keeps_benchmarked_prompts(self):
+        tr, client = make()
+        run(tr, "One.\n\nTwo.")
+        run(tr, "Three.")
+        self.assertIn("Translate each JSON value into Ukrainian.", client.prompts[0])
+        self.assertTrue(client.prompts[1].endswith("Translate to Ukrainian:\n\nThree."))
+
+    def test_added_and_reordered_numbers_give_warnings(self):
+        def answer(prompt):
+            text = single_of(prompt)
+            return {"Set A to 5 and B to 10.": "A на 10, B на 5.",
+                    "Dose 2,3 in room": "Доза 2,3 у приміщенні 2"}[text]
+
+        tr, client = make(answer)
+        w = result(run(tr, "Set A to 5 and B to 10.")).warnings
+        self.assertEqual(w, ["Перевірте порядок чисел (фрагментів: 1)."])
+        w = result(run(tr, "Dose 2,3 in room")).warnings
+        self.assertEqual(w, ["Перевірте: у перекладі є числа, яких немає в оригіналі: 2."])
+        self.assertTrue(any(p.startswith("Copy these codes") for p in client.prompts))
+
+    def test_lost_repeated_number_is_repaired_or_warned(self):
+        tr, _ = make(lambda p: "Клапани 5 відкриті.")
+        w = result(run(tr, "Valves 5 and 5 open.")).warnings
+        self.assertEqual(w, ["Перевірте: у перекладі бракує позначень або чисел оригіналу: 5."])
 
     def test_rewritten_identifier_is_repaired_with_keep_list(self):
         def answer(prompt):

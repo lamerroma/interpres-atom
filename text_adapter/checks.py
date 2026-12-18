@@ -4,8 +4,9 @@
 * ``clean_reply`` removes chatter seen in the 2026-12-17 benchmark:
   translategemma:12b sometimes starts with "Here's the translation…:" or
   "Ось переклад:" and wraps the answer in ``**…**``.
-* ``missing_tokens`` lists technical identifiers and numbers of the source
-  that are absent from the translation (codes such as ``DN 300``,
+* ``compare`` finds technical identifiers and numbers of the source that are
+  missing from the translation, numbers the model added, and numbers that
+  changed order (with multiplicity) (codes such as ``DN 300``,
   ``1RL21AA001``, ``IEC 61508``, ``V.2.6-98``; the benchmark saw "DN 300 /
   PN 16" rewritten as "діаметром 300 мм / 16 бар" and "100 %" dropped).
 """
@@ -14,6 +15,8 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
+from dataclasses import dataclass, field
 from typing import Optional
 
 # Latin letters that models swap for look-alike Cyrillic ones (М20 for M20)
@@ -54,12 +57,7 @@ def protected_tokens(src: str) -> list[str]:
         found.append(m.group(0))
     for m in _NUM.finditer(src):
         found.append(m.group(0))
-    seen, out = set(), []
-    for t in found:
-        if t not in seen:
-            seen.add(t)
-            out.append(t)
-    return out
+    return list(dict.fromkeys(found))
 
 
 def _num_key(number: str) -> str:
@@ -71,33 +69,92 @@ def _has_cyrillic(s: str) -> bool:
     return bool(re.search(r"[а-яіїєґА-ЯІЇЄҐ]", s))
 
 
-def missing_tokens(src: str, out: str) -> list[str]:
-    """Protected tokens of ``src`` not found in ``out``.
+def _identifiers(src: str) -> list[str]:
+    """Codes and abbreviation+number pairs, one entry per occurrence.
 
-    Comparison ignores look-alike Cyrillic/Latin letters and the kind of
-    space.  A token with Cyrillic letters (``ДБН В.2.6-98``) may be
-    transliterated in an English translation, so only its digits part is
-    required.  Numbers are compared by value of their digits, so "17,6"
-    matches "17.6" (``postprocess.restore_numbers`` fixes the spelling).
+    Codes with Cyrillic letters are left to the number check: an English
+    translation may transliterate them (ДБН В.2.6 -> DBN V.2.6)."""
+    out = [f"{m.group(1)} {m.group(2)}" for m in _ABBR_NUM.finditer(src)]
+    out += [m.group(0) for m in _CODE.finditer(src)]
+    return [t for t in out if not _has_cyrillic(t)]
+
+
+def _count(haystack: str, needle: str) -> int:
+    """Occurrences of ``needle`` as a whole token (not inside a longer code)."""
+    return len(re.findall(rf"(?<![\w.\-/]){re.escape(needle)}(?![\w]|[.\-/]\w)", haystack))
+
+
+@dataclass
+class Issues:
+    """Differences in codes and numbers between source and translation."""
+    missing: list = field(default_factory=list)   # in source, absent or fewer
+    extra: list = field(default_factory=list)     # numbers the model added
+    reordered: bool = False                       # same numbers, other order
+
+    @property
+    def count(self) -> int:
+        return len(self.missing) + len(self.extra)
+
+    def __bool__(self) -> bool:
+        return bool(self.missing or self.extra or self.reordered)
+
+
+def compare(src: str, out: str) -> Issues:
+    """Compare codes and numbers of ``src`` and ``out`` with multiplicity.
+
+    * every identifier must occur in ``out`` at least as often as in ``src``
+      (look-alike Cyrillic/Latin letters and kinds of space are ignored);
+    * numbers are compared as multisets of values ("17,6" == "17.6",
+      "1 250" == "1250"): missing and added numbers are reported;
+    * if the numbers are the same but come in another order, ``reordered``
+      is set (a warning only: word order may change legitimately).
     """
-    folded = _fold(out)
-    digits_out = set(re.findall(r"\d+", out))
-    numbers_out = {_num_key(m) for m in _NUM.findall(out)}
-    missing = []
-    for token in protected_tokens(src):
-        t = _fold(token)
-        if _NUM.fullmatch(token):
-            if _num_key(token) not in numbers_out:
-                missing.append(token)
-            continue
-        if _has_cyrillic(token):
-            core = re.findall(r"\d+", token)
-            if not all(d in digits_out for d in core):
-                missing.append(token)
-            continue
-        if t not in folded and t.replace(" ", "") not in folded.replace(" ", ""):
-            missing.append(token)
-    return missing
+    issues = Issues()
+    f_src, f_out = _fold(src), _fold(out)
+    for token, n in Counter(_fold(t) for t in _identifiers(src)).items():
+        have = _count(f_out, token)
+        if have < n and token.replace(" ", "") != token:
+            have += _count(f_out, token.replace(" ", ""))
+        if have < n:
+            issues.missing.extend([token] * (n - have))
+    # digits inside identifiers were checked above: do not count them twice
+    n_src, n_out = f_src, f_out
+    for token in sorted({_fold(t) for t in _identifiers(src)}, key=len, reverse=True):
+        pattern = rf"(?<![\w.\-/]){re.escape(token)}(?![\w]|[.\-/]\w)"
+        n_src = re.sub(pattern, " ", n_src)
+        n_out = re.sub(pattern, " ", n_out)
+        if " " in token:
+            n_out = re.sub(pattern.replace(re.escape(token), re.escape(token.replace(" ", ""))),
+                           " ", n_out)
+    # numbers of a rewritten identifier ("DN 300" -> "діаметром 300") are
+    # reported once, as the missing identifier
+    for token in issues.missing:
+        for d in _NUM.findall(token):
+            n_out = re.sub(rf"(?<![\d.,]){re.escape(d)}(?![\d]|[.,]\d)", " ", n_out, count=1)
+    src_nums = [m.group(0) for m in _NUM.finditer(n_src)]
+    out_nums = [m.group(0) for m in _NUM.finditer(n_out)]
+    src_keys = [_num_key(x) for x in src_nums]
+    out_keys = [_num_key(x) for x in out_nums]
+    lack = Counter(src_keys) - Counter(out_keys)
+    more = Counter(out_keys) - Counter(src_keys)
+    shown = {_num_key(x): x for x in src_nums}
+    for key in src_keys:
+        if lack.get(key):
+            issues.missing.append(shown[key])
+            lack[key] -= 1
+    shown_out = {_num_key(x): x for x in out_nums}
+    for key in out_keys:
+        if more.get(key):
+            issues.extra.append(shown_out[key])
+            more[key] -= 1
+    if not issues.missing and not issues.extra and src_keys != out_keys:
+        issues.reordered = len(set(src_keys)) > 1
+    return issues
+
+
+def missing_tokens(src: str, out: str) -> list[str]:
+    """Codes and numbers of ``src`` missing from ``out`` (with multiplicity)."""
+    return compare(src, out).missing
 
 
 def clean_reply(src: str, out: str) -> str:

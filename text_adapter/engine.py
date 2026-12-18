@@ -146,7 +146,6 @@ class TextTranslator:
         groups = segments.batches(items, s.batch_chars, s.batch_items)
         stats = {"requests": 0, "tokens_in": 0, "tokens_out": 0, "segments": 0}
         translated: dict[int, str] = {}
-        warnings: list[str] = []
         emit(TextEvent("progress", done=0, total=len(groups)))
 
         for n, group in enumerate(groups):
@@ -158,15 +157,39 @@ class TextTranslator:
             emit(TextEvent("progress", done=n + 1, total=len(groups)))
             emit(TextEvent("partial", text=segments.prefix(items, translated)))
 
-        missing = []
-        if groups:
-            for i in (i for g in groups for i in g):
-                missing.extend(checks.missing_tokens(items[i].text, translated[i]))
-        if missing:
-            shown = ", ".join(list(dict.fromkeys(missing))[:5])
-            warnings.append(f"Перевірте позначення та числа: {shown}")
+        warnings = _warnings([checks.compare(items[i].text, translated[i])
+                              for g in groups for i in g])
         result = segments.join(items, translated)
         emit(TextEvent("result", text=result, warnings=warnings, stats=stats))
+
+
+def _warnings(found: list) -> list[str]:
+    """User-facing warnings about codes and numbers; empty if all match.
+
+    The checks are heuristic: no warning does not prove the translation of
+    technical data is exact (docs/v2/adapters/TEXT.md)."""
+    missing = [t for f in found for t in f.missing]
+    extra = [t for f in found for t in f.extra]
+    reordered = sum(1 for f in found if f.reordered)
+    out = []
+    if missing:
+        out.append("Перевірте: у перекладі бракує позначень або чисел оригіналу: "
+                   + _shown(missing) + ".")
+    if extra:
+        out.append("Перевірте: у перекладі є числа, яких немає в оригіналі: "
+                   + _shown(extra) + ".")
+    if reordered:
+        out.append(f"Перевірте порядок чисел (фрагментів: {reordered}).")
+    return out
+
+
+def _shown(tokens: list, limit: int = 8) -> str:
+    counts: dict[str, int] = {}
+    for t in tokens:
+        counts[t] = counts.get(t, 0) + 1
+    items = [f"{t} ×{n}" if n > 1 else t for t, n in counts.items()]
+    more = len(items) - limit
+    return ", ".join(items[:limit]) + (f" та ще {more}" if more > 0 else "")
 
 
 class _Ctx:
@@ -233,8 +256,9 @@ class _Ctx:
     def batch(self, idx: list[int]) -> dict[int, str]:
         keys = {str(n + 1): i for n, i in enumerate(idx)}
         payload = {k: self.items[i].text for k, i in keys.items()}
-        hint = self.tr._hint("\n".join(payload.values()), "auto", self.lang_to)
-        prompt = prompts.batch(payload, self.lang_to, hint, self.s.custom_prompt)
+        hint = self.tr._hint("\n".join(payload.values()), self.lang_from, self.lang_to)
+        prompt = prompts.batch(payload, self.lang_to, hint, self.s.custom_prompt,
+                               lang_from=self.lang_from)
         for attempt in range(max(1, self.s.retries)):
             reply = self.call(prompt)
             if reply.truncated:
@@ -248,7 +272,8 @@ class _Ctx:
     def single(self, i: int, stream: bool = False, keep: Optional[list] = None) -> str:
         src = self.items[i].text
         prompt = prompts.single(src, self.lang_to,
-                                self.tr._hint(src, self.lang_from, self.lang_to), keep)
+                                self.tr._hint(src, self.lang_from, self.lang_to), keep,
+                                lang_from=self.lang_from)
         on_token = None
         buf: list[str] = []
         if stream:
@@ -271,15 +296,19 @@ class _Ctx:
         raise TranslationFailed()
 
     def repair(self, i: int, out: str) -> str:
+        """Translate again, listing the codes and numbers to copy, when the
+        translation lost or added some.  The new translation is used only
+        if it has fewer such problems."""
         src = self.items[i].text
-        missing = checks.missing_tokens(src, out)
-        if not missing:
+        issues = checks.compare(src, out)
+        if not issues.count:
             return out
+        keep = list(dict.fromkeys(issues.missing)) or checks.protected_tokens(src)
         try:
-            fixed = self.single(i, keep=missing)
+            fixed = self.single(i, keep=keep)
         except TranslationFailed:
             return out
-        if len(checks.missing_tokens(src, fixed)) < len(missing):
+        if checks.compare(src, fixed).count < issues.count:
             return fixed
         return out
 
