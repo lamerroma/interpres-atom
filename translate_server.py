@@ -4372,6 +4372,8 @@ def job_progress(request_id: str, request: Request):
     data = job.progress()
     if _GATEWAY is not None and job.kind == KIND_TEXT and _text_engine() == "v2":
         data.update(_gateway_job_state(request_id))
+    elif getattr(job, "engine", None) == "docutranslate":
+        data.update(_gateway_job_state(request_id, _DOC_GATEWAY))
     else:
         data.update(_llm.job_state(job))
     if job.is_set():
@@ -4384,7 +4386,9 @@ def stop_translation(request_id: str, request: Request):
     job = _active.get(request_id, _owner(request))
     if job is None or not _active.stop(request_id, _owner(request)):
         return JSONResponse({"error": "not found"}, status_code=404)
-    if _GATEWAY is not None and job.kind == KIND_TEXT:
+    if getattr(job, "engine", None) == "docutranslate":
+        _gateway_cancel(request_id, _DOC_GATEWAY)
+    elif _GATEWAY is not None and job.kind == KIND_TEXT:
         _gateway_cancel(request_id)
     return JSONResponse({"ok": True})
 
@@ -4444,15 +4448,17 @@ _GATEWAY, _GATEWAY_CONFIGURED = _load_gateway()
 _GATEWAY_STATES = {"waiting": "waiting", "running": "running", "stopping": "running"}
 
 
-def _gateway_cancel(request_id: str) -> None:
-    """Cancel a text job at the gateway in the background (idempotent)."""
-    if _GATEWAY is not None:
-        threading.Thread(target=_GATEWAY.cancel, args=(request_id,),
+def _gateway_cancel(request_id: str, link=None) -> None:
+    """Cancel a job at the gateway in the background (idempotent)."""
+    link = link or _GATEWAY
+    if link is not None:
+        threading.Thread(target=link.cancel, args=(request_id,),
                          name="gateway-cancel", daemon=True).start()
 
 
-def _gateway_job_state(request_id: str) -> dict:
-    st = _GATEWAY.job_state(request_id) if _GATEWAY is not None else None
+def _gateway_job_state(request_id: str, link=None) -> dict:
+    link = link or _GATEWAY
+    st = link.job_state(request_id) if link is not None else None
     state = _GATEWAY_STATES.get((st or {}).get("state"), "outside")
     if state == "waiting":
         return {"state": "waiting", "ahead": max(1, st.get("ahead") or 1)}
@@ -4897,6 +4903,9 @@ async def translate_file_endpoint(
         )
 
     owner = _owner(request)
+    if _doc_engine_for(ext) is not None:
+        return _translate_file_docutranslate(request, content, filename, ext,
+                                             lang_from, lang_to, owner, client_ip)
     request_id, stop_event, rejected = _start_job(request, KIND_FILE)
     if rejected:
         return rejected
@@ -5002,6 +5011,220 @@ async def translate_file_endpoint(
 
 
 _NO_STORE = {"Cache-Control": "no-store", "Pragma": "no-cache"}
+
+
+# ── Documents through DocuTranslate (Issues #4, #5, #7) ─────────────────────
+# INTERPRES_DOC_ENGINE=docutranslate sends the formats of
+# INTERPRES_DOCUTRANSLATE_FORMATS (default docx) to the DocuTranslate adapter
+# instead of the built-in engine; every other format and the rollback
+# (unset or "legacy") keep the v1 path.  The engine's model calls go through
+# the Ollama Gateway with a per-job credential <token>:<owner>:<job>:file, so
+# text and documents share one fair GPU queue; the local LLMScheduler is not
+# used for these jobs.  Without the gateway the engine is not used at all.
+# The browser talks only to Interpres-Atom: DocuTranslate and the gateway
+# are internal services, their ids never reach the user.
+_DOC_POLL = 1.0
+
+
+def _load_doc_engine():
+    if os.environ.get("INTERPRES_DOC_ENGINE", "legacy").strip().lower() != "docutranslate":
+        return None, None
+    if _GATEWAY is None:
+        log.error("INTERPRES_DOC_ENGINE=docutranslate needs the Ollama Gateway "
+                  "(INTERPRES_GATEWAY_URL and token); document engine disabled")
+        return None, None
+    from adapters.docutranslate import DocuTranslateAdapter, DocuTranslateConfig
+    token = os.environ.get("INTERPRES_GATEWAY_DOC_TOKEN", "")
+    path = os.environ.get("INTERPRES_GATEWAY_DOC_TOKEN_FILE", "")
+    if not token and path:
+        try:
+            with open(path, encoding="utf-8") as fh:
+                token = fh.read().strip()
+        except OSError:
+            log.error("Cannot read INTERPRES_GATEWAY_DOC_TOKEN_FILE")
+            return None, None
+    try:
+        link = (text_adapter.GatewayLink(_GATEWAY.base_url, token,
+                                         queue_timeout=_GATEWAY.queue_timeout)
+                if token else _GATEWAY)
+        formats = [f.strip() for f in os.environ.get(
+            "INTERPRES_DOCUTRANSLATE_FORMATS", "docx").split(",") if f.strip()]
+        cfg = DocuTranslateConfig.from_mapping({
+            "base_url": os.environ.get("INTERPRES_DOCUTRANSLATE_URL", "http://127.0.0.1:8010"),
+            # the address DocuTranslate itself uses to reach the gateway
+            "llm_base_url": os.environ.get("INTERPRES_DOCUTRANSLATE_LLM_URL")
+                            or link.base_url + "/v1",
+            "model": os.environ.get("INTERPRES_DOCUTRANSLATE_MODEL") or CFG["model"],
+            "formats": formats,
+            "max_upload_bytes": int(CFG.get("max_upload_mb", 50)) * 1024 * 1024,
+            "max_active_jobs": _env_int("INTERPRES_DOCUTRANSLATE_MAX_JOBS", 4, minimum=1),
+            "result_ttl": float(os.environ.get("INTERPRES_DOCUTRANSLATE_RESULT_TTL", "300")),
+        })
+    except ValueError as e:
+        log.error(f"DocuTranslate engine disabled: {e}")
+        return None, None
+    log.info(f"Documents ({', '.join(cfg.formats)}) use DocuTranslate through the gateway")
+    return DocuTranslateAdapter(cfg), link
+
+
+_DOC_ADAPTER, _DOC_GATEWAY = _load_doc_engine()
+
+
+def _doc_engine_for(ext: str):
+    if _DOC_ADAPTER is not None and ext in _DOC_ADAPTER.cfg.formats:
+        return _DOC_ADAPTER
+    return None
+
+
+def _doc_sweeper() -> None:
+    while True:
+        time.sleep(30)
+        try:
+            _DOC_ADAPTER.sweep()
+        except Exception as e:  # never let the sweeper die
+            log.warning(f"DocuTranslate sweep error: {type(e).__name__}")
+
+
+if _DOC_ADAPTER is not None:
+    threading.Thread(target=_doc_sweeper, name="doc-sweeper", daemon=True).start()
+
+
+@app.on_event("shutdown")
+def _release_doc_jobs() -> None:
+    if _DOC_ADAPTER is not None:
+        _DOC_ADAPTER.release_all()
+
+
+def _docx_preview(file_id: str, owner: str, data: bytes):
+    try:
+        import mammoth as _mammoth
+        html_val = _mammoth.convert_to_html(io.BytesIO(data)).value
+        _results.set_preview(file_id, owner, html_val.encode("utf-8"))
+        return f"/preview/{file_id}"
+    except Exception as e:
+        log.warning(f"mammoth preview failed: {type(e).__name__}")
+        return None
+
+
+def _translate_file_docutranslate(request: Request, content: bytes, filename: str,
+                                  ext: str, lang_from: str, lang_to: str,
+                                  owner: str, client_ip):
+    from adapters.base import AdapterError, JobState
+
+    adapter, link = _DOC_ADAPTER, _DOC_GATEWAY
+    request_id, job, rejected = _start_job(request, KIND_FILE)
+    if rejected:
+        return rejected
+    job.engine = "docutranslate"
+
+    def sse(data: dict) -> str:
+        return f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+    state = {"status": "error", "error": None, "job_id": None, "content": content}
+    del content
+
+    def run():
+        st_ = state
+        yield sse({"type": "id", "text": request_id})
+        yield sse({"type": "progress", "text": "Надсилаю документ на переклад", "pct": 0})
+        try:
+            st_["job_id"] = adapter.start(
+                st_["content"], filename, {"to_lang": lang_to},
+                llm_api_key=link.api_key(owner, request_id, KIND_FILE))
+        except AdapterError as e:
+            st_["error"] = e.code
+            yield sse({"type": "error", "text": e.message})
+            return
+        finally:
+            st_["content"] = b""                   # the upload is no longer needed
+        job_id = st_["job_id"]
+        job.begin_progress(100, "percent")
+        shown, failures = None, 0
+        while True:
+            if job.is_set():
+                st_["status"] = "stopped"
+                yield sse({"type": "log", "text": "Зупинено користувачем"})
+                return
+            try:
+                st = adapter.status(job_id)
+                failures = 0
+            except AdapterError as e:
+                failures += 1
+                if failures >= 5:
+                    st_["error"] = e.code
+                    yield sse({"type": "error", "text": e.message})
+                    return
+                job.wait(_DOC_POLL)
+                continue
+            if st.state == JobState.SUCCEEDED:
+                break
+            if st.state == JobState.FAILED:
+                st_["error"] = "engine_failed"
+                yield sse({"type": "error", "text": st.error or
+                           "Сервіс не зміг перекласти документ."})
+                return
+            if st.state == JobState.CANCELLED:
+                st_["status"] = "stopped"
+                return
+            pct = min(99, st.progress or 0)
+            gw = _gateway_job_state(request_id, link)
+            if gw["state"] == "waiting":
+                label = f"Черга GPU: попереду {gw['ahead']}"
+            elif st.state == JobState.QUEUED:
+                label = "Очікує в сервісі перекладу"
+            else:
+                label = "Переклад документа"
+            job.set_completed(pct)
+            if (label, pct) != shown:
+                shown = (label, pct)
+                yield sse({"type": "progress", "text": label, "pct": pct})
+            job.wait(_DOC_POLL)
+
+        try:
+            res = adapter.result(job_id)
+        except AdapterError as e:
+            st_["error"] = e.code
+            yield sse({"type": "error", "text": e.message})
+            return
+        file_id = _results.put(owner, res.filename, res.data, res.mime)
+        st_["status"] = "success"
+        yield sse({"type": "download", "url": f"/download/{file_id}",
+                   "filename": res.filename, "result_id": file_id})
+        if ext == "docx":
+            url = _docx_preview(file_id, owner, res.data)
+            if url:
+                yield sse({"type": "preview", "url": url})
+
+    def generate():
+        started = time.time()
+        try:
+            try:
+                yield from run()
+            except Exception as e:
+                state["error"] = type(e).__name__
+                log.error(f"DocuTranslate job error: {type(e).__name__}")
+                yield sse({"type": "error", "text": "Помилка сервера. Деталі в адмін-логах."})
+            yield sse({"type": "done"})
+        finally:
+            # also on stop and on browser disconnect (GeneratorExit)
+            state["content"] = b""
+            job_id = state["job_id"]
+            if job_id is not None:
+                if state["status"] != "success":
+                    adapter.cancel(job_id)
+                # the engine deletes its temporary files on release; if it
+                # does not confirm, the sweeper retries
+                adapter.release(job_id)
+            if state["status"] != "success":
+                _gateway_cancel(request_id, link)
+            _active.finish(request_id)
+            log_stat(ip=client_ip, kind="file", filename=filename, file_ext=ext,
+                     lang_from=lang_from, lang_to=lang_to, chars=None, pages=None,
+                     duration=round(time.time() - started, 2),
+                     status=state["status"], error=state["error"])
+
+    return StreamingResponse(generate(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-store"})
 
 
 @app.get("/download/{file_id}")

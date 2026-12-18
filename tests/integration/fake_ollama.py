@@ -11,6 +11,12 @@ and whether the client disconnected.
     ... base_url = server.url ...
     server.stop()
 
+``/v1/chat/completions`` (OpenAI-compatible, for DocuTranslate) answers
+like ``fake_llm_server.py`` (``[UK] `` before every JSON segment), sleeps
+``doc_delay`` per call and also counts in ``active``; ``calls`` records
+``(path, start, end)`` of every model call, so tests can see how text and
+document calls interleaved.
+
 Listens on 127.0.0.1 only.  Run standalone for manual UI checks:
 
     python tests/integration/fake_ollama.py --port 18434 --delay 0.05
@@ -47,6 +53,9 @@ class FakeOllama:
         self.answer = answer
         self.prompts: list[str] = []
         self.headers: list[dict] = []   # request headers of every /api/chat call
+        self.doc_delay = 0.0
+        self.doc_prompts: list[str] = []
+        self.calls: list[tuple] = []     # (path, started, ended)
         self.disconnects = 0
         self.active = 0
         owner = self
@@ -71,6 +80,9 @@ class FakeOllama:
             def do_POST(self):
                 length = int(self.headers.get("Content-Length") or 0)
                 req = json.loads(self.rfile.read(length) or b"{}")
+                if self.path == "/v1/chat/completions":
+                    self._openai(req)
+                    return
                 if self.path != "/api/chat":
                     self.send_error(404)
                     return
@@ -91,6 +103,7 @@ class FakeOllama:
                 self.end_headers()
                 delay = owner.slow_delay if owner.slow_word in prompt else owner.delay
                 owner.active += 1
+                started = time.monotonic()
                 try:
                     step = 4
                     for i in range(0, len(text), step):
@@ -108,6 +121,54 @@ class FakeOllama:
                     owner.disconnects += 1
                 finally:
                     owner.active -= 1
+                    owner.calls.append(("/api/chat", started, time.monotonic()))
+
+            def _openai(self, req):
+                from tests.integration.fake_llm_server import fake_translate
+                prompt = "\n".join(
+                    m.get("content", "") if isinstance(m.get("content"), str) else ""
+                    for m in req.get("messages", []))
+                owner.doc_prompts.append(prompt)
+                owner.headers.append({k.lower(): v for k, v in self.headers.items()})
+                answer = fake_translate(prompt)
+                owner.active += 1
+                started = time.monotonic()
+                try:
+                    time.sleep(owner.doc_delay)
+                    msg = {"id": "x", "object": "chat.completion", "model": req.get("model"),
+                           "choices": [{"index": 0, "finish_reason": "stop",
+                                        "message": {"role": "assistant", "content": answer}}],
+                           "usage": {"prompt_tokens": 1, "completion_tokens": 1,
+                                     "total_tokens": 2}}
+                    if req.get("stream"):
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/event-stream")
+                        self.send_header("Connection", "close")
+                        self.end_headers()
+                        chunk = {"id": "x", "object": "chat.completion.chunk",
+                                 "choices": [{"index": 0, "delta": {"content": answer},
+                                              "finish_reason": None}]}
+                        end = {"id": "x", "object": "chat.completion.chunk",
+                               "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                               "usage": msg["usage"]}
+                        for obj in (chunk, end):
+                            self.wfile.write(b"data: " + json.dumps(obj, ensure_ascii=False)
+                                             .encode() + b"\n\n")
+                        self.wfile.write(b"data: [DONE]\n\n")
+                        self.wfile.flush()
+                        self.close_connection = True
+                    else:
+                        body = json.dumps(msg, ensure_ascii=False).encode()
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError):
+                    owner.disconnects += 1
+                finally:
+                    owner.active -= 1
+                    owner.calls.append(("/v1/chat/completions", started, time.monotonic()))
 
             def _chunk(self, obj):
                 data = (json.dumps(obj, ensure_ascii=False) + "\n").encode()

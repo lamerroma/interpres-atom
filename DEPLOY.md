@@ -61,6 +61,11 @@ systemctl restart interpres-atom
 | `INTERPRES_GATEWAY_URL` | — | Текстовий переклад через Ollama Gateway (`docs/v2/adapters/TEXT.md`, розділ 8) |
 | `INTERPRES_GATEWAY_TOKEN` / `INTERPRES_GATEWAY_TOKEN_FILE` | — | Токен модуля для шлюзу (краще файл, `chmod 600`); не зберігати в конфігу чи Git |
 | `INTERPRES_GATEWAY_QUEUE_TIMEOUT` | `900` | Скільки секунд виклик може чекати в черзі шлюзу |
+| `INTERPRES_DOC_ENGINE` | `legacy` | `docutranslate` — DOCX через DocuTranslate і шлюз (`docs/v2/adapters/DOCUTRANSLATE.md`) |
+| `INTERPRES_DOCUTRANSLATE_URL` | `http://127.0.0.1:8010` | Внутрішня адреса DocuTranslate (недоступна користувачам) |
+| `INTERPRES_DOCUTRANSLATE_LLM_URL` | шлюз + `/v1` | Адреса шлюзу так, як її бачить DocuTranslate |
+| `INTERPRES_DOCUTRANSLATE_FORMATS` | `docx` | Формати для DocuTranslate |
+| `INTERPRES_GATEWAY_DOC_TOKEN` / `_FILE` | токен тексту | Токен шлюзу для документів (клієнт лише `file`) |
 | `INTERPRES_RESULT_TTL` | `900` | Скільки секунд результат перекладу живе в RAM |
 | `INTERPRES_LLM_SLOTS` | `1` | Одночасних запитів до моделі (GPU) |
 | `INTERPRES_MAX_JOBS_PER_USER` | `3` | Активних перекладів на один браузер |

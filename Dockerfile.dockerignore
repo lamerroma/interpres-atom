@@ -2,6 +2,7 @@
 !requirements.txt
 !*.py
 !text_adapter/
+!adapters/
 !ollama_gateway/
 !glossaries/
 !static/

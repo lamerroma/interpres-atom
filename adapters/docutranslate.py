@@ -96,6 +96,9 @@ MSG_RESULT_INVALID = "Сервіс повернув пошкоджений ре�
 MSG_RESULT_TOO_LARGE = "Результат перевищує допустимий розмір."
 MSG_BAD_RESPONSE = "Сервіс перекладу документів повернув некоректну відповідь."
 MSG_INPUT_INVALID = "Файл пошкоджений або не є документом Office."
+MSG_UNTRANSLATED = ("Мовна модель не переклала частину документа (фрагментів: {n}). "
+                    "Результат не видано, щоб не підмінити переклад оригіналом. "
+                    "Спробуйте пізніше.")
 
 
 @dataclass
@@ -260,6 +263,20 @@ def is_valid_ooxml(data: bytes, fmt: str, max_unpacked: int) -> bool:
     return sum(i.file_size for i in infos) <= max_unpacked
 
 
+def _unresolved_errors(body: Mapping[str, Any]) -> int:
+    """Model calls DocuTranslate gave up on (``statistics``), 0 if unknown."""
+    stats = body.get("statistics")
+    if not isinstance(stats, Mapping):
+        return 0
+    total = 0
+    for part in ("glossary", "translation"):
+        value = (stats.get(part) or {}).get("unresolved_errors") if isinstance(
+            stats.get(part), Mapping) else None
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            total += value
+    return total
+
+
 class DocuTranslateAdapter(DocumentAdapter):
     name = ENGINE_NAME
 
@@ -379,12 +396,13 @@ class DocuTranslateAdapter(DocumentAdapter):
         with self._lock:
             return sum(1 for j in self._jobs.values() if not j.state.terminal)
 
-    def _build_payload(self, fmt: str, options: Mapping[str, Any]) -> Dict[str, Any]:
+    def _build_payload(self, fmt: str, options: Mapping[str, Any],
+                       llm_api_key: Optional[str] = None) -> Dict[str, Any]:
         cfg = self.cfg
         payload: Dict[str, Any] = {
             "workflow_type": fmt,
             "base_url": cfg.llm_base_url,
-            "api_key": cfg.llm_api_key or "xx",
+            "api_key": llm_api_key or cfg.llm_api_key or "xx",
             "model_id": cfg.model,
             "to_lang": options.get("to_lang") or cfg.to_lang,
             "concurrent": cfg.concurrent,
@@ -410,7 +428,12 @@ class DocuTranslateAdapter(DocumentAdapter):
         return payload
 
     def start(self, data: bytes, filename: str,
-              options: Optional[Mapping[str, Any]] = None) -> str:
+              options: Optional[Mapping[str, Any]] = None, *,
+              llm_api_key: Optional[str] = None) -> str:
+        """``llm_api_key`` is set by the server only (never from the caller's
+        options): the per-job Ollama Gateway credential
+        ``<token>:<owner>:<job>:file``, so the engine's model calls wait in the
+        shared gateway queue under this user's and job's labels."""
         options = dict(options or {})
         unknown = set(options) - ALLOWED_OPTIONS
         if unknown:
@@ -425,7 +448,7 @@ class DocuTranslateAdapter(DocumentAdapter):
             raise InputTooLarge()
         if not is_valid_ooxml(data, fmt, self.cfg.max_unpacked_bytes):
             raise UnsupportedInput(MSG_INPUT_INVALID)
-        payload = self._build_payload(fmt, options)
+        payload = self._build_payload(fmt, options, llm_api_key)
 
         with self._lock:
             active = sum(1 for j in self._jobs.values() if not j.state.terminal)
@@ -583,7 +606,12 @@ class DocuTranslateAdapter(DocumentAdapter):
             self._finish(job, JobState.FAILED, MSG_ENGINE_FAILED)
         elif status == "completed" and body.get("download_ready"):
             downloads = body.get("downloads") or {}
-            if job.fmt in downloads:
+            unresolved = _unresolved_errors(body)
+            if unresolved:
+                # DocuTranslate 1.7.11 reports "completed" even when model
+                # calls failed and keeps the source text for those segments.
+                self._finish(job, JobState.FAILED, MSG_UNTRANSLATED.format(n=unresolved))
+            elif job.fmt in downloads:
                 with self._lock:
                     if job.state.terminal or job.cancel_reason:
                         return
