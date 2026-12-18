@@ -20,20 +20,25 @@ Security and privacy rules (docs/v2/ARCHITECTURE.md):
 * engine task ids stay inside this module; callers get a random job id;
 * nothing about the document (name, text, engine messages that may quote
   it) is logged or returned in error messages;
-* ``release`` is idempotent and retried by :meth:`sweep` if the engine was
-  unreachable, so engine-side temp files do not outlive the job.
+* HTTP redirects are never followed, every response body is read as a
+  stream with a hard size cap, and OOXML structure is checked both ways;
+* cancel and release are reported as done only after the engine confirmed
+  them; until then they stay pending and :meth:`sweep` retries them.
 """
 
 from __future__ import annotations
 
 import base64
 import binascii
+import io
+import json
 import logging
 import os
 import re
 import secrets
 import threading
 import time
+import zipfile
 from dataclasses import dataclass, field, fields
 from typing import Any, Callable, Dict, Mapping, Optional, Tuple
 
@@ -65,17 +70,32 @@ MIME_TYPES = {
     "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
 }
-# OOXML files are ZIP containers.
+# Part every valid OOXML package of the format must contain.
+MAIN_PARTS = {
+    "docx": "word/document.xml",
+    "xlsx": "xl/workbook.xml",
+    "pptx": "ppt/presentation.xml",
+}
 _ZIP_MAGIC = b"PK\x03\x04"
 
 # Options a caller may pass to start(). Everything else is server config.
 ALLOWED_OPTIONS = frozenset({"to_lang", "custom_prompt", "glossary"})
+
+# Cap for small control responses (start, status, cancel, release, meta).
+CONTROL_MAX_BYTES = 1024 * 1024
+_READ_CHUNK = 64 * 1024
+
+STAGE_CANCELLING = "cancelling"
+STAGE_RELEASING = "releasing"
 
 MSG_ENGINE_FAILED = "Сервіс не зміг перекласти документ."
 MSG_JOB_LOST = "Завдання втрачено сервісом перекладу (можливо, його перезапущено)."
 MSG_JOB_TIMEOUT = "Переклад документа перевищив допустимий час і був зупинений."
 MSG_RESULT_MISSING = "Сервіс не повернув результат потрібного формату."
 MSG_RESULT_INVALID = "Сервіс повернув пошкоджений результат."
+MSG_RESULT_TOO_LARGE = "Результат перевищує допустимий розмір."
+MSG_BAD_RESPONSE = "Сервіс перекладу документів повернув некоректну відповідь."
+MSG_INPUT_INVALID = "Файл пошкоджений або не є документом Office."
 
 
 @dataclass
@@ -105,10 +125,15 @@ class DocuTranslateConfig:
     # Limits.
     max_upload_bytes: int = 50 * 1024 * 1024
     max_result_bytes: int = 100 * 1024 * 1024
+    # Sum of declared uncompressed part sizes allowed in an OOXML package.
+    max_unpacked_bytes: int = 512 * 1024 * 1024
     max_active_jobs: int = 4
+    # Wall-clock limit for an active job, counted from start(). After it the
+    # job is cancelled in the engine and reported as failed.
     job_timeout: float = 3600.0
-    # Fallback cleanup for jobs whose owner never came back (see sweep()).
-    job_ttl: float = 1800.0
+    # How long a finished job (result, error or cancel) may wait for its owner
+    # before sweep() releases it. Counted from the moment it finished.
+    result_ttl: float = 900.0
     result_suffix: str = "_uk"
 
     @classmethod
@@ -136,6 +161,10 @@ class DocuTranslateConfig:
             raise ValueError("concurrent and max_active_jobs must be >= 1")
         if self.retries < 0:
             raise ValueError("retries must be >= 0")
+        if self.job_timeout <= 0 or self.result_ttl <= 0:
+            raise ValueError("job_timeout and result_ttl must be > 0")
+        if self.max_upload_bytes <= 0 or self.max_result_bytes <= 0:
+            raise ValueError("size limits must be > 0")
 
 
 @dataclass
@@ -149,18 +178,32 @@ class _Job:
     progress: Optional[int] = None
     error: Optional[str] = None
     result_ready: bool = False
-    # Set when the adapter itself decided the outcome (cancel, timeout, lost).
-    final: bool = False
+    finished_at: Optional[float] = None
+    # "user" or "timeout" once a cancel was requested; the job becomes
+    # terminal only after the engine confirmed it.
+    cancel_reason: Optional[str] = None
+    # release() was called but the engine has not confirmed it yet.
     release_pending: bool = False
 
     def snapshot(self) -> JobStatus:
+        stage = None
+        if not self.state.terminal and self.cancel_reason:
+            stage = STAGE_CANCELLING
+        elif self.release_pending:
+            stage = STAGE_RELEASING
         return JobStatus(
             state=self.state,
             progress=self.progress,
-            stage=None,
+            stage=stage,
             error=self.error,
-            result_ready=self.result_ready,
+            result_ready=self.result_ready and not self.release_pending,
         )
+
+
+@dataclass(frozen=True)
+class _Reply:
+    status_code: int
+    body: bytes = field(repr=False)
 
 
 def _is_connect_failure(exc: BaseException) -> bool:
@@ -200,6 +243,23 @@ def safe_output_name(original: str, fmt: str, suffix: str) -> str:
     return f"{stem[:100]}{suffix}.{fmt}"
 
 
+def is_valid_ooxml(data: bytes, fmt: str, max_unpacked: int) -> bool:
+    """Cheap structural check of an OOXML package without unpacking it."""
+    if not data.startswith(_ZIP_MAGIC):
+        return False
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as zf:
+            infos = zf.infolist()
+    except (zipfile.BadZipFile, zipfile.LargeZipFile, ValueError, OSError):
+        return False
+    names = {i.filename for i in infos}
+    if "[Content_Types].xml" not in names or MAIN_PARTS[fmt] not in names:
+        return False
+    if any(i.filename.startswith("/") or ".." in i.filename.split("/") for i in infos):
+        return False
+    return sum(i.file_size for i in infos) <= max_unpacked
+
+
 class DocuTranslateAdapter(DocumentAdapter):
     name = ENGINE_NAME
 
@@ -210,8 +270,8 @@ class DocuTranslateAdapter(DocumentAdapter):
         config.validate()
         self.cfg = config
         self._http = session or requests.Session()
-        # Never route internal traffic through an environment proxy.
         if session is None:
+            # Never route internal traffic through an environment proxy.
             self._http.trust_env = False
         self._clock = clock
         self._sleep = sleep
@@ -223,25 +283,61 @@ class DocuTranslateAdapter(DocumentAdapter):
     def _url(self, path: str) -> str:
         return self.cfg.base_url.rstrip("/") + path
 
+    @staticmethod
+    def _read_capped(resp: requests.Response, max_bytes: int) -> bytes:
+        """Read a streamed body, aborting as soon as it exceeds ``max_bytes``.
+
+        Works for chunked responses and responses without Content-Length.
+        """
+        declared = resp.headers.get("Content-Length")
+        if declared is not None:
+            try:
+                too_big = int(declared) > max_bytes
+            except ValueError:
+                too_big = False
+            if too_big:
+                raise EngineRejected(MSG_RESULT_TOO_LARGE)
+        buf = bytearray()
+        for chunk in resp.iter_content(chunk_size=_READ_CHUNK):
+            if not chunk:
+                continue
+            if len(buf) + len(chunk) > max_bytes:
+                raise EngineRejected(MSG_RESULT_TOO_LARGE)
+            buf += chunk
+        return bytes(buf)
+
     def _request(self, method: str, path: str, *, idempotent: bool,
-                 timeout: Optional[float] = None, **kwargs) -> requests.Response:
-        """Send one request with bounded retries.
+                 max_bytes: int = CONTROL_MAX_BYTES,
+                 timeout: Optional[float] = None, **kwargs) -> _Reply:
+        """Send one request with bounded retries and a capped streamed body.
 
         Non-idempotent requests (start) are retried only when the connection
-        was never established, so a job is never submitted twice.
+        was never established, so a job is never submitted twice. Redirects
+        are not followed: the request body must reach only the configured
+        engine.
         """
         attempts = self.cfg.retries + 1
-        last: Optional[BaseException] = None
         for attempt in range(attempts):
+            resp = None
             try:
                 resp = self._http.request(
                     method, self._url(path),
                     timeout=(self.cfg.connect_timeout, timeout or self.cfg.request_timeout),
+                    allow_redirects=False, stream=True,
                     **kwargs,
                 )
+                code = resp.status_code
+                if 300 <= code < 400:
+                    log.warning("docutranslate %s: refused redirect HTTP %d",
+                                _endpoint(path), code)
+                    raise EngineRejected()
+                if idempotent and code in (502, 503, 504) and attempt + 1 < attempts:
+                    self._sleep(self.cfg.retry_backoff * (2 ** attempt))
+                    continue
+                return _Reply(code, self._read_capped(resp, max_bytes))
             except requests.exceptions.RequestException as exc:
-                last = exc
-                retry = _is_connect_failure(exc) or (
+                connect_failed = _is_connect_failure(exc)
+                retry = connect_failed or (
                     idempotent and isinstance(exc, (requests.exceptions.ConnectionError,
                                                     requests.exceptions.Timeout)))
                 # Log the endpoint name only: no task ids, URLs or content.
@@ -251,23 +347,22 @@ class DocuTranslateAdapter(DocumentAdapter):
                 if retry and attempt + 1 < attempts:
                     self._sleep(self.cfg.retry_backoff * (2 ** attempt))
                     continue
-                if isinstance(exc, requests.exceptions.Timeout) and not _is_connect_failure(exc):
+                if isinstance(exc, requests.exceptions.Timeout) and not connect_failed:
                     raise EngineTimeout() from None
                 raise EngineUnavailable() from None
-            if idempotent and resp.status_code in (502, 503, 504) and attempt + 1 < attempts:
-                self._sleep(self.cfg.retry_backoff * (2 ** attempt))
-                continue
-            return resp
-        raise EngineUnavailable() from last  # pragma: no cover
+            finally:
+                if resp is not None:
+                    resp.close()
+        raise EngineUnavailable()  # pragma: no cover
 
     @staticmethod
-    def _json(resp: requests.Response) -> Dict[str, Any]:
+    def _json(reply: _Reply) -> Dict[str, Any]:
         try:
-            data = resp.json()
+            data = json.loads(reply.body)
         except ValueError:
-            raise EngineRejected("Сервіс перекладу документів повернув некоректну відповідь.") from None
+            raise EngineRejected(MSG_BAD_RESPONSE) from None
         if not isinstance(data, dict):
-            raise EngineRejected("Сервіс перекладу документів повернув некоректну відповідь.")
+            raise EngineRejected(MSG_BAD_RESPONSE)
         return data
 
     # ----------------------------------------------------------------- jobs
@@ -280,6 +375,7 @@ class DocuTranslateAdapter(DocumentAdapter):
         return job
 
     def active_jobs(self) -> int:
+        """Jobs that may still occupy the engine (incl. unconfirmed cancels)."""
         with self._lock:
             return sum(1 for j in self._jobs.values() if not j.state.terminal)
 
@@ -327,8 +423,9 @@ class DocuTranslateAdapter(DocumentAdapter):
             raise UnsupportedInput("Файл порожній.")
         if len(data) > self.cfg.max_upload_bytes:
             raise InputTooLarge()
-        if not data.startswith(_ZIP_MAGIC):
-            raise UnsupportedInput("Файл пошкоджений або не є документом Office.")
+        if not is_valid_ooxml(data, fmt, self.cfg.max_unpacked_bytes):
+            raise UnsupportedInput(MSG_INPUT_INVALID)
+        payload = self._build_payload(fmt, options)
 
         with self._lock:
             active = sum(1 for j in self._jobs.values() if not j.state.terminal)
@@ -336,14 +433,13 @@ class DocuTranslateAdapter(DocumentAdapter):
                 raise TooManyJobs()
             job_id = secrets.token_urlsafe(18)
             # Reserve the slot while the upload is in flight.
-            placeholder = _Job(job_id=job_id, task_id="", fmt=fmt,
-                               out_name="", started=self._clock())
-            self._jobs[job_id] = placeholder
+            job = _Job(job_id=job_id, task_id="", fmt=fmt,
+                       out_name="", started=self._clock())
+            self._jobs[job_id] = job
 
         try:
-            payload = self._build_payload(fmt, options)
             # The engine sees a neutral name; the original name stays here.
-            resp = self._request(
+            reply = self._request(
                 "POST", "/service/translate", idempotent=False,
                 json={
                     "file_name": f"document.{fmt}",
@@ -351,14 +447,14 @@ class DocuTranslateAdapter(DocumentAdapter):
                     "payload": payload,
                 },
             )
-            if resp.status_code == 429:
+            if reply.status_code == 429:
                 raise TooManyJobs()
-            if resp.status_code == 413:
+            if reply.status_code == 413:
                 raise InputTooLarge()
-            if resp.status_code != 200:
-                log.warning("docutranslate start rejected: HTTP %d", resp.status_code)
+            if reply.status_code != 200:
+                log.warning("docutranslate start rejected: HTTP %d", reply.status_code)
                 raise EngineRejected()
-            body = self._json(resp)
+            body = self._json(reply)
             task_id = body.get("task_id")
             if not body.get("task_started") or not isinstance(task_id, str) or not task_id:
                 log.warning("docutranslate start: task not started")
@@ -369,40 +465,94 @@ class DocuTranslateAdapter(DocumentAdapter):
             raise
 
         with self._lock:
-            placeholder.task_id = task_id
-            placeholder.out_name = safe_output_name(filename, fmt, self.cfg.result_suffix)
-            placeholder.state = JobState.RUNNING
-            placeholder.progress = 0
+            job.task_id = task_id
+            job.out_name = safe_output_name(filename, fmt, self.cfg.result_suffix)
+            job.state = JobState.RUNNING
+            job.progress = 0
         return job_id
 
-    def _mark_final(self, job: _Job, state: JobState, error: Optional[str]) -> None:
+    # -------------------------------------------------------- state changes
+
+    def _finish(self, job: _Job, state: JobState, error: Optional[str] = None) -> None:
+        """Move a job to a terminal state (caller must not hold the lock)."""
         with self._lock:
+            if job.state.terminal:
+                return
             job.state = state
             job.error = error
-            job.result_ready = False
-            if job.progress is not None and job.progress >= 100:
-                job.progress = 99
-            job.final = True
+            if state != JobState.SUCCEEDED:
+                job.result_ready = False
+                if job.progress is not None and job.progress >= 100:
+                    job.progress = 99
+            job.finished_at = self._clock()
+
+    def _try_cancel(self, job: _Job) -> bool:
+        """Ask the engine to stop the job. Terminal only once confirmed."""
+        try:
+            reply = self._request("POST", f"/service/cancel/{job.task_id}", idempotent=True)
+        except AdapterError:
+            log.warning("docutranslate cancel not confirmed, will retry")
+            return False
+        # 200: cancel sent; 400: nothing running any more; 404: engine has no
+        # such task. In every case nothing keeps running for this job.
+        if reply.status_code not in (200, 400, 404):
+            log.warning("docutranslate cancel: HTTP %d, will retry", reply.status_code)
+            return False
+        if reply.status_code == 200 and not self._engine_stopped(job):
+            # Cancel was accepted but the worker has not stopped yet.
+            return False
+        if job.cancel_reason == "timeout":
+            self._finish(job, JobState.FAILED, MSG_JOB_TIMEOUT)
+        else:
+            self._finish(job, JobState.CANCELLED)
+        return True
+
+    def _engine_stopped(self, job: _Job) -> bool:
+        """True once the engine reports that nothing runs for this task."""
+        try:
+            reply = self._request("GET", f"/service/status/{job.task_id}", idempotent=True)
+        except AdapterError:
+            return False
+        if reply.status_code == 404:
+            return True
+        if reply.status_code != 200:
+            return False
+        try:
+            body = self._json(reply)
+        except AdapterError:
+            return False
+        return body.get("is_processing") is False
+
+    def _request_cancel(self, job: _Job, reason: str) -> None:
+        with self._lock:
+            if job.state.terminal:
+                return
+            if job.cancel_reason is None:
+                job.cancel_reason = reason
+                job.result_ready = False
+        self._try_cancel(job)
+
+    # ------------------------------------------------------------- contract
 
     def status(self, job_id: str) -> JobStatus:
         job = self._get(job_id)
-        if job.final or job.state.terminal:
+        if job.state.terminal or job.release_pending:
             return job.snapshot()
-
+        if job.cancel_reason:
+            self._try_cancel(job)
+            return job.snapshot()
         if self._clock() - job.started > self.cfg.job_timeout:
-            self._engine_cancel(job)
-            self._mark_final(job, JobState.FAILED, MSG_JOB_TIMEOUT)
+            self._request_cancel(job, "timeout")
             return job.snapshot()
 
-        resp = self._request("GET", f"/service/status/{job.task_id}", idempotent=True)
-        if resp.status_code == 404:
-            self._mark_final(job, JobState.FAILED, MSG_JOB_LOST)
+        reply = self._request("GET", f"/service/status/{job.task_id}", idempotent=True)
+        if reply.status_code == 404:
+            self._finish(job, JobState.FAILED, MSG_JOB_LOST)
             return job.snapshot()
-        if resp.status_code != 200:
-            log.warning("docutranslate status: HTTP %d", resp.status_code)
+        if reply.status_code != 200:
+            log.warning("docutranslate status: HTTP %d", reply.status_code)
             raise EngineRejected()
-        body = self._json(resp)
-        self._apply_engine_status(job, body)
+        self._apply_engine_status(job, self._json(reply))
         return job.snapshot()
 
     def _apply_engine_status(self, job: _Job, body: Mapping[str, Any]) -> None:
@@ -427,126 +577,141 @@ class DocuTranslateAdapter(DocumentAdapter):
         else:
             progress = None
 
-        with self._lock:
-            if job.final:
-                return
-            if status == "running":
-                job.state = JobState.RUNNING
-                job.progress = progress
-            elif status == "idle":
-                job.state = JobState.QUEUED
-                job.progress = None
-            elif status == "cancelled":
-                job.state = JobState.CANCELLED
-                job.result_ready = False
-            elif status == "error":
-                job.state = JobState.FAILED
-                job.error = MSG_ENGINE_FAILED
-                job.result_ready = False
-            elif status == "completed" and body.get("download_ready"):
-                downloads = body.get("downloads") or {}
-                if job.fmt in downloads:
-                    job.state = JobState.SUCCEEDED
+        if status == "cancelled":
+            self._finish(job, JobState.CANCELLED)
+        elif status == "error":
+            self._finish(job, JobState.FAILED, MSG_ENGINE_FAILED)
+        elif status == "completed" and body.get("download_ready"):
+            downloads = body.get("downloads") or {}
+            if job.fmt in downloads:
+                with self._lock:
+                    if job.state.terminal or job.cancel_reason:
+                        return
                     job.progress = 100
                     job.result_ready = True
-                else:
-                    job.state = JobState.FAILED
-                    job.error = MSG_RESULT_MISSING
-                    job.final = True
+                self._finish(job, JobState.SUCCEEDED)
             else:
+                self._finish(job, JobState.FAILED, MSG_RESULT_MISSING)
+        else:
+            if status not in ("running", "idle"):
                 log.warning("docutranslate status: unknown state")
-                job.state = JobState.RUNNING
-                job.progress = progress
+            with self._lock:
+                if job.state.terminal:
+                    return
+                if status == "idle":
+                    job.state, job.progress = JobState.QUEUED, None
+                else:
+                    job.state, job.progress = JobState.RUNNING, progress
 
     def result(self, job_id: str) -> JobResult:
         job = self._get(job_id)
+        if job.release_pending:
+            raise JobNotFound()
         if job.state != JobState.SUCCEEDED:
-            st = self.status(job_id)
-            if st.state != JobState.SUCCEEDED:
+            if self.status(job_id).state != JobState.SUCCEEDED:
                 raise ResultNotReady()
 
-        resp = self._request("GET", f"/service/content/{job.task_id}/{job.fmt}",
-                             idempotent=True)
-        if resp.status_code == 404:
-            self._mark_final(job, JobState.FAILED, MSG_RESULT_MISSING)
+        # Base64 of max_result_bytes plus room for the small JSON envelope.
+        limit = (self.cfg.max_result_bytes + 2) // 3 * 4 + 64 * 1024
+        reply = self._request("GET", f"/service/content/{job.task_id}/{job.fmt}",
+                              idempotent=True, max_bytes=limit)
+        if reply.status_code == 404:
             raise JobNotFound(MSG_RESULT_MISSING)
-        if resp.status_code != 200:
-            log.warning("docutranslate content: HTTP %d", resp.status_code)
+        if reply.status_code != 200:
+            log.warning("docutranslate content: HTTP %d", reply.status_code)
             raise EngineRejected()
-        body = self._json(resp)
-        content = body.get("content")
+        body = self._json(reply)
+        del reply
+        content = body.pop("content", None)
         if not isinstance(content, str):
             raise EngineRejected(MSG_RESULT_INVALID)
-        if len(content) * 3 // 4 > self.cfg.max_result_bytes:
-            raise EngineRejected("Результат перевищує допустимий розмір.")
+        if len(content) // 4 * 3 > self.cfg.max_result_bytes:
+            raise EngineRejected(MSG_RESULT_TOO_LARGE)
         try:
             data = base64.b64decode(content, validate=True)
         except (binascii.Error, ValueError):
             raise EngineRejected(MSG_RESULT_INVALID) from None
-        if not data.startswith(_ZIP_MAGIC):
+        del content
+        if len(data) > self.cfg.max_result_bytes:
+            raise EngineRejected(MSG_RESULT_TOO_LARGE)
+        if not is_valid_ooxml(data, job.fmt, self.cfg.max_unpacked_bytes):
             raise EngineRejected(MSG_RESULT_INVALID)
         return JobResult(data=data, mime=MIME_TYPES[job.fmt], filename=job.out_name)
 
-    def _engine_cancel(self, job: _Job) -> bool:
-        try:
-            resp = self._request("POST", f"/service/cancel/{job.task_id}", idempotent=True)
-        except AdapterError:
-            return False
-        # 400: already finished, 404: unknown. Both mean nothing is running.
-        return resp.status_code in (200, 400, 404)
-
     def cancel(self, job_id: str) -> None:
-        with self._lock:
-            job = self._jobs.get(job_id)
-        if job is None or job.state.terminal:
-            return
-        self._engine_cancel(job)
-        self._mark_final(job, JobState.CANCELLED, None)
+        """Request cancellation. Idempotent; never raises for engine errors.
 
-    def release(self, job_id: str) -> None:
+        Until the engine confirms, :meth:`status` reports the last known
+        state with ``stage="cancelling"`` and keeps retrying.
+        """
         with self._lock:
             job = self._jobs.get(job_id)
         if job is None:
             return
-        if self._engine_release(job):
-            with self._lock:
-                self._jobs.pop(job_id, None)
-        else:
-            with self._lock:
-                job.release_pending = True
-                if not job.state.terminal:
-                    job.state = JobState.CANCELLED
-                    job.final = True
+        self._request_cancel(job, "user")
 
-    def _engine_release(self, job: _Job) -> bool:
+    def release(self, job_id: str) -> None:
+        """Free the job here and in the engine. Idempotent.
+
+        If the engine does not confirm, the job stays tracked as
+        ``release_pending`` (its result is no longer served) and
+        :meth:`sweep` retries.
+        """
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                return
+            if not job.state.terminal and job.cancel_reason is None:
+                job.cancel_reason = "user"
+            job.release_pending = True
+            job.result_ready = False
+        self._retry_release(job)
+
+    def _retry_release(self, job: _Job) -> bool:
         try:
-            resp = self._request("POST", f"/service/release/{job.task_id}", idempotent=True)
+            reply = self._request("POST", f"/service/release/{job.task_id}", idempotent=True)
         except AdapterError:
-            log.warning("docutranslate release failed, will retry")
+            log.warning("docutranslate release not confirmed, will retry")
             return False
-        if resp.status_code in (200, 404):
-            return True
-        log.warning("docutranslate release: HTTP %d, will retry", resp.status_code)
-        return False
+        if reply.status_code not in (200, 404):
+            log.warning("docutranslate release: HTTP %d, will retry", reply.status_code)
+            return False
+        # The engine cancels a running task before releasing it.
+        with self._lock:
+            self._jobs.pop(job.job_id, None)
+            if not job.state.terminal:
+                job.state = JobState.CANCELLED
+                job.finished_at = self._clock()
+        return True
 
     def sweep(self) -> int:
-        """Release expired jobs and retry failed releases. Returns released count.
+        """Housekeeping; call periodically from the web layer.
 
-        Call periodically from the web layer (TTL fallback for lost sessions).
+        * retries unconfirmed releases and cancels;
+        * cancels active jobs that exceeded ``job_timeout``;
+        * releases finished jobs not collected within ``result_ttl``
+          (TTL counts from the moment the job finished, so an active job is
+          never released by TTL).
+
+        Returns the number of jobs released.
         """
         now = self._clock()
         with self._lock:
-            due = [j for j in self._jobs.values()
-                   if j.task_id and (j.release_pending or now - j.started > self.cfg.job_ttl)]
+            jobs = [j for j in self._jobs.values() if j.task_id]
         released = 0
-        for job in due:
-            if self._engine_release(job):
-                with self._lock:
-                    self._jobs.pop(job.job_id, None)
-                released += 1
-            else:
+        for job in jobs:
+            if job.release_pending:
+                released += self._retry_release(job)
+            elif not job.state.terminal:
+                if job.cancel_reason:
+                    self._try_cancel(job)
+                elif now - job.started > self.cfg.job_timeout:
+                    self._request_cancel(job, "timeout")
+            elif job.finished_at is not None and now - job.finished_at > self.cfg.result_ttl:
                 with self._lock:
                     job.release_pending = True
+                    job.result_ready = False
+                released += self._retry_release(job)
         return released
 
     def release_all(self) -> None:
@@ -558,15 +723,15 @@ class DocuTranslateAdapter(DocumentAdapter):
 
     def health(self) -> HealthInfo:
         try:
-            resp = self._request("GET", "/service/meta", idempotent=True,
-                                 timeout=min(self.cfg.request_timeout, 10.0))
+            reply = self._request("GET", "/service/meta", idempotent=True,
+                                  timeout=min(self.cfg.request_timeout, 10.0))
         except AdapterError as exc:
             return HealthInfo(ok=False, engine=self.name, error=exc.message)
-        if resp.status_code != 200:
+        if reply.status_code != 200:
             return HealthInfo(ok=False, engine=self.name,
-                              error=f"HTTP {resp.status_code}")
+                              error=f"HTTP {reply.status_code}")
         try:
-            version = self._json(resp).get("version")
+            version = self._json(reply).get("version")
         except AdapterError as exc:
             return HealthInfo(ok=False, engine=self.name, error=exc.message)
         return HealthInfo(

@@ -7,9 +7,11 @@ content, cancel -> 400 when not running, release -> 404 when unknown.
 """
 
 import base64
+import io
 import json
 import unittest
 import uuid
+import zipfile
 
 import requests
 from urllib3.exceptions import NewConnectionError, ProtocolError
@@ -31,20 +33,48 @@ from adapters.docutranslate import (
     safe_output_name,
 )
 
-DOCX = b"PK\x03\x04" + b"synthetic-docx" * 10
-RESULT = b"PK\x03\x04" + b"translated-docx" * 10
+MAIN = {"docx": "word/document.xml", "xlsx": "xl/workbook.xml",
+        "pptx": "ppt/presentation.xml"}
+
+
+def ooxml(fmt="docx", text="synthetic", parts=None):
+    """Minimal OOXML-shaped ZIP (structure only, enough for the adapter)."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for name in parts if parts is not None else ["[Content_Types].xml", MAIN[fmt]]:
+            zf.writestr(name, f"<x>{text}</x>")
+    return buf.getvalue()
+
+
+DOCX = ooxml("docx", "source")
+RESULT = ooxml("docx", "translated")
 BASE = "http://dt.test:8010"
 
 
 class FakeResponse:
-    def __init__(self, status_code=200, payload=None):
-        self.status_code = status_code
-        self._payload = payload
+    """Streamed response: ``payload`` is JSON-encoded unless it is bytes."""
 
-    def json(self):
-        if isinstance(self._payload, Exception):
-            raise self._payload
-        return self._payload
+    def __init__(self, status_code=200, payload=None, headers=None, chunked=False):
+        self.status_code = status_code
+        if isinstance(payload, Exception):
+            self._body = b"<html>not json</html>"
+        elif isinstance(payload, (bytes, bytearray)):
+            self._body = bytes(payload)
+        else:
+            self._body = json.dumps(payload).encode()
+        self.headers = dict(headers or {})
+        if not chunked and "Content-Length" not in self.headers:
+            self.headers["Content-Length"] = str(len(self._body))
+        self.closed = False
+        self.bytes_read = 0
+
+    def iter_content(self, chunk_size=1):
+        for i in range(0, len(self._body), chunk_size):
+            self.bytes_read += min(chunk_size, len(self._body) - i)
+            yield self._body[i:i + chunk_size]
+
+    def close(self):
+        self.closed = True
 
 
 def connect_refused():
@@ -67,13 +97,18 @@ class FakeDocuTranslate:
         # endpoint name -> list of exceptions or FakeResponse to emit first
         self.faults = {}
         self.result_bytes = RESULT
+        self.responses = []
+        self.slow_cancel = False
 
     def fail(self, endpoint, *items):
         self.faults.setdefault(endpoint, []).extend(items)
 
-    def request(self, method, url, timeout=None, **kwargs):
+    def request(self, method, url, timeout=None, allow_redirects=True,
+                stream=False, **kwargs):
         assert url.startswith(BASE + "/service/"), url
         assert isinstance(timeout, tuple) and len(timeout) == 2
+        assert allow_redirects is False, "redirects must never be followed"
+        assert stream is True, "bodies must be read as a capped stream"
         parts = url[len(BASE) + len("/service/"):].split("/")
         endpoint = parts[0]
         self.calls.append((method, endpoint))
@@ -82,9 +117,12 @@ class FakeDocuTranslate:
             item = queue.pop(0)
             if isinstance(item, Exception):
                 raise item
+            self.responses.append(item)
             return item
         handler = getattr(self, f"_{method.lower()}_{endpoint}")
-        return handler(parts[1:], **kwargs)
+        resp = handler(parts[1:], **kwargs)
+        self.responses.append(resp)
+        return resp
 
     # --- endpoints -------------------------------------------------------
     def _post_translate(self, rest, json=None):
@@ -143,6 +181,9 @@ class FakeDocuTranslate:
             return FakeResponse(404, {"detail": "not found"})
         if not t["is_processing"]:
             return FakeResponse(400, {"detail": "not running"})
+        if self.slow_cancel:  # asyncio task.cancel() sent, worker still busy
+            t["cancel_requested"] = True
+            return FakeResponse(200, {"cancelled": True})
         t.update(is_processing=False, cancelled=True)
         return FakeResponse(200, {"cancelled": True})
 
@@ -187,7 +228,7 @@ class AdapterTestCase(unittest.TestCase):
         self.cfg = DocuTranslateConfig(
             base_url=BASE, llm_base_url="http://llm.test/v1", model="test-model",
             retries=2, retry_backoff=0.1, max_active_jobs=2, job_timeout=600,
-            job_ttl=900, max_upload_bytes=10_000,
+            result_ttl=900, max_upload_bytes=10_000,
         )
         self.adapter = DocuTranslateAdapter(
             self.cfg, session=self.engine, clock=self.clock,
@@ -287,9 +328,9 @@ class LifecycleTests(AdapterTestCase):
         orig = self.engine._get_status
 
         def legacy(rest):
-            r = orig(rest)
-            r._payload.pop("status")
-            return r
+            body = json.loads(orig(rest)._body)
+            body.pop("status")
+            return FakeResponse(200, body)
         self.engine._get_status = legacy
         self.assertEqual(self.adapter.status(job).state, JobState.SUCCEEDED)
 
@@ -329,12 +370,71 @@ class CancelTests(AdapterTestCase):
         self.adapter.cancel(job)  # engine answers 400
         self.assertEqual(self.adapter.status(job).state, JobState.CANCELLED)
 
-    def test_cancel_with_engine_down_still_cancels_locally(self):
+    def test_cancel_not_confirmed_stays_pending_until_engine_answers(self):
+        """Review P1-1: no CANCELLED before the engine confirmed it."""
         job = self.adapter.start(DOCX, "a.docx")
-        self.engine.fail("cancel", connect_refused(), connect_refused(),
-                         connect_refused())
+        self.engine.progress(40)
+        self.adapter.status(job)
+        # Engine unreachable (3 attempts) during cancel() ...
+        self.engine.fail("cancel", *[connect_refused()] * 3)
+        self.adapter.cancel(job)
+        st = self.adapter.status.__self__._jobs[job].snapshot()
+        self.assertEqual(st.state, JobState.RUNNING)
+        self.assertEqual(st.stage, "cancelling")
+        self.assertFalse(st.result_ready)
+        self.assertEqual(self.adapter.active_jobs(), 1, "slot stays busy")
+        self.assertTrue(self.engine.only_task()["is_processing"])
+        # ... and answering 503 on the next poll: still pending.
+        self.engine.fail("cancel", *[FakeResponse(503, {})] * 3)
+        st = self.adapter.status(job)
+        self.assertEqual((st.state, st.stage), (JobState.RUNNING, "cancelling"))
+        # Engine finished meanwhile: result must not be served after cancel.
+        self.engine.finish()
+        with self.assertRaises(ResultNotReady):
+            self.adapter.result(job)
+        # Engine back: next status confirms the cancel.
+        st = self.adapter.status(job)
+        self.assertEqual(st.state, JobState.CANCELLED)
+        self.assertIsNone(st.stage)
+        self.assertEqual(self.adapter.active_jobs(), 0)
+
+    def test_cancel_accepted_but_worker_still_running(self):
+        """HTTP 200 on cancel is not enough: wait until the engine stops."""
+        job = self.adapter.start(DOCX, "a.docx")
+        self.engine.slow_cancel = True
+        self.adapter.cancel(job)
+        st = self.adapter.status(job)
+        self.assertEqual((st.state, st.stage), (JobState.RUNNING, "cancelling"))
+        self.assertEqual(self.adapter.active_jobs(), 1)
+        self.engine.only_task().update(is_processing=False, cancelled=True)
+        self.assertEqual(self.adapter.status(job).state, JobState.CANCELLED)
+
+    def test_pending_cancel_retried_by_sweep(self):
+        job = self.adapter.start(DOCX, "a.docx")
+        self.engine.fail("cancel", *[requests.exceptions.ReadTimeout()] * 3)
+        self.adapter.cancel(job)
+        self.assertTrue(self.engine.only_task()["is_processing"])
+        self.adapter.sweep()
+        self.assertTrue(self.engine.only_task()["cancelled"])
+        self.assertEqual(self.adapter.status(job).state, JobState.CANCELLED)
+
+    def test_cancel_500_is_not_confirmation(self):
+        job = self.adapter.start(DOCX, "a.docx")
+        self.engine.fail("cancel", FakeResponse(500, {}))
         self.adapter.cancel(job)
         self.assertEqual(self.adapter.status(job).state, JobState.CANCELLED)
+        self.assertEqual(self.engine.calls.count(("POST", "cancel")), 2)
+
+    def test_timeout_cancel_not_confirmed_stays_pending(self):
+        job = self.adapter.start(DOCX, "a.docx")
+        self.clock.t += 601
+        self.engine.fail("cancel", *[connect_refused()] * 3)
+        st = self.adapter.status(job)
+        self.assertEqual((st.state, st.stage), (JobState.RUNNING, "cancelling"))
+        st = self.adapter.status(job)
+        self.assertEqual(st.state, JobState.FAILED)
+        self.assertIn("час", st.error)
+        self.assertTrue(self.engine.only_task()["cancelled"])
 
     def test_job_timeout_cancels_engine_task(self):
         job = self.adapter.start(DOCX, "a.docx")
@@ -354,7 +454,9 @@ class ValidationTests(AdapterTestCase):
 
     def test_xlsx_allowed_when_configured(self):
         self.cfg.formats = ("docx", "xlsx")
-        self.adapter.start(DOCX, "a.XLSX")
+        with self.assertRaises(UnsupportedInput):  # docx package named .xlsx
+            self.adapter.start(DOCX, "a.xlsx")
+        self.adapter.start(ooxml("xlsx"), "a.XLSX")
         self.assertEqual(self.engine.uploads[0]["payload"]["workflow_type"], "xlsx")
 
     def test_rejects_non_zip_content(self):
@@ -457,22 +559,64 @@ class RetryTests(AdapterTestCase):
 
     def test_release_failure_retried_by_sweep(self):
         job = self.adapter.start(DOCX, "a.docx")
+        self.engine.finish()
+        self.assertTrue(self.adapter.status(job).result_ready)
         self.engine.fail("release", *[connect_refused()] * 3)
         self.adapter.release(job)
         self.assertEqual(len(self.engine.tasks), 1)
-        self.assertEqual(self.adapter.status(job).state, JobState.CANCELLED)
+        st = self.adapter.status(job)
+        self.assertEqual(st.stage, "releasing")
+        self.assertFalse(st.result_ready)
+        with self.assertRaises(JobNotFound):
+            self.adapter.result(job)
+        self.engine.fail("release", FakeResponse(500, {}))
+        self.assertEqual(self.adapter.sweep(), 0, "500 is not a confirmed release")
         self.assertEqual(self.adapter.sweep(), 1)
         self.assertEqual(self.engine.tasks, {})
+        with self.assertRaises(JobNotFound):
+            self.adapter.status(job)
 
-    def test_sweep_releases_expired_jobs(self):
+    def test_release_of_running_job_with_engine_down_keeps_slot(self):
+        job = self.adapter.start(DOCX, "a.docx")
+        self.engine.fail("release", *[connect_refused()] * 3)
+        self.adapter.release(job)
+        self.assertEqual(self.adapter.active_jobs(), 1)
+        self.assertTrue(self.engine.only_task()["is_processing"])
+        self.adapter.sweep()
+        self.assertEqual(self.engine.tasks, {})
+        self.assertEqual(self.adapter.active_jobs(), 0)
+
+    def test_ttl_never_releases_active_job(self):
+        """Review P2-4: TTL counts from finish, active jobs use job_timeout."""
+        self.cfg.job_timeout = 3600
+        job = self.adapter.start(DOCX, "a.docx")
+        self.clock.t += 1800  # well past result_ttl (900), within job_timeout
+        self.assertEqual(self.adapter.sweep(), 0)
+        self.assertEqual(self.adapter.status(job).state, JobState.RUNNING)
+        self.assertFalse(self.engine.only_task()["cancelled"])
+
+    def test_sweep_releases_finished_jobs_after_result_ttl(self):
         old = self.adapter.start(DOCX, "a.docx")
+        self.engine.finish()
+        self.adapter.status(old)  # finished at t=1000
         self.clock.t += 500
         new = self.adapter.start(DOCX, "b.docx")
-        self.clock.t += 401
+        self.clock.t += 401  # old finished 901 s ago, new started 401 s ago
         self.assertEqual(self.adapter.sweep(), 1)
         with self.assertRaises(JobNotFound):
             self.adapter.status(old)
         self.assertEqual(self.adapter.status(new).state, JobState.RUNNING)
+
+    def test_sweep_times_out_active_job_then_ttl_releases_it(self):
+        job = self.adapter.start(DOCX, "a.docx")
+        self.clock.t += 601
+        self.assertEqual(self.adapter.sweep(), 0)
+        st = self.adapter.status(job)
+        self.assertEqual(st.state, JobState.FAILED)
+        self.assertTrue(self.engine.only_task()["cancelled"])
+        self.clock.t += 901
+        self.assertEqual(self.adapter.sweep(), 1)
+        self.assertEqual(self.engine.tasks, {})
 
     def test_release_all(self):
         self.adapter.start(DOCX, "a.docx")
@@ -480,6 +624,161 @@ class RetryTests(AdapterTestCase):
         self.adapter.release_all()
         self.assertEqual(self.engine.tasks, {})
         self.assertEqual(self.adapter.active_jobs(), 0)
+
+
+class ResponseLimitTests(AdapterTestCase):
+    """Review P1-2: response size is capped while streaming."""
+
+    def _finished_job(self):
+        job = self.adapter.start(DOCX, "a.docx")
+        self.engine.finish()
+        self.assertTrue(self.adapter.status(job).result_ready)
+        return job
+
+    def test_oversized_result_rejected_by_content_length(self):
+        self.cfg.max_result_bytes = 1000
+        job = self._finished_job()
+        big = FakeResponse(200, b"{" + b" " * 200_000 + b"}")
+        self.engine.fail("content", big)
+        with self.assertRaises(EngineRejected) as cm:
+            self.adapter.result(job)
+        self.assertIn("розмір", cm.exception.message)
+        self.assertEqual(big.bytes_read, 0, "must not read the body at all")
+        self.assertTrue(big.closed)
+
+    def test_oversized_chunked_result_stops_reading_early(self):
+        self.cfg.max_result_bytes = 1000
+        job = self._finished_job()
+        big = FakeResponse(200, b"{" + b" " * 5_000_000 + b"}", chunked=True)
+        self.assertNotIn("Content-Length", big.headers)
+        self.engine.fail("content", big)
+        with self.assertRaises(EngineRejected):
+            self.adapter.result(job)
+        self.assertLess(big.bytes_read, 200_000)
+        self.assertTrue(big.closed)
+
+    def test_oversized_control_response_rejected(self):
+        job = self.adapter.start(DOCX, "a.docx")
+        big = FakeResponse(200, b"{" + b" " * 3_000_000 + b"}", chunked=True)
+        self.engine.fail("status", big)
+        with self.assertRaises(EngineRejected):
+            self.adapter.status(job)
+        self.assertLess(big.bytes_read, 1_200_000)
+        self.assertTrue(big.closed)
+
+    def test_decoded_result_over_limit_rejected(self):
+        job = self._finished_job()
+        self.cfg.max_result_bytes = len(RESULT) - 1
+        with self.assertRaises(EngineRejected):
+            self.adapter.result(job)
+
+    def test_all_responses_closed(self):
+        job = self._finished_job()
+        self.adapter.result(job)
+        self.adapter.release(job)
+        self.assertTrue(self.engine.responses)
+        self.assertTrue(all(r.closed for r in self.engine.responses))
+
+    def test_result_must_be_valid_ooxml(self):
+        job = self._finished_job()
+        cases = {
+            "pk magic only": b"PK\x03\x04" + b"\x00" * 64,
+            "zip without main part": ooxml(parts=["[Content_Types].xml", "x.xml"]),
+            "zip without content types": ooxml(parts=["word/document.xml"]),
+            "xlsx instead of docx": ooxml("xlsx"),
+            "zip slip": ooxml(parts=["[Content_Types].xml", "word/document.xml",
+                                     "../evil.xml"]),
+        }
+        for name, data in cases.items():
+            with self.subTest(name):
+                self.engine.result_bytes = data
+                with self.assertRaises(EngineRejected):
+                    self.adapter.result(job)
+
+    def test_zip_bomb_declared_size_rejected(self):
+        self.cfg.max_unpacked_bytes = 10_000
+        bomb = ooxml(text="0" * 50_000)
+        with self.assertRaises(UnsupportedInput):
+            self.adapter.start(bomb, "a.docx")
+        job = self.adapter.start(DOCX, "a.docx")
+        self.engine.finish()
+        self.engine.result_bytes = bomb
+        with self.assertRaises(EngineRejected):
+            self.adapter.result(job)
+
+    def test_input_must_be_valid_ooxml(self):
+        for data in (b"PK\x03\x04" + b"\x00" * 64, ooxml(parts=["word/document.xml"])):
+            with self.assertRaises(UnsupportedInput):
+                self.adapter.start(data, "a.docx")
+        self.assertEqual(self.engine.uploads, [])
+
+
+class RedirectTests(AdapterTestCase):
+    """Review P1-3: redirects are never followed."""
+
+    def test_redirect_on_start_is_refused_and_not_retried(self):
+        for code in (301, 302, 307, 308):
+            with self.subTest(code):
+                self.engine.fail("translate", FakeResponse(
+                    code, {}, headers={"Location": "http://evil.example/steal"}))
+                with self.assertRaises(EngineRejected):
+                    self.adapter.start(DOCX, "a.docx")
+        self.assertEqual(self.engine.calls.count(("POST", "translate")), 4)
+        self.assertEqual(self.engine.uploads, [])
+        self.assertEqual(self.adapter.active_jobs(), 0)
+
+    def test_redirect_on_content_is_refused(self):
+        job = self.adapter.start(DOCX, "a.docx")
+        self.engine.finish()
+        self.adapter.status(job)
+        self.engine.fail("content", FakeResponse(
+            307, {}, headers={"Location": "http://evil.example/"}))
+        with self.assertRaises(EngineRejected):
+            self.adapter.result(job)
+
+    def test_real_session_does_not_follow_redirects(self):
+        """End to end with requests + a local server answering 307/308."""
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        hits = {"target": 0}
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _redirect(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                self.rfile.read(length)
+                if self.path.startswith("/target"):
+                    hits["target"] += 1
+                    self.send_response(200)
+                    self.send_header("Content-Length", "2")
+                    self.end_headers()
+                    self.wfile.write(b"{}")
+                    return
+                code = 307 if "translate" in self.path else 308
+                self.send_response(code)
+                self.send_header("Location", f"http://127.0.0.1:{port}/target")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            do_GET = do_POST = _redirect
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            cfg = DocuTranslateConfig(base_url=f"http://127.0.0.1:{port}",
+                                      llm_api_key="s3cret", retries=0)
+            adapter = DocuTranslateAdapter(cfg)
+            with self.assertRaises(EngineRejected):
+                adapter.start(DOCX, "a.docx")
+            self.assertFalse(adapter.health().ok)
+            self.assertEqual(hits["target"], 0, "body/key must not reach the redirect target")
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 class HealthTests(AdapterTestCase):

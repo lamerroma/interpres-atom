@@ -27,7 +27,7 @@ from pathlib import Path
 
 import requests
 
-from adapters import EngineRejected, JobState
+from adapters import EngineRejected, JobState, UnsupportedInput
 from adapters.docutranslate import DocuTranslateAdapter, DocuTranslateConfig
 from tests.integration.synthetic_docs import NUMBERS, long_docx, short_docx, structure
 
@@ -158,13 +158,27 @@ class DocuTranslateLiveTests(unittest.TestCase):
     def test_cancel_running_job_and_release(self):
         job = self.adapter.start(long_docx(LONG_PARAGRAPHS), "long.docx")
         task_id = self._engine_task_ids()[job]
+        self._wait(job, until=lambda s: s.state == JobState.RUNNING, timeout=60)
         self.adapter.cancel(job)
-        self.assertEqual(self.adapter.status(job).state, JobState.CANCELLED)
+        st = self._wait(job, timeout=60)
+        self.assertEqual(st.state, JobState.CANCELLED)
+        engine = self.raw.get(f"{URL}/service/status/{task_id}", timeout=10).json()
+        self.assertFalse(engine["is_processing"], "engine still translating after cancel")
         self.adapter.release(job)
         self._assert_engine_released(task_id)
 
-    def test_corrupt_docx_fails_cleanly(self):
-        bad = b"PK\x03\x04" + b"\x00" * 512
+    def test_corrupt_docx_rejected_before_upload(self):
+        with self.assertRaises(UnsupportedInput):
+            self.adapter.start(b"PK\x03\x04" + b"\x00" * 512, "broken.docx")
+
+    def test_engine_failure_on_broken_document_body(self):
+        # Valid OOXML package structure, but the main part is not WordprocessingML.
+        import io, zipfile
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("[Content_Types].xml", "<Types/>")
+            zf.writestr("word/document.xml", "not xml at all")
+        bad = buf.getvalue()
         try:
             job = self.adapter.start(bad, "broken.docx")
         except EngineRejected:
