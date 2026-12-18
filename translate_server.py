@@ -1,14 +1,15 @@
 import io
+import re
 import csv
 import json
 import os
 import sqlite3
 import logging
-import traceback
 import datetime
 import uuid
 import threading
-import queue as _queue_mod
+import functools
+import inspect
 import secrets
 import base64
 import time
@@ -58,13 +59,30 @@ from fastapi import FastAPI, UploadFile, File, Form, Request
 from fastapi.responses import HTMLResponse, StreamingResponse, JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 
+from admin_auth import (
+    LoginThrottle, admin_password_configured, check_credentials, hash_password,
+    same_origin,
+)
+from announcement import AnnouncementStore, AnnouncementUpdate
+from session_store import (
+    OWNER_COOKIE, ActiveJobs, Job, JobLimitError, ResultQuotaError, ResultStore,
+    new_owner_token, valid_owner_token,
+)
+import glossary as glossary_mod
+import postprocess
+import request_limits
+import error_codes
+from html_sanitize import PREVIEW_CSP, sanitize_html
+from llm_scheduler import KIND_FILE, KIND_TEXT, LLMScheduler, SchedulerStopped
+
 logging.basicConfig(level=logging.INFO,
                     format='%(asctime)s %(levelname)s %(message)s')
 log = logging.getLogger("translator")
 
 # ── Configuration ────────────────────────────────────────────────────────────
 
-CONFIG_FILE = os.path.join(os.path.dirname(__file__), "translator_config.json")
+CONFIG_FILE = os.environ.get("INTERPRES_CONFIG_FILE") or os.path.join(
+    os.path.dirname(__file__), "translator_config.json")
 
 DEFAULTS = {
     "base_url":        "http://127.0.0.1:11434/v1",
@@ -78,15 +96,19 @@ DEFAULTS = {
     "separator":       "\n",
     "custom_prompt":   "",
     "auth_user":       "admin",
-    "auth_pass":       "translate",
     "max_pdf_pages":   10,
     "max_chars":       30000,
     "max_upload_mb":   50,
+    "stats_retention_days": 30,
 }
+
+ANNOUNCEMENT_FILE = os.environ.get("INTERPRES_ANNOUNCEMENT_FILE") or os.path.join(
+    os.path.dirname(CONFIG_FILE), "announcement.json")
+ANNOUNCEMENT = AnnouncementStore(ANNOUNCEMENT_FILE)
 
 HOST = os.environ.get("INTERPRES_HOST", "0.0.0.0")
 PORT = int(os.environ.get("INTERPRES_PORT", "7860"))
-APP_VERSION = "1.22.1"
+APP_VERSION = "1.23.1"
 
 LANG_NAMES_UK = {
     "Arabic":     "Арабська",
@@ -178,13 +200,58 @@ def load_config() -> dict:
 def save_config(cfg: dict) -> None:
     with open(CONFIG_FILE, "w", encoding="utf-8") as f:
         json.dump(cfg, f, ensure_ascii=False, indent=2)
+    try:
+        os.chmod(CONFIG_FILE, 0o600)
+    except OSError:
+        pass
 
 
 CFG = load_config()
 
+# ── Glossary ─────────────────────────────────────────────────────────────────
+GLOSSARY_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "glossaries")
+GLOSSARY_CUSTOM = os.path.join(os.path.dirname(os.path.abspath(CONFIG_FILE)),
+                               "glossary_custom.csv")
+GLOSSARY_ENABLED = os.environ.get("INTERPRES_GLOSSARY", "1") != "0"
+GLOSSARY = glossary_mod.Glossary()
+
+
+def _custom_glossary_entries() -> list:
+    try:
+        with open(GLOSSARY_CUSTOM, "rb") as fh:
+            return glossary_mod.parse_csv(fh.read())
+    except FileNotFoundError:
+        return []
+
+
+def reload_glossary() -> None:
+    """Custom entries come first, so they override built-in ones."""
+    GLOSSARY.replace(_custom_glossary_entries() + glossary_mod.load_dir(GLOSSARY_DIR))
+
+
+try:
+    reload_glossary()
+except Exception as _e:  # a broken file must not stop the service
+    logging.getLogger(__name__).error(f"Glossary load failed: {_e}")
+
+
+def _glossary_hint(text: str, lang_from: str, lang_to: str) -> str:
+    if not GLOSSARY_ENABLED:
+        return ""
+    return glossary_mod.prompt_hint(GLOSSARY.find(text, lang_from, lang_to), lang_to)
+
 
 class TranslationError(RuntimeError):
-    """Raised when the translation backend cannot produce a valid result."""
+    """Raised when the translation backend cannot produce a valid result.
+
+    The message is built only from fixed text and numbers (never from
+    document content or third-party exception text); ``code`` is one of
+    ``error_codes.MESSAGES``.
+    """
+
+    def __init__(self, message: str, code: str = "translation_failed"):
+        super().__init__(message)
+        self.code = error_codes.safe_code(code)
 
 
 def _retry_count() -> int:
@@ -195,7 +262,8 @@ def _retry_count() -> int:
 
 # ── Stats DB ─────────────────────────────────────────────────────────────────
 
-STATS_DB = os.path.join(os.path.dirname(__file__), "stats.db")
+STATS_DB = os.environ.get("INTERPRES_STATS_DB") or os.path.join(
+    os.path.dirname(__file__), "stats.db")
 _stats_lock = threading.Lock()
 
 
@@ -203,6 +271,8 @@ _stats_lock = threading.Lock()
 def _stats_conn():
     conn = sqlite3.connect(STATS_DB)
     conn.row_factory = sqlite3.Row
+    # Overwrite deleted rows instead of leaving them in free pages.
+    conn.execute("PRAGMA secure_delete = ON")
     try:
         yield conn
     finally:
@@ -244,6 +314,11 @@ def init_stats_db():
             )
         """)
         conn.execute("INSERT OR IGNORE INTO stats_totals (id) VALUES (1)")
+        # File names are document data and must not be kept; scrub rows
+        # written by older versions (the column stays for compatibility).
+        scrubbed = conn.execute(
+            "UPDATE stats SET filename = NULL WHERE filename IS NOT NULL"
+        ).rowcount
         conn.execute("""
             CREATE TABLE IF NOT EXISTS gpu_metrics (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -262,6 +337,10 @@ def init_stats_db():
             ON gpu_metrics(timestamp)
         """)
         conn.commit()
+    if scrubbed:
+        with _stats_conn() as conn:
+            conn.execute("VACUUM")
+        log.info(f"Removed file names from {scrubbed} stats record(s)")
 
 
 def _rotate_stats(conn):
@@ -302,10 +381,22 @@ def _rotate_stats(conn):
     """, (overflow,))
 
 
+def _sanitize_stat_error(error, filename: str | None = None) -> str | None:
+    """Reduce an error to an allowlisted code: free text is never stored."""
+    if not error:
+        return None
+    if isinstance(error, BaseException):
+        return error_codes.code_for_exception(error)
+    return error_codes.safe_code(error)
+
+
 def log_stat(**kwargs):
+    """Record technical statistics only: never file names or document text."""
     fields = ["timestamp", "ip", "kind", "filename", "file_ext",
               "lang_from", "lang_to", "chars", "pages", "duration",
               "status", "error"]
+    kwargs["error"] = _sanitize_stat_error(kwargs.get("error"), kwargs.get("filename"))
+    kwargs["filename"] = None
     values = [kwargs.get(f) for f in fields]
     if not values[0]:
         values[0] = datetime.datetime.now().isoformat(timespec="seconds")
@@ -319,7 +410,7 @@ def log_stat(**kwargs):
             _rotate_stats(conn)
             conn.commit()
     except Exception as e:
-        log.error(f"log_stat failed: {e}")
+        log.error("log_stat failed: %s", error_codes.describe(e))
 
 
 def get_recent_stats(limit=100):
@@ -356,6 +447,23 @@ def get_stats_summary():
     return result
 
 
+def purge_old_stats(days: int | None = None, now: float | None = None) -> int:
+    """Delete per-request rows (they hold client IPs) older than the retention
+    period. Aggregated totals in stats_totals are kept."""
+    try:
+        days = int(CFG.get("stats_retention_days", 30) if days is None else days)
+    except (TypeError, ValueError):
+        days = 30
+    if days <= 0:
+        return 0
+    cutoff = datetime.datetime.fromtimestamp((now or time.time()) - days * 86400)
+    cutoff_str = cutoff.isoformat(timespec="seconds")
+    with _stats_lock, _stats_conn() as conn:
+        cur = conn.execute("DELETE FROM stats WHERE timestamp < ?", (cutoff_str,))
+        conn.commit()
+        return cur.rowcount or 0
+
+
 def clear_stats():
     with _stats_lock, _stats_conn() as conn:
         conn.execute("DELETE FROM stats")
@@ -376,53 +484,198 @@ app = FastAPI()
 
 
 ADMIN_PATHS = ("/admin", "/config")
+ADMIN_ENV_PASSWORD = os.environ.get("INTERPRES_ADMIN_PASSWORD") or None
+# Fields that never leave the server through /config.
+SECRET_CONFIG_KEYS = ("auth_pass", "auth_pass_hash")
+_login_throttle = LoginThrottle()
+
+ADMIN_NOT_CONFIGURED_HTML = """<!doctype html><html lang="uk"><meta charset="utf-8">
+<title>Interpres-Atom — пароль не задано</title>
+<body style="font-family:sans-serif;max-width:640px;margin:40px auto;line-height:1.5">
+<h2>Пароль адміністратора не задано</h2>
+<p>Адмін-панель вимкнена, доки не задано власний пароль. Стандартний пароль більше не приймається.</p>
+<p>На сервері від root виконайте:</p>
+<pre style="background:#f1f5f9;padding:12px">cd /opt/interpres-atom
+runuser -u interpres -- .venv/bin/python translate_server.py --set-admin-password
+systemctl restart interpres-atom</pre>
+<p>Або задайте змінну середовища <code>INTERPRES_ADMIN_PASSWORD</code> у systemd-сервісі.</p>
+</body></html>"""
+
+
+def _is_admin_path(path: str) -> bool:
+    return any(path == p or path.startswith(p + "/") for p in ADMIN_PATHS)
 
 
 @app.middleware("http")
 async def basic_auth(request: Request, call_next):
     path = request.url.path
-    if not any(path.startswith(p) for p in ADMIN_PATHS):
+    if not _is_admin_path(path):
         return await call_next(request)
+    if path == "/admin/logout":
+        # Always 401 and no WWW-Authenticate, so the browser drops cached
+        # credentials without a new prompt. Not counted as a failed login.
+        return Response(status_code=401, headers={"Cache-Control": "no-store"})
+    if not admin_password_configured(CFG, ADMIN_ENV_PASSWORD):
+        return HTMLResponse(ADMIN_NOT_CONFIGURED_HTML, status_code=503)
+
+    client_ip = request.client.host if request.client else "unknown"
+    wait = _login_throttle.retry_after(client_ip)
+    if wait:
+        return Response(status_code=429, headers={"Retry-After": str(wait)})
+
     auth = request.headers.get("Authorization", "")
+    authorized = False
     if auth.startswith("Basic "):
         try:
             decoded = base64.b64decode(auth[6:]).decode("utf-8")
             user, _, pwd = decoded.partition(":")
-            if (secrets.compare_digest(user, CFG.get("auth_user", "admin")) and
-                    secrets.compare_digest(pwd, CFG.get("auth_pass", "translate"))):
-                return await call_next(request)
+            authorized = check_credentials(user, pwd, CFG, ADMIN_ENV_PASSWORD)
         except Exception:
-            pass
-    return Response(
-        status_code=401,
-        headers={"WWW-Authenticate": 'Basic realm="Translator Admin"'},
-    )
+            authorized = False
+        if not authorized:
+            _login_throttle.failure(client_ip)
+            log.warning("Admin login failed from %s", client_ip)
+    if not authorized:
+        return Response(
+            status_code=401,
+            headers={"WWW-Authenticate": 'Basic realm="Translator Admin", charset="UTF-8"'},
+        )
+    _login_throttle.success(client_ip)
+
+    if request.method not in ("GET", "HEAD", "OPTIONS") and not same_origin(
+        request.headers, request.headers.get("host")
+    ):
+        log.warning("Blocked cross-site admin request to %s from %s", path, client_ip)
+        return JSONResponse({"error": "cross-site request blocked"}, status_code=403)
+    return await call_next(request)
 
 
-_active: dict[str, threading.Event] = {}
-_results: dict[str, tuple[str, bytes]] = {}
-_preview_cache: dict[str, bytes] = {}   # file_id -> HTML bytes from mammoth
+@app.middleware("http")
+async def client_owner_cookie(request: Request, call_next):
+    """Give every client an opaque owner token used to bind jobs and results."""
+    token = request.cookies.get(OWNER_COOKIE)
+    issued = not valid_owner_token(token)
+    if issued:
+        token = new_owner_token()
+    request.state.owner = token
+    response = await call_next(request)
+    if issued:
+        response.set_cookie(
+            OWNER_COOKIE, token,
+            httponly=True, samesite="strict", path="/",
+            secure=request.url.scheme == "https",
+        )
+    return response
+
+
+def _owner(request: Request) -> str | None:
+    return getattr(request.state, "owner", None)
+
+
+# Results are kept only in RAM, bound to the owner, and dropped on release
+# by the client, after RESULT_TTL seconds, or on restart.
+RESULT_TTL = max(60, int(os.environ.get("INTERPRES_RESULT_TTL", "900")))
+def _env_int(name: str, default: int, minimum: int = 0) -> int:
+    try:
+        return max(minimum, int(os.environ.get(name, default)))
+    except ValueError:
+        return default
+
+
+# Limits on running/queued jobs (0 = unlimited) and concurrent LLM requests.
+_active = ActiveJobs(
+    max_per_owner=_env_int("INTERPRES_MAX_JOBS_PER_USER", 3),
+    max_total=_env_int("INTERPRES_MAX_JOBS", 50),
+)
+# All requests to the LLM server, from every user and job, go through this
+# scheduler; one slot = one request on the GPU at a time.
+_llm = LLMScheduler(slots=_env_int("INTERPRES_LLM_SLOTS", 1, minimum=1))
+
+
+def _llm_bound(on_stop):
+    """Run an LLM-calling function only while holding a scheduler slot.
+
+    The job is the function's ``stop_event`` argument.  ``on_stop`` gives the
+    value to return if the job is stopped while waiting for its turn.
+    Generator functions keep the slot until they finish.
+    """
+    def decorate(fn):
+        sig = inspect.signature(fn)
+
+        def job_of(args, kwargs):
+            return sig.bind_partial(*args, **kwargs).arguments.get("stop_event")
+
+        if inspect.isgeneratorfunction(fn):
+            @functools.wraps(fn)
+            def gen_wrapper(*args, **kwargs):
+                try:
+                    with _llm.slot(job_of(args, kwargs)):
+                        yield from fn(*args, **kwargs)
+                except SchedulerStopped:
+                    return
+            return gen_wrapper
+
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            try:
+                with _llm.slot(job_of(args, kwargs)):
+                    return fn(*args, **kwargs)
+            except SchedulerStopped:
+                return on_stop(*args, **kwargs)
+        return wrapper
+    return decorate
+
+
+def _start_job(request: Request, kind: str):
+    """Register a job, or build an SSE 429 response if limits are reached."""
+    try:
+        request_id, job = _active.start(_owner(request), kind)
+    except JobLimitError as e:
+        message = str(e)
+
+        def reject():
+            yield f"data: {json.dumps({'type': 'error', 'text': message})}\n\n"
+            yield f"data: {json.dumps({'type': 'done'})}\n\n"
+
+        return None, None, StreamingResponse(
+            reject(), media_type="text/event-stream", status_code=429)
+    return request_id, job, None
+_MIB = 1024 * 1024
+# RAM quotas for finished results (file + preview), see session_store.
+RESULT_MAX_MB = _env_int("INTERPRES_RESULT_MAX_MB", 1024, 1)
+RESULT_MAX_MB_PER_USER = _env_int("INTERPRES_RESULT_MAX_MB_PER_USER", 200, 1)
+RESULT_MAX_PER_USER = _env_int("INTERPRES_RESULT_MAX_PER_USER", 10, 1)
+_results = ResultStore(ttl_seconds=RESULT_TTL,
+                       max_total_bytes=RESULT_MAX_MB * _MIB,
+                       max_owner_bytes=RESULT_MAX_MB_PER_USER * _MIB,
+                       max_owner_items=RESULT_MAX_PER_USER)
+
+
+_STATS_PURGE_EVERY = 3600
+
+
+def _result_janitor() -> None:
+    next_stats_purge = 0.0
+    while True:
+        try:
+            removed = _results.purge_expired()
+            if removed:
+                log.info(f"Expired {removed} translation result(s) from memory")
+            if time.monotonic() >= next_stats_purge:
+                next_stats_purge = time.monotonic() + _STATS_PURGE_EVERY
+                purged = purge_old_stats()
+                if purged:
+                    log.info(f"Removed {purged} statistics row(s) past retention")
+        except Exception as e:  # never let the janitor die
+            log.warning(f"Result janitor error: {e}")
+        time.sleep(30)
+
+
+threading.Thread(target=_result_janitor, daemon=True).start()
 _sessions: dict[str, tuple[float, str]] = {}  # session_id -> (last_seen, client_ip)
 _SESSION_TTL = 45                       # seconds before a session is considered gone
 _sessions_lock = threading.Lock()
 
-_job_queue: _queue_mod.Queue = _queue_mod.Queue()
-_ticket_lock = threading.Lock()
-_ticket_issued = 0
-_ticket_serving = 0
-
-
-def _queue_worker():
-    global _ticket_serving
-    while True:
-        start_evt, done_evt = _job_queue.get()
-        with _ticket_lock:
-            _ticket_serving += 1
-        start_evt.set()
-        done_evt.wait()
-
-
-threading.Thread(target=_queue_worker, daemon=True).start()
 
 
 def _online_sessions_snapshot(now: float | None = None) -> tuple[int, list[dict]]:
@@ -453,7 +706,7 @@ def _online_session_count(now: float | None = None) -> int:
     return _online_sessions_snapshot(now)[0]
 
 
-def _gpu_status() -> dict:
+def _local_gpu_status() -> dict:
     query = (
         "index,name,utilization.gpu,memory.used,memory.total,"
         "temperature.gpu,power.draw"
@@ -495,6 +748,60 @@ def _gpu_status() -> dict:
         return {"available": True, "gpus": gpus, "error": None}
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
         return {"available": False, "gpus": [], "error": str(exc)}
+
+
+def _ollama_gpu_status() -> dict:
+    """GPU view from a remote Ollama server: VRAM held by loaded models.
+
+    Ollama does not report utilisation, temperature or power, so those stay
+    None. Used when nvidia-smi is not available on this host.
+    """
+    host = _ollama_native_host()
+    try:
+        resp = req_lib.get(f"{host}/api/ps", timeout=3)
+        resp.raise_for_status()
+        loaded = resp.json().get("models", []) or []
+    except Exception as exc:
+        return {"available": False, "gpus": [], "error": f"Ollama /api/ps: {exc}",
+                "source": "ollama"}
+    models = []
+    vram_bytes = 0
+    for m in loaded:
+        size_vram = int(m.get("size_vram") or 0)
+        vram_bytes += size_vram
+        models.append({
+            "name": m.get("name") or m.get("model") or "?",
+            "vram_mib": round(size_vram / 1048576),
+            "expires_at": m.get("expires_at"),
+        })
+    total = CFG.get("gpu_vram_total_mib")
+    return {
+        "available": True,
+        "source": "ollama",
+        "error": None,
+        "models": models,
+        "gpus": [{
+            "index": 0,
+            "name": "Ollama (віддалений сервер)",
+            "utilization_percent": None,
+            "memory_used_mib": round(vram_bytes / 1048576),
+            "memory_total_mib": float(total) if total else None,
+            "temperature_c": None,
+            "power_w": None,
+        }],
+    }
+
+
+def _gpu_status() -> dict:
+    status = _local_gpu_status()
+    if status.get("available"):
+        status["source"] = "nvidia-smi"
+        return status
+    remote = _ollama_gpu_status()
+    if remote.get("available"):
+        return remote
+    remote["error"] = f"{status.get('error')}; {remote.get('error')}"
+    return remote
 
 
 def _store_gpu_metrics(status: dict, timestamp: float | None = None) -> None:
@@ -601,6 +908,7 @@ def split_chunks(text: str) -> list[str]:
     return [c for c in chunks if c.strip()]
 
 
+@_llm_bound(on_stop=lambda *a, **k: None)
 def call_llm(messages: list, stop_event: threading.Event) -> str | None:
     resp = req_lib.post(
         f"{CFG['base_url']}/chat/completions",
@@ -650,6 +958,7 @@ def _ollama_options() -> dict:
     }
 
 
+@_llm_bound(on_stop=lambda *a, **k: None)
 def _translate_unit(text: str, lang_from: str, lang_to: str,
                     stop_event: threading.Event) -> str | None:
     """Translate a single short piece of text (one run / one block).
@@ -669,8 +978,10 @@ def _translate_unit(text: str, lang_from: str, lang_to: str,
     # Natural-language instruction matches what works for users in Open WebUI;
     # the model card's "To <Lang>:" anchor turned out to give worse term
     # choices than a plain "Translate to <Lang>" prompt.
-    content = f"Translate to {target}:\n\n{text}"
+    content = (_glossary_hint(text, lang_from, target)
+               + f"Translate to {target}:\n\n{text}")
     last_error = "невідома помилка"
+    last_code = "translation_failed"
     attempts = _retry_count()
     for attempt in range(attempts):
         if stop_event.is_set():
@@ -690,23 +1001,30 @@ def _translate_unit(text: str, lang_from: str, lang_to: str,
                 return None
             if resp.status_code != 200:
                 last_error = f"Ollama повернула HTTP {resp.status_code}"
-                log.warning(f"{last_error} (attempt {attempt + 1}/{attempts}): {resp.text[:200]}")
+                last_code = "llm_http_error"
+                log.warning(f"{last_error} (attempt {attempt + 1}/{attempts})")
                 continue
             data = resp.json()
             translated = (data.get("message", {}).get("content") or "").strip()
             if not translated:
                 last_error = "Ollama повернула порожню відповідь"
+                last_code = "llm_empty"
                 log.warning(f"{last_error} (attempt {attempt + 1}/{attempts})")
                 continue
-            return translated
+            return postprocess.postprocess(text, translated, target)
         except req_lib.exceptions.Timeout:
             last_error = f"тайм-аут Ollama після {CFG['llm_timeout']} с"
+            last_code = "llm_timeout"
             log.warning(f"{last_error} (attempt {attempt + 1}/{attempts})")
         except Exception as e:
-            last_error = f"помилка з'єднання з Ollama: {e}"
-            log.warning(f"_translate_unit {last_error} (attempt {attempt + 1}/{attempts})")
+            last_error = "помилка з'єднання з Ollama"
+            last_code = error_codes.code_for_exception(e)
+            if last_code == "internal_error":
+                last_code = "llm_unreachable"
+            log.warning(f"_translate_unit {last_error}: {error_codes.describe(e)} "
+                        f"(attempt {attempt + 1}/{attempts})")
 
-    raise TranslationError(f"Переклад не виконано: {last_error}")
+    raise TranslationError(f"Переклад не виконано: {last_error}", last_code)
 
 
 def _parse_html_to_parts(html: str):
@@ -762,6 +1080,7 @@ def _translate_html_nodes(html: str, lang_from: str, lang_to: str,
     return _reconstruct_html(parts, text_indices, translated)
 
 
+@_llm_bound(on_stop=None)
 def _translate_unit_streaming(text: str, lang_from: str, lang_to: str,
                               stop_event: threading.Event):
     """Generator that yields tokens from Ollama stream one by one."""
@@ -772,9 +1091,11 @@ def _translate_unit_streaming(text: str, lang_from: str, lang_to: str,
         return
 
     target = lang_to if lang_to else "Ukrainian"
-    content = f"Translate to {target}:\n\n{text}"
+    content = (_glossary_hint(text, lang_from, target)
+               + f"Translate to {target}:\n\n{text}")
 
     last_error = "невідома помилка"
+    last_code = "translation_failed"
     attempts = _retry_count()
     for attempt in range(attempts):
         emitted = False
@@ -793,6 +1114,7 @@ def _translate_unit_streaming(text: str, lang_from: str, lang_to: str,
             )
             if resp.status_code != 200:
                 last_error = f"Ollama повернула HTTP {resp.status_code}"
+                last_code = "llm_http_error"
                 log.warning(f"{last_error} (attempt {attempt + 1}/{attempts})")
                 continue
 
@@ -816,29 +1138,38 @@ def _translate_unit_streaming(text: str, lang_from: str, lang_to: str,
             if emitted and done_received:
                 return
             if emitted:
-                raise TranslationError("Потік перекладу обірвався до завершення")
+                raise TranslationError("Потік перекладу обірвався до завершення",
+                                       "llm_interrupted")
             last_error = "Ollama повернула порожню потокову відповідь"
+            last_code = "llm_empty"
         except req_lib.exceptions.Timeout:
             last_error = f"тайм-аут Ollama після {CFG['llm_timeout']} с"
+            last_code = "llm_timeout"
             if emitted:
-                raise TranslationError(f"Потік перекладу перервано: {last_error}")
+                raise TranslationError(f"Потік перекладу перервано: {last_error}",
+                                       "llm_interrupted")
         except TranslationError:
             raise
         except Exception as e:
-            last_error = f"помилка з'єднання з Ollama: {e}"
+            last_error = "помилка з'єднання з Ollama"
+            last_code = "llm_unreachable"
+            log.warning(f"_translate_unit_streaming: {error_codes.describe(e)}")
             if emitted:
-                raise TranslationError(f"Потік перекладу перервано: {last_error}")
+                raise TranslationError(f"Потік перекладу перервано: {last_error}",
+                                       "llm_interrupted")
         log.warning(f"_translate_unit_streaming {last_error} (attempt {attempt + 1}/{attempts})")
 
-    raise TranslationError(f"Переклад не виконано: {last_error}")
+    raise TranslationError(f"Переклад не виконано: {last_error}", last_code)
 
 
 # ── DOCX translation — see docx_translate.py ─────────────────────────────────
 
 
+@_llm_bound(on_stop=lambda batch, *a, **k: batch)
 def _translate_json_segments(batch: dict, lang_to: str,
                               stop_event: threading.Event,
-                              token_stats: dict | None = None) -> dict:
+                              token_stats: dict | None = None,
+                              keep_markdown: bool = False) -> dict:
     """Translate a batch of text segments via JSON.
 
     Sends {"1": "text1", "2": "text2", ...} to the LLM, expects back a JSON
@@ -857,11 +1188,17 @@ def _translate_json_segments(batch: dict, lang_to: str,
         "Return ONLY a valid JSON object with exactly the same keys and translated values. "
         "Do not add commentary."
     )
+    if keep_markdown:
+        base_instruction += (
+            " Values are Markdown: keep all Markdown markup (**bold**, *italic*, "
+            "list markers, headings, links) around the corresponding translated words."
+        )
     if custom_prompt:
         instruction = f"{custom_prompt}\n{base_instruction}"
     else:
         instruction = base_instruction
-    prompt = f"{instruction}\n\n{json_input}"
+    hint = _glossary_hint("\n".join(str(v) for v in batch.values()), "auto", lang_to)
+    prompt = f"{hint}{instruction}\n\n{json_input}"
 
     max_retries = _retry_count()
     for attempt in range(max_retries):
@@ -917,19 +1254,109 @@ def _translate_json_segments(batch: dict, lang_to: str,
                        if k not in result or not isinstance(result[k], str) or not result[k].strip()]
             if missing:
                 log.warning(
-                    f"_translate_json_segments missing/empty keys {missing} "
+                    f"_translate_json_segments {len(missing)} missing/empty keys "
                     f"(attempt {attempt + 1})"
                 )
                 continue
-            return result
+            return {k: (postprocess.postprocess(batch[k], v, lang_to, markdown=keep_markdown)
+                        if k in batch else v)
+                    for k, v in result.items()}
 
         except Exception as e:
-            log.warning(f"_translate_json_segments attempt {attempt+1} failed: {e}")
+            log.warning(f"_translate_json_segments attempt {attempt+1} failed: "
+                        f"{error_codes.describe(e)}")
 
     raise TranslationError(
         f"Переклад документа не виконано: модель не повернула коректний JSON "
-        f"після {max_retries} спроб"
+        f"після {max_retries} спроб",
+        "llm_invalid_json",
     )
+
+
+_PARA_SPLIT = re.compile(r"(\n[ \t]*\n\s*)")
+
+
+def _translate_plain_text(text: str, lang_from: str, lang_to: str,
+                          stop_event: threading.Event,
+                          markdown: bool = False) -> str | None:
+    """Translate plain text keeping its paragraph structure.
+
+    Models (notably TranslateGemma builds with a "\n\n" stop sequence) merge
+    paragraphs when given the whole text, so paragraphs are sent as JSON
+    segments in batches of up to ``chunk_size`` characters: context within a
+    batch is kept, and blank-line separators are restored exactly.
+    A single paragraph is translated directly.
+    """
+    parts = _PARA_SPLIT.split(text)
+    paragraphs = parts[0::2]
+    separators = parts[1::2]
+    indices = [i for i, p in enumerate(paragraphs) if p.strip()]
+    if len(indices) <= 1:
+        return _translate_unit(text, lang_from, lang_to, stop_event)
+
+    limit = int(CFG.get("chunk_size", 3000))
+    batches, current, size = [], [], 0
+    for i in indices:
+        if current and size + len(paragraphs[i]) > limit:
+            batches.append(current)
+            current, size = [], 0
+        current.append(i)
+        size += len(paragraphs[i])
+    if current:
+        batches.append(current)
+
+    out = list(paragraphs)
+    for batch_ids in batches:
+        if stop_event.is_set():
+            return None
+        batch = {str(n + 1): paragraphs[i] for n, i in enumerate(batch_ids)}
+        try:
+            result = _translate_json_segments(batch, lang_to, stop_event,
+                                              keep_markdown=markdown)
+        except TranslationError:
+            log.warning("JSON batch failed for text paragraphs; translating one by one")
+            result = {}
+            for key, para in batch.items():
+                translated = _translate_unit(para, lang_from, lang_to, stop_event)
+                if translated is None:
+                    return None
+                result[key] = translated
+        if stop_event.is_set():
+            return None
+        for n, i in enumerate(batch_ids):
+            translated = result[str(n + 1)].strip()
+            if markdown:
+                # Models italicise glossary terms and turn bold into italic.
+                translated = postprocess.fix_emphasis(paragraphs[i], translated)
+            out[i] = translated
+
+    pieces = []
+    for n, para in enumerate(out):
+        pieces.append(para)
+        if n < len(separators):
+            pieces.append(separators[n])
+    return "".join(pieces)
+
+
+def _begin_file_progress(stop_event, total, unit):
+    if isinstance(stop_event, Job):
+        stop_event.begin_progress(total, unit)
+
+
+def _advance_file_progress(stop_event, count=1):
+    if isinstance(stop_event, Job) and not stop_event.is_set():
+        stop_event.advance_progress(count)
+
+
+def _translation_error_text(exc: BaseException) -> str:
+    """User-facing text for a failed translation step.
+
+    TranslationError messages are built from fixed text and numbers only, so
+    they may be shown; any other exception is reduced to its code's message.
+    """
+    if isinstance(exc, TranslationError):
+        return str(exc)
+    return error_codes.message(error_codes.code_for_exception(exc))
 
 
 def translate_docx_bytes(content, base_name, lang_from, lang_to, stop_event):
@@ -939,7 +1366,8 @@ def translate_docx_bytes(content, base_name, lang_from, lang_to, stop_event):
         import docx as _docx_lib
         import io as _io
     except ImportError as e:
-        yield ("error", f"Не вдалось імпортувати модуль перекладу DOCX: {e}")
+        log.error("DOCX module import failed: %s", error_codes.describe(e))
+        yield ("error", "missing_dependency")
         return
 
     # Quick pre-check: open doc to count segments for size validation
@@ -947,7 +1375,8 @@ def translate_docx_bytes(content, base_name, lang_from, lang_to, stop_event):
         doc_check = _docx_lib.Document(_io.BytesIO(content))
         _, originals = _collect_all_segments(doc_check)
     except Exception as e:
-        yield ("error", f"Не вдалось відкрити DOCX: {e}")
+        log.warning("DOCX open failed: %s", error_codes.describe(e))
+        yield ("error", "file_unreadable")
         return
 
     total_chars = sum(len(t) for t in originals)
@@ -955,16 +1384,17 @@ def translate_docx_bytes(content, base_name, lang_from, lang_to, stop_event):
     yield ("log", f"DOCX: {total_segs} сегментів, {total_chars} символів")
 
     if total_segs == 0:
-        yield ("error", "У файлі не знайдено тексту для перекладу")
+        yield ("error", "no_text")
         return
 
     max_chars = CFG.get("max_chars", 30000)
     if total_chars > max_chars:
-        yield ("error",
+        yield ("error", "file_too_large",
                f"Файл занадто великий: {total_chars} символів "
                f"(максимум {max_chars})")
         return
 
+    _begin_file_progress(stop_event, total_segs, "segments")
     yield ("meta", {"chars": total_chars, "pages": None})
 
     target_lang = lang_to if lang_to else "Ukrainian"
@@ -977,11 +1407,9 @@ def translate_docx_bytes(content, base_name, lang_from, lang_to, stop_event):
     yield ("log", f"DOCX: ~{n_batches} запитів до моделі (режим: {insert_mode})")
 
     token_stats = {"tok_in": 0, "tok_out": 0}
-    batch_counter = [0]
-
     def translate_batch_with_progress(batch, lang, stop_ev):
         result = _translate_json_segments(batch, lang, stop_ev, token_stats=token_stats)
-        batch_counter[0] += 1
+        _advance_file_progress(stop_ev, len(batch))
         return result
 
     try:
@@ -998,7 +1426,8 @@ def translate_docx_bytes(content, base_name, lang_from, lang_to, stop_event):
         if stop_event.is_set():
             yield ("stopped",)
         else:
-            yield ("error", f"Помилка перекладу DOCX: {e}")
+            log.warning("DOCX translation failed: %s", error_codes.describe(e))
+            yield ("error", error_codes.code_for_exception(e), _translation_error_text(e))
         return
 
     if stop_event.is_set():
@@ -1029,23 +1458,44 @@ def _find_cyrillic_font() -> str | None:
     return None
 
 
+def _pdf_font_kwargs() -> dict | None:
+    """Font for translated PDF text that covers Cyrillic, or None if absent.
+
+    Prefers a system TTF; otherwise Noto Sans from the pymupdf-fonts package
+    (a requirement), so a minimal server without fonts still works.
+    """
+    path = _find_cyrillic_font()
+    if path:
+        return {"fontfile": path, "fontname": "cyr"}
+    try:
+        import pymupdf_fonts  # noqa: F401  (registers the "notos" font)
+        import fitz
+        if fitz.Font("notos").has_glyph(ord("Ж")):
+            return {"fontname": "notos"}
+    except Exception:
+        pass
+    return None
+
+
 def translate_pdf_bytes(content, base_name, lang_from, lang_to, stop_event):
     try:
         import fitz
     except ImportError:
-        yield ("error", "Бібліотека PyMuPDF не встановлена")
+        yield ("error", "missing_dependency")
         return
 
     try:
         doc = fitz.open(stream=content, filetype="pdf")
     except Exception as e:
-        yield ("error", f"Не вдалось відкрити PDF: {e}")
+        log.warning("PDF open failed: %s", error_codes.describe(e))
+        yield ("error", "file_unreadable")
         return
 
-    cyrillic_font = _find_cyrillic_font()
-    font_kwargs = {"fontfile": cyrillic_font, "fontname": "cyr"} if cyrillic_font else {}
-    if not cyrillic_font:
-        yield ("log", "Увага: системний шрифт з кирилицею не знайдено, можливі '?' замість букв")
+    font_kwargs = _pdf_font_kwargs()
+    if font_kwargs is None:
+        log.error("No Cyrillic PDF font: install pymupdf-fonts (pip) or fonts-dejavu-core (apt)")
+        yield ("error", "missing_font")
+        return
 
     total_pages = len(doc)
     yield ("log", f"PDF: {total_pages} сторінок")
@@ -1053,11 +1503,12 @@ def translate_pdf_bytes(content, base_name, lang_from, lang_to, stop_event):
     max_pages = CFG.get("max_pdf_pages", 10)
     if total_pages > max_pages:
         doc.close()
-        yield ("error",
+        yield ("error", "pdf_too_many_pages",
                f"PDF занадто великий: {total_pages} сторінок "
                f"(максимум {max_pages})")
         return
 
+    _begin_file_progress(stop_event, total_pages, "pages")
     yield ("meta", {"chars": None, "pages": total_pages})
 
     for page_num in range(total_pages):
@@ -1087,6 +1538,7 @@ def translate_pdf_bytes(content, base_name, lang_from, lang_to, stop_event):
 
         pct = round((page_num + 1) / total_pages * 100)
         if not items:
+            _advance_file_progress(stop_event)
             yield ("progress", f"Сторінка {page_num + 1}/{total_pages}", pct)
             continue
 
@@ -1104,7 +1556,8 @@ def translate_pdf_bytes(content, base_name, lang_from, lang_to, stop_event):
                 translated = _translate_unit(text, lang_from, lang_to, stop_event)
             except Exception as e:
                 doc.close()
-                yield ("error", f"Помилка перекладу: {e}")
+                log.warning("PDF translation failed: %s", error_codes.describe(e))
+                yield ("error", error_codes.code_for_exception(e), _translation_error_text(e))
                 return
 
             if translated is None:
@@ -1137,6 +1590,7 @@ def translate_pdf_bytes(content, base_name, lang_from, lang_to, stop_event):
                     **font_kwargs,
                 )
 
+        _advance_file_progress(stop_event)
         yield ("progress", f"Сторінка {page_num + 1}/{total_pages}", pct)
 
     out = io.BytesIO()
@@ -1153,23 +1607,25 @@ def translate_txt_bytes(content, base_name, lang_from, lang_to, stop_event):
     try:
         text = content.decode("utf-8", errors="replace")
     except Exception as e:
-        yield ("error", f"Не вдалось прочитати файл: {e}")
+        log.warning("TXT decode failed: %s", error_codes.describe(e))
+        yield ("error", "file_unreadable")
         return
 
     max_chars = CFG.get("max_chars", 30000)
     if len(text) > max_chars:
-        yield ("error",
+        yield ("error", "file_too_large",
                f"Файл занадто великий: {len(text)} символів "
                f"(максимум {max_chars})")
         return
 
     if not text.strip():
-        yield ("error", "Файл порожній")
+        yield ("error", "empty_file")
         return
 
     paragraphs = text.replace("\r\n", "\n").split("\n\n")
     total = len(paragraphs)
     yield ("log", f"TXT: {total} абзаців, {len(text)} символів")
+    _begin_file_progress(stop_event, total, "paragraphs")
     yield ("meta", {"chars": len(text), "pages": None})
 
     translated_parts = []
@@ -1180,12 +1636,14 @@ def translate_txt_bytes(content, base_name, lang_from, lang_to, stop_event):
 
         if not para.strip():
             translated_parts.append(para)
+            _advance_file_progress(stop_event)
             continue
 
         try:
             result = _translate_unit(para, lang_from, lang_to, stop_event)
         except Exception as e:
-            yield ("error", str(e))
+            log.warning("TXT translation failed: %s", error_codes.describe(e))
+            yield ("error", error_codes.code_for_exception(e), _translation_error_text(e))
             return
 
         if result is None:
@@ -1193,6 +1651,7 @@ def translate_txt_bytes(content, base_name, lang_from, lang_to, stop_event):
             return
 
         translated_parts.append(result)
+        _advance_file_progress(stop_event)
         yield ("progress", f"Абзац {i}/{total}", round(i / total * 100))
 
     final = "\n\n".join(translated_parts)
@@ -1208,14 +1667,16 @@ def translate_pptx_bytes(content, base_name, lang_from, lang_to, stop_event):
         from pptx_translate import translate_pptx, _collect_all_segments as _pptx_segments
         from pptx import Presentation as _Prs
     except ImportError as e:
-        yield ("error", f"Не вдалось імпортувати модуль перекладу PPTX: {e}")
+        log.error("PPTX module import failed: %s", error_codes.describe(e))
+        yield ("error", "missing_dependency")
         return
 
     try:
         prs_check = _Prs(io.BytesIO(content))
         _, originals = _pptx_segments(prs_check)
     except Exception as e:
-        yield ("error", f"Не вдалось відкрити PPTX: {e}")
+        log.warning("PPTX open failed: %s", error_codes.describe(e))
+        yield ("error", "file_unreadable")
         return
 
     total_chars = sum(len(t) for t in originals)
@@ -1223,16 +1684,17 @@ def translate_pptx_bytes(content, base_name, lang_from, lang_to, stop_event):
     yield ("log", f"PPTX: {total_segs} сегментів, {total_chars} символів")
 
     if total_segs == 0:
-        yield ("error", "У файлі не знайдено тексту для перекладу")
+        yield ("error", "no_text")
         return
 
     max_chars = CFG.get("max_chars", 30000)
     if total_chars > max_chars:
-        yield ("error",
+        yield ("error", "file_too_large",
                f"Файл занадто великий: {total_chars} символів "
                f"(максимум {max_chars})")
         return
 
+    _begin_file_progress(stop_event, total_segs, "segments")
     yield ("meta", {"chars": total_chars, "pages": None})
 
     target_lang = lang_to if lang_to else "Ukrainian"
@@ -1245,7 +1707,9 @@ def translate_pptx_bytes(content, base_name, lang_from, lang_to, stop_event):
     token_stats = {"tok_in": 0, "tok_out": 0}
 
     def translate_batch_with_progress(batch, lang, stop_ev):
-        return _translate_json_segments(batch, lang, stop_ev, token_stats=token_stats)
+        result = _translate_json_segments(batch, lang, stop_ev, token_stats=token_stats)
+        _advance_file_progress(stop_ev, len(batch))
+        return result
 
     try:
         translated_bytes = translate_pptx(
@@ -1261,7 +1725,8 @@ def translate_pptx_bytes(content, base_name, lang_from, lang_to, stop_event):
         if stop_event.is_set():
             yield ("stopped",)
         else:
-            yield ("error", f"Помилка перекладу PPTX: {e}")
+            log.warning("PPTX translation failed: %s", error_codes.describe(e))
+            yield ("error", error_codes.code_for_exception(e), _translation_error_text(e))
         return
 
     if stop_event.is_set():
@@ -1282,14 +1747,16 @@ def translate_xlsx_bytes(content, base_name, lang_from, lang_to, stop_event):
         from xlsx_translate import translate_xlsx, _collect_texts as _xlsx_texts
         import zipfile as _zf
     except ImportError as e:
-        yield ("error", f"Не вдалось імпортувати модуль перекладу XLSX: {e}")
+        log.error("XLSX module import failed: %s", error_codes.describe(e))
+        yield ("error", "missing_dependency")
         return
 
     try:
         with _zf.ZipFile(io.BytesIO(content), 'r') as zf:
             originals = _xlsx_texts(zf)
     except Exception as e:
-        yield ("error", f"Не вдалось відкрити XLSX: {e}")
+        log.warning("XLSX open failed: %s", error_codes.describe(e))
+        yield ("error", "file_unreadable")
         return
 
     total_chars = sum(len(t) for t in originals)
@@ -1297,16 +1764,17 @@ def translate_xlsx_bytes(content, base_name, lang_from, lang_to, stop_event):
     yield ("log", f"XLSX: {total_segs} рядків, {total_chars} символів")
 
     if total_segs == 0:
-        yield ("error", "У файлі не знайдено тексту для перекладу")
+        yield ("error", "no_text")
         return
 
     max_chars = CFG.get("max_chars", 30000)
     if total_chars > max_chars:
-        yield ("error",
+        yield ("error", "file_too_large",
                f"Файл занадто великий: {total_chars} символів "
                f"(максимум {max_chars})")
         return
 
+    _begin_file_progress(stop_event, total_segs, "segments")
     yield ("meta", {"chars": total_chars, "pages": None})
 
     target_lang = lang_to if lang_to else "Ukrainian"
@@ -1319,7 +1787,9 @@ def translate_xlsx_bytes(content, base_name, lang_from, lang_to, stop_event):
     token_stats = {"tok_in": 0, "tok_out": 0}
 
     def translate_batch_with_progress(batch, lang, stop_ev):
-        return _translate_json_segments(batch, lang, stop_ev, token_stats=token_stats)
+        result = _translate_json_segments(batch, lang, stop_ev, token_stats=token_stats)
+        _advance_file_progress(stop_ev, len(batch))
+        return result
 
     try:
         translated_bytes = translate_xlsx(
@@ -1335,7 +1805,8 @@ def translate_xlsx_bytes(content, base_name, lang_from, lang_to, stop_event):
         if stop_event.is_set():
             yield ("stopped",)
         else:
-            yield ("error", f"Помилка перекладу XLSX: {e}")
+            log.warning("XLSX translation failed: %s", error_codes.describe(e))
+            yield ("error", error_codes.code_for_exception(e), _translation_error_text(e))
         return
 
     if stop_event.is_set():
@@ -1356,7 +1827,7 @@ USER_HTML = r"""<!DOCTYPE html>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Interpres-Atom</title>
-<script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+<script src="/static/marked.min.js"></script>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
   :root {
@@ -1383,6 +1854,18 @@ USER_HTML = r"""<!DOCTYPE html>
     line-height: 1.5;
   }
   .container { width: 80%; max-width: 100%; margin: 0 auto; }
+  .announce { display: none; align-items: flex-start; gap: 10px; margin: -12px 0 20px;
+    padding: 10px 14px; border-radius: 10px; border: 1px solid; font-size: 0.92rem; }
+  .announce.visible { display: flex; }
+  .announce-icon { flex-shrink: 0; font-weight: 700; }
+  .announce-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  .announce-text a { color: inherit; text-decoration: underline; }
+  .announce-close { background: none; border: none; cursor: pointer; color: inherit;
+    font-size: 1.1rem; line-height: 1; padding: 0 2px; opacity: .7; }
+  .announce-close:hover { opacity: 1; }
+  .announce.info { background: #eff6ff; border-color: #bfdbfe; color: #1e3a8a; }
+  .announce.warning { background: #fffbeb; border-color: #fde68a; color: #92400e; }
+  .announce.critical { background: #fef2f2; border-color: #fecaca; color: #991b1b; }
   header { display: flex; align-items: flex-start; justify-content: space-between; margin-bottom: 32px; }
   header > div { text-align: left; }
   header h1 { font-size: 1.75rem; font-weight: 600; color: var(--text); }
@@ -1444,7 +1927,7 @@ USER_HTML = r"""<!DOCTYPE html>
     word-break: break-word; overflow-wrap: break-word;
   }
   .rich-editor:focus { border-color: var(--primary); box-shadow: 0 0 0 3px var(--primary-light); }
-  .rich-editor[contenteditable=true]:empty:before {
+  .rich-editor[contenteditable]:empty:before {
     content: attr(data-placeholder); color: #aaa; pointer-events: none;
   }
   .rich-editor b, .rich-editor strong { font-weight: bold; }
@@ -1473,6 +1956,8 @@ USER_HTML = r"""<!DOCTYPE html>
   .result-content h2 { font-size: 1.2em; }
   .result-content h3 { font-size: 1.05em; }
   .result-content ul, .result-content ol { margin: 4px 0 4px 20px; padding: 0; }
+  .result-content p { margin: 0 0 0.8em; }
+  .result-content p:last-child { margin-bottom: 0; }
   .result-content table { border-collapse: collapse; width: 100%; margin: 4px 0; }
   .result-content td, .result-content th { border: 1px solid var(--border); padding: 4px 8px; }
 
@@ -1495,7 +1980,7 @@ USER_HTML = r"""<!DOCTYPE html>
   .dz-check svg { width: 20px; height: 20px; stroke: white; fill: none; stroke-width: 2.5; }
   .dz-file-info { text-align: left; flex: 1; min-width: 0; }
   .dz-file-name { font-weight: 600; font-size: 0.95rem; color: var(--text);
-    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    white-space: normal; overflow-wrap: anywhere; word-break: break-word; }
   .dz-file-meta { font-size: 0.8rem; color: var(--muted); margin-top: 2px; }
   .dz-clear { background: none; border: none; cursor: pointer; color: var(--muted);
     font-size: 1.2rem; padding: 4px; line-height: 1; flex-shrink: 0; }
@@ -1523,6 +2008,12 @@ USER_HTML = r"""<!DOCTYPE html>
   .file-progress-bar { height: 4px; background: var(--border); border-radius: 2px; overflow: hidden; }
   .file-progress-fill { height: 100%; background: var(--primary); border-radius: 2px;
     transition: width 0.3s; width: 0%; }
+  .file-progress-timing { font-size: 0.78rem; color: var(--muted); margin-top: 4px; }
+  .rich-editor { white-space: pre-wrap; }
+  .server-load { font-size: 0.82rem; color: var(--muted); margin-top: 6px; }
+  .server-load.free { color: #16803c; }
+  .server-load.busy { color: #b7791f; }
+  .server-load.offline { color: #dc2626; }
   .file-progress-label { font-size: 0.78rem; color: var(--muted); margin-top: 4px; }
 
   .file-stats { display: none; margin-top: 12px; }
@@ -1700,6 +2191,12 @@ USER_HTML = r"""<!DOCTYPE html>
     </div>
   </header>
 
+  <div id="announce" class="announce" role="status" aria-live="polite">
+    <span class="announce-icon" id="announce-icon" aria-hidden="true"></span>
+    <div class="announce-text" id="announce-text"></div>
+    <button class="announce-close" id="announce-close" title="Сховати" aria-label="Сховати оголошення">&#x2715;</button>
+  </div>
+
   <div id="help-modal" class="help-modal" onclick="if(event.target===this)this.classList.remove('open')">
     <div class="help-box">
       <button class="close-help" onclick="document.getElementById('help-modal').classList.remove('open')">&#x2715;</button>
@@ -1775,6 +2272,7 @@ USER_HTML = r"""<!DOCTYPE html>
         <span id="conn-text">Перевірка...</span>
         <span id="model-name" style="display:none;">· використовується мовна модель <strong id="model-name-val"></strong></span>
       </div>
+      <div id="server-load" class="server-load" aria-live="polite">Перевіряємо навантаження сервера...</div>
     </div>
   </div>
 
@@ -1788,7 +2286,7 @@ USER_HTML = r"""<!DOCTYPE html>
       <div class="split-layout">
         <div class="split-panel">
           <div class="panel-label">Оригінал</div>
-          <div id="input" class="rich-editor" contenteditable="true" spellcheck="false"
+          <div id="input" class="rich-editor" contenteditable="plaintext-only" spellcheck="false"
                data-gramm="false" data-placeholder="Введіть текст для перекладу..."></div>
           <div id="char-counter" style="font-size:0.78rem;color:var(--muted);text-align:right;margin-top:4px;min-height:1.2em;line-height:1.2;"></div>
           <div class="actions">
@@ -1835,7 +2333,8 @@ USER_HTML = r"""<!DOCTYPE html>
       <!-- Progress bar -->
       <div class="file-progress-wrap" id="file-progress-wrap">
         <div class="file-progress-bar"><div class="file-progress-fill" id="file-progress-fill"></div></div>
-        <div class="file-progress-label" id="file-progress-label"></div>
+        <div class="file-progress-label" id="file-progress-label" aria-live="polite"></div>
+        <div class="file-progress-timing" id="file-progress-timing" aria-live="polite"></div>
       </div>
 
       <!-- Log box -->
@@ -1877,7 +2376,7 @@ USER_HTML = r"""<!DOCTYPE html>
     <button id="btn-preview-pdf" onclick="savePdf()">&#128438; Зберегти PDF</button>
     <button id="btn-preview-close" onclick="closePreview()">&#10005; Закрити</button>
   </div>
-  <iframe id="preview-iframe" sandbox="allow-same-origin allow-scripts allow-modals"></iframe>
+  <iframe id="preview-iframe" sandbox="allow-same-origin allow-modals" referrerpolicy="no-referrer"></iframe>
 </div>
 
 <script>
@@ -1934,8 +2433,13 @@ let _textTokens = '';
 
 async function doTranslate() {
   const inputEl = document.getElementById('input');
-  const html = inputEl.innerHTML.trim();
-  const text = inputEl.textContent.trim();
+  if (_textController) return;
+  const text = inputEl.innerText.trim();
+  // Only send plain text, even if a browser allowed rich content.
+  const escape = document.createElement('div');
+  escape.textContent = text;
+  const html = '<p>' + escape.innerHTML.replace(/\n[ \t]*\n/g, '</p><p>').replace(/\n/g, '<br>') + '</p>';
+
   if (!text) { setStatus('text-status', 'Введіть текст', 'error'); return; }
 
   setWorking('text', true);
@@ -2011,6 +2515,7 @@ document.getElementById('input').addEventListener('keydown', function(e) {
 function clearInput() {
   const el = document.getElementById('input');
   el.innerHTML = '';
+  updateCharCounter();
   el.focus();
   const result = document.getElementById('result');
   result.innerHTML = '<div class="result-placeholder">Переклад з\'явиться тут...</div>';
@@ -2032,12 +2537,26 @@ let _fileRequestId = null;
 let _selectedFile = null;
 let _fileStartTime = null;
 let _previewUrl = null;
+let _myResultIds = [];
+
+// Ask the server to drop our finished results from memory.
+function releaseResults(useBeacon) {
+  if (!_myResultIds.length) return;
+  const body = JSON.stringify({ids: _myResultIds});
+  _myResultIds = [];
+  if (useBeacon && navigator.sendBeacon) {
+    navigator.sendBeacon('/results/release', body);
+  } else {
+    fetch('/results/release', {method: 'POST', body}).catch(() => {});
+  }
+}
 
 function dzClick() {
   if (!_selectedFile) document.getElementById('file-input').click();
 }
 
 function fileSelected(f) {
+  if (_fileController) return;
   const maxUploadMb = _cfg ? (_cfg.max_upload_mb ?? 50) : 50;
   if (f && f.size > maxUploadMb * 1024 * 1024) {
     _selectedFile = null;
@@ -2052,6 +2571,7 @@ function fileSelected(f) {
   if (f) {
     dz.classList.add('has-file');
     document.getElementById('dz-file-name').textContent = f.name;
+    document.getElementById('dz-file-name').title = f.name;
     document.getElementById('dz-file-meta').textContent =
       (f.size / 1024).toFixed(1) + ' KB · ' + (f.name.split('.').pop().toUpperCase());
   } else {
@@ -2062,12 +2582,14 @@ function fileSelected(f) {
 
 function clearFile(e) {
   e.stopPropagation();
+  if (_fileController) return;
   _selectedFile = null;
   document.getElementById('file-input').value = '';
   fileSelected(null);
 }
 
 function fileResetResult() {
+  releaseResults(false);
   _previewUrl = null;
   document.getElementById('download-link').classList.remove('visible');
   document.getElementById('btn-preview').classList.remove('visible');
@@ -2078,6 +2600,7 @@ function fileResetResult() {
   document.getElementById('file-progress-wrap').classList.remove('visible');
   document.getElementById('file-stats').classList.remove('visible');
   setProgress(0, '');
+  document.getElementById('file-progress-timing').textContent = '';
 }
 
 function fileLog(msg, cls) {
@@ -2094,6 +2617,46 @@ function setProgress(pct, label) {
   document.getElementById('file-progress-fill').style.width = pct + '%';
   document.getElementById('file-progress-label').textContent = label;
 }
+
+function durationLabel(seconds) {
+  const s = Math.max(0, Math.round(seconds));
+  return s >= 60 ? Math.floor(s / 60) + ' хв ' + (s % 60) + ' с' : s + ' с';
+}
+
+let _progressTimer = null;
+let _progressPollBusy = false;
+let _progressPct = 0;
+let _progressFinished = false;
+
+function stopProgressPolling() {
+  clearInterval(_progressTimer);
+  _progressTimer = null;
+}
+
+async function pollFileProgress() {
+  const id = _fileRequestId;
+  if (!id || _progressFinished || _progressPollBusy) return;
+  _progressPollBusy = true;
+  try {
+    const resp = await fetch('/jobs/' + encodeURIComponent(id) + '/progress', {cache: 'no-store'});
+    if (!resp.ok) return;
+    const d = await resp.json();
+    if (id !== _fileRequestId || _progressFinished) return;
+    _progressPct = Math.max(_progressPct, d.pct || 0);
+    const units = {segments: 'Сегменти', pages: 'Сторінки', paragraphs: 'Абзаци'};
+    let label = d.total ? (units[d.unit] || 'Оброблено') + ': ' + d.completed + '/' + d.total + ' · ' + _progressPct + '%' : 'Аналіз документа...';
+    if (d.state === 'waiting') label += ' · Черга: попереду ' + d.ahead + ' запитів';
+    else if (d.total && d.completed >= d.total) label = 'Формування документа...';
+    else if (d.state === 'running') label += ' · Переклад';
+    setProgress(_progressPct, label);
+    const eta = d.eta_seconds == null ? 'Розраховуємо...' : '≈ ' + durationLabel(d.eta_seconds);
+    document.getElementById('file-progress-timing').textContent = 'Минуло: ' + durationLabel((Date.now() - _fileStartTime) / 1000)
+      + (d.total && d.completed >= d.total ? '' : ' · Залишилось: ' + eta);
+  } catch (_) {
+    // The streaming request remains authoritative if a poll fails.
+  } finally { _progressPollBusy = false; }
+}
+
 
 function showStats(data) {
   const el = document.getElementById('file-stats');
@@ -2120,6 +2683,7 @@ dropZone.addEventListener('drop', e => {
 });
 
 async function doTranslateFile() {
+  if (_fileController) return;
   if (!_selectedFile) { fileLog('Оберіть файл', 'log-error'); return; }
 
   setWorking('file', true);
@@ -2127,6 +2691,11 @@ async function doTranslateFile() {
   document.getElementById('file-progress-wrap').classList.add('visible');
   _fileController = new AbortController();
   _fileStartTime = Date.now();
+  _progressPct = 0;
+  _progressFinished = false;
+  stopProgressPolling();
+  setProgress(0, 'Завантаження та аналіз документа...');
+  document.getElementById('file-progress-timing').textContent = 'Залишилось: розраховуємо...';
 
   const fd = new FormData();
   fd.append('file', _selectedFile, _selectedFile.name);
@@ -2154,6 +2723,8 @@ async function doTranslateFile() {
 
         if (evt.type === 'id') {
           _fileRequestId = evt.text;
+          pollFileProgress();
+          _progressTimer = setInterval(pollFileProgress, 1000);
           const tid = document.getElementById('file-task-id');
           document.getElementById('file-task-id-val').textContent = evt.text.slice(0, 8);
           tid.classList.add('visible');
@@ -2169,7 +2740,8 @@ async function doTranslateFile() {
           if (batchM) statsAccum.batches = parseInt(batchM[1]);
         }
         else if (evt.type === 'progress') {
-          setProgress(evt.pct || 0, evt.text);
+          _progressPct = Math.max(_progressPct, Math.min(99, evt.pct || 0));
+          setProgress(_progressPct, evt.text + ' · ' + _progressPct + '%');
         }
         else if (evt.type === 'stats') {
           statsAccum.tok_in = (evt.tok_in || 0);
@@ -2178,9 +2750,13 @@ async function doTranslateFile() {
         else if (evt.type === 'download') {
           const elapsed = (Date.now() - _fileStartTime) / 1000;
           fileLog('Переклад завершено! Тривалість ' + elapsed.toFixed(2) + ' сек.', 'log-done');
-          setProgress(100, '');
+          _progressFinished = true;
+          stopProgressPolling();
+          setProgress(100, 'Завершено · 100%');
+          document.getElementById('file-progress-timing').textContent = 'Тривалість: ' + durationLabel(elapsed);
           showStats({ ...statsAccum, elapsed });
           const link = document.getElementById('download-link');
+          if (evt.result_id) _myResultIds.push(evt.result_id);
           link.href = evt.url;
           link.download = evt.filename;
           link.classList.add('visible');
@@ -2192,12 +2768,20 @@ async function doTranslateFile() {
         }
         else if (evt.type === 'error') {
           fileLog('Помилка: ' + (evt.text || 'невідома'), 'log-error');
-          setProgress(0, '');
+          _progressFinished = true;
+          stopProgressPolling();
+          setProgress(0, 'Помилка перекладу');
+          document.getElementById('file-progress-timing').textContent = '';
         }
       }
     }
   } catch (e) {
     if (e.name !== 'AbortError') fileLog('Помилка з\'єднання: ' + e.message, 'log-error');
+  }
+  stopProgressPolling();
+  if (!_progressFinished) {
+    setProgress(_progressPct, 'Переклад перервано');
+    document.getElementById('file-progress-timing').textContent = '';
   }
   setWorking('file', false);
   _fileController = null;
@@ -2232,16 +2816,20 @@ document.getElementById('preview-modal').addEventListener('click', e => {
 });
 
 async function doFileStop() {
-  if (_fileController) { _fileController.abort(); _fileController = null; }
+  _progressFinished = true;
+  stopProgressPolling();
+  setProgress(_progressPct, 'Зупинено');
+  document.getElementById('file-progress-timing').textContent = '';
+  if (_fileController) { _fileController.abort(); }
   if (_fileRequestId) {
     await fetch('/stop/' + _fileRequestId, {method: 'POST'}).catch(() => {});
     _fileRequestId = null;
   }
   fileLog('Зупинено користувачем');
-  setWorking('file', false);
 }
 
 // ── Models & connection status ─────────────────────────────────────────
+let _ollamaConnected = null;
 async function loadModels() {
   const dot      = document.getElementById('conn-dot');
   const txt      = document.getElementById('conn-text');
@@ -2251,16 +2839,19 @@ async function loadModels() {
     const r    = await fetch('/models');
     const data = await r.json();
     if (data.ok && data.models.length > 0) {
+      _ollamaConnected = true;
       dot.className = 'conn-dot ok';
       txt.textContent = 'Ollama підключена';
       modelVal.textContent = data.current || '—';
       modelRow.style.display = '';
     } else {
+      _ollamaConnected = false;
       dot.className = 'conn-dot err';
       txt.textContent = 'Ollama недоступна';
       modelRow.style.display = 'none';
     }
   } catch (e) {
+    _ollamaConnected = false;
     dot.className = 'conn-dot err';
     txt.textContent = "Помилка з'єднання";
     modelRow.style.display = 'none';
@@ -2269,6 +2860,30 @@ async function loadModels() {
 
 
 setInterval(loadModels, 30000);
+
+let _loadPolling = false;
+async function loadServerStatus() {
+  if (_loadPolling) return;
+  _loadPolling = true;
+  const el = document.getElementById('server-load');
+  try {
+    const resp = await fetch('/health', {cache: 'no-store', signal: AbortSignal.timeout(5000)});
+    const d = await resp.json();
+    if (!resp.ok || _ollamaConnected === false) throw new Error('degraded');
+    if (_ollamaConnected === null) return;
+    const waiting = d.llm_waiting || 0;
+    const active = d.active_jobs || 0;
+    const busy = d.llm_busy || 0;
+    const label = waiting > 0 ? 'Сервер зайнятий' : active || busy ? 'Сервер працює' : 'Сервер вільний';
+    el.className = 'server-load ' + (active || busy || waiting ? 'busy' : 'free');
+    el.textContent = label + ' · активні завдання: ' + active + ' · запити в черзі: ' + waiting;
+  } catch (_) {
+    el.className = 'server-load offline';
+    el.textContent = 'Сервер або Ollama недоступні · перевіримо знову';
+  } finally { _loadPolling = false; }
+}
+loadServerStatus();
+setInterval(loadServerStatus, 5000);
 
 // ── Init ──────────────────────────────────────────────────────────────
 // ── Online presence ───────────────────────────────────────────────────────
@@ -2291,6 +2906,7 @@ async function sendHeartbeat() {
 
 function sendLeave() {
   navigator.sendBeacon('/heartbeat-leave', JSON.stringify({sid: _sessionId}));
+  releaseResults(true);
 }
 
 sendHeartbeat();
@@ -2325,7 +2941,7 @@ function updateCharCounter() {
   const el = document.getElementById('char-counter');
   const inputEl = document.getElementById('input');
   if (!el || !inputEl) return;
-  const len = inputEl.textContent.length;
+  const len = inputEl.innerText.length;
   if (len === 0) { el.textContent = ''; return; }
   const max = _cfg ? (_cfg.max_chars ?? 30000) : 30000;
   const pct = len / max;
@@ -2342,14 +2958,80 @@ function updateCharCounter() {
   el.textContent = len.toLocaleString('uk-UA') + ' / ' + max.toLocaleString('uk-UA') + ' симв.';
 }
 
-document.getElementById('input').addEventListener('input', updateCharCounter);
+const quickInput = document.getElementById('input');
+quickInput.addEventListener('input', updateCharCounter);
+// Explicit fallback for browsers without plaintext-only editing.
+quickInput.addEventListener('paste', e => {
+  e.preventDefault();
+  const text = e.clipboardData ? e.clipboardData.getData('text/plain') : '';
+  if (text) document.execCommand('insertText', false, text);
+  updateCharCounter();
+});
+quickInput.addEventListener('drop', e => {
+  e.preventDefault();
+  const text = e.dataTransfer ? e.dataTransfer.getData('text/plain') : '';
+  if (text) { quickInput.focus(); document.execCommand('insertText', false, text); }
+  updateCharCounter();
+});
+
+
+// ── Announcement banner ──────────────────────────────────────────────────────
+const ANNOUNCE_ICONS = { info: 'ℹ', warning: '⚠', critical: '⛔' };
+const ANNOUNCE_DISMISS_KEY = 'ia_announce_dismissed';
+
+function renderAnnouncementText(container, text) {
+  // Plain text only; http(s) links become anchors built from DOM nodes.
+  container.textContent = '';
+  const re = /https?:\/\/[^\s<>"']+/g;
+  let last = 0, m;
+  while ((m = re.exec(text)) !== null) {
+    let url = m[0].replace(/[.,;:!?)]+$/, '');
+    container.appendChild(document.createTextNode(text.slice(last, m.index)));
+    const a = document.createElement('a');
+    a.href = url; a.textContent = url;
+    a.target = '_blank'; a.rel = 'noopener noreferrer';
+    container.appendChild(a);
+    last = m.index + url.length;
+    re.lastIndex = last;
+  }
+  container.appendChild(document.createTextNode(text.slice(last)));
+}
+
+function showAnnouncement(data) {
+  const box = document.getElementById('announce');
+  let dismissed = null;
+  try { dismissed = localStorage.getItem(ANNOUNCE_DISMISS_KEY); } catch (_) {}
+  if (!data || !data.active || (data.dismissible && dismissed === data.id)) {
+    box.classList.remove('visible');
+    return;
+  }
+  box.className = 'announce visible ' + (['info','warning','critical'].includes(data.level) ? data.level : 'info');
+  document.getElementById('announce-icon').textContent = ANNOUNCE_ICONS[data.level] || ANNOUNCE_ICONS.info;
+  renderAnnouncementText(document.getElementById('announce-text'), String(data.text || ''));
+  const close = document.getElementById('announce-close');
+  close.style.display = data.dismissible ? '' : 'none';
+  close.onclick = () => {
+    try { localStorage.setItem(ANNOUNCE_DISMISS_KEY, data.id); } catch (_) {}
+    box.classList.remove('visible');
+  };
+}
+
+async function loadAnnouncement() {
+  try {
+    const r = await fetch('/announcement', { cache: 'no-store' });
+    if (r.ok) showAnnouncement(await r.json());
+  } catch (_) {}
+}
+
+loadAnnouncement();
+setInterval(loadAnnouncement, 60000);
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) loadAnnouncement();
+});
 
 initLangs();
 loadModels();
 loadAppConfig();
-document.getElementById('input').addEventListener('keydown', e => {
-  if (e.ctrlKey && e.key === 'Enter') doTranslate();
-});
 </script>
 </body>
 </html>""".replace("__APP_VERSION__", APP_VERSION)
@@ -2454,7 +3136,10 @@ ADMIN_HTML = r"""<!DOCTYPE html>
     <h1>Interpres-Atom — Адміністрування</h1>
     <div class="page-subtitle">Стан сервісу, статистика та налаштування перекладу</div>
   </div>
-  <button id="btn-refresh-status" onclick="refreshSystemStatus(true)">&#8635; Перевірити з'єднання</button>
+  <div style="display:flex; gap:8px;">
+    <button id="btn-refresh-status" onclick="refreshSystemStatus(true)">&#8635; Перевірити з'єднання</button>
+    <button id="btn-logout" onclick="adminLogout()" style="background:#fff; color:#374151; border:1px solid #d1d5db;">Вийти</button>
+  </div>
 </div>
 
 <!-- System status -->
@@ -2490,6 +3175,52 @@ ADMIN_HTML = r"""<!DOCTYPE html>
     <span id="system-user-ips">—</span>
   </div>
   <div id="system-message" class="system-message" role="status" aria-live="polite"></div>
+</div>
+
+<!-- Announcement -->
+<div class="card" id="announce-card">
+  <div style="display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap;">
+    <div class="gpu-chart-title">Оголошення для користувачів</div>
+    <label style="display:flex; align-items:center; gap:8px; margin:0; cursor:pointer;">
+      <input type="checkbox" id="ann_enabled" onchange="annPreview()"> Показувати на головній сторінці
+    </label>
+  </div>
+  <div style="margin-top:12px;">
+    <label for="ann_text">Текст (лише звичайний текст; посилання http(s) стануть клікабельними)</label>
+    <textarea id="ann_text" maxlength="500" rows="2" style="width:100%;" oninput="annPreview()"
+      placeholder="Напр.: 18.12 з 13:00 до 14:00 сервіс перекладу буде недоступний через оновлення."></textarea>
+    <div id="ann_counter" style="text-align:right; font-size:.75rem; color:#6b7280;">0 / 500</div>
+  </div>
+  <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(180px, 1fr)); gap:12px; margin-top:8px;">
+    <div>
+      <label for="ann_level">Важливість</label>
+      <select id="ann_level" onchange="annPreview()">
+        <option value="info">Інформація (синій)</option>
+        <option value="warning">Попередження (жовтий)</option>
+        <option value="critical">Критично (червоний, не закривається)</option>
+      </select>
+    </div>
+    <div>
+      <label for="ann_starts">Показувати з (необов'язково)</label>
+      <input type="datetime-local" id="ann_starts">
+    </div>
+    <div>
+      <label for="ann_ends">Показувати до (необов'язково)</label>
+      <input type="datetime-local" id="ann_ends">
+    </div>
+    <div style="display:flex; align-items:end;">
+      <label style="display:flex; align-items:center; gap:8px; margin:0; cursor:pointer;">
+        <input type="checkbox" id="ann_dismissible" checked> Користувач може закрити
+      </label>
+    </div>
+  </div>
+  <div style="margin-top:12px; font-size:.75rem; color:#6b7280;">Попередній перегляд</div>
+  <div id="ann_preview" style="margin-top:4px; padding:10px 14px; border-radius:10px; border:1px solid #e5e7eb; color:#6b7280; overflow-wrap:anywhere;">—</div>
+  <div class="btn-row" style="margin-top:12px;">
+    <button id="btn-save-ann" onclick="saveAnnouncement()">Зберегти оголошення</button>
+    <span class="status" id="ann-status" role="status" aria-live="polite"></span>
+  </div>
+  <div id="ann_meta" style="margin-top:6px; font-size:.75rem; color:#6b7280;"></div>
 </div>
 
 <!-- GPU history -->
@@ -2558,7 +3289,7 @@ ADMIN_HTML = r"""<!DOCTYPE html>
               <th style="padding:6px 8px; border-bottom:1px solid #e2e8f0; position:sticky; top:0; background:#f1f5f9; z-index:1;">Час</th>
               <th style="padding:6px 8px; border-bottom:1px solid #e2e8f0; position:sticky; top:0; background:#f1f5f9; z-index:1;">IP</th>
               <th style="padding:6px 8px; border-bottom:1px solid #e2e8f0; position:sticky; top:0; background:#f1f5f9; z-index:1;">Тип</th>
-              <th style="padding:6px 8px; border-bottom:1px solid #e2e8f0; position:sticky; top:0; background:#f1f5f9; z-index:1;">Файл</th>
+              <th style="padding:6px 8px; border-bottom:1px solid #e2e8f0; position:sticky; top:0; background:#f1f5f9; z-index:1;">Формат</th>
               <th style="padding:6px 8px; border-bottom:1px solid #e2e8f0; position:sticky; top:0; background:#f1f5f9; z-index:1;">Мови</th>
               <th style="padding:6px 8px; border-bottom:1px solid #e2e8f0; position:sticky; top:0; background:#f1f5f9; z-index:1;">Симв.</th>
               <th style="padding:6px 8px; border-bottom:1px solid #e2e8f0; position:sticky; top:0; background:#f1f5f9; z-index:1;">Стор.</th>
@@ -2574,6 +3305,33 @@ ADMIN_HTML = r"""<!DOCTYPE html>
         <button onclick="loadStats()" style="background:#6b7280;">&#8635; Оновити</button>
         <button onclick="clearStats()" style="background:#dc2626;">&#128465; Очистити статистику</button>
       </div>
+    </div>
+  </details>
+</div>
+
+<!-- Glossary -->
+<div class="card">
+  <details id="glossary-details">
+    <summary>&#128218; Глосарій термінів <span id="glossary-summary" style="font-weight:normal; color:#64748b;"></span></summary>
+    <p style="font-size:.9em; color:#475569;">Терміни з глосарію, знайдені в тексті, передаються моделі разом із запитом.
+      Вбудовані словники: атомна енергетика, будівництво, проєктування. Власні терміни мають пріоритет над вбудованими.
+      Формат CSV: <code>en,uk,domain,note</code> (або TBX).</p>
+    <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+      <input type="file" id="glossary-file" accept=".csv,.tsv,.txt,.tbx,.xml">
+      <select id="glossary-mode">
+        <option value="merge">Додати до власних</option>
+        <option value="replace">Замінити власні</option>
+      </select>
+      <button type="button" onclick="uploadGlossary()">Завантажити</button>
+      <a href="/admin/glossary/export">Експорт власних (CSV)</a>
+      <button type="button" onclick="clearGlossary()">Видалити власні</button>
+      <span id="glossary-status" class="status"></span>
+    </div>
+    <div style="max-height:260px; overflow:auto; margin-top:8px;">
+      <table style="width:100%; border-collapse:collapse; font-size:.85em;">
+        <thead><tr><th style="text-align:left">EN</th><th style="text-align:left">UK</th><th style="text-align:left">Галузь</th><th style="text-align:left">Примітка</th></tr></thead>
+        <tbody id="glossary-tbody"></tbody>
+      </table>
     </div>
   </details>
 </div>
@@ -2888,6 +3646,47 @@ function apiErrorMessage(data, status) {
   return data?.error || data?.detail || `HTTP ${status}`;
 }
 
+async function loadGlossary() {
+  try {
+    const d = await fetchJson('/admin/glossary');
+    document.getElementById('glossary-summary').textContent =
+      `— ${d.active_terms} активних (вбудованих ${d.builtin_terms}, власних ${d.custom_terms})` +
+      (d.enabled ? '' : ' · вимкнено');
+    document.getElementById('glossary-tbody').innerHTML = d.custom.map(e =>
+      `<tr><td>${escapeHtml(e.en)}</td><td>${escapeHtml(e.uk)}</td><td>${escapeHtml(e.domain)}</td><td>${escapeHtml(e.note)}</td></tr>`
+    ).join('') || '<tr><td colspan="4" style="color:#94a3b8">Власних термінів немає</td></tr>';
+  } catch (e) {
+    document.getElementById('glossary-status').textContent = e.message;
+  }
+}
+
+async function uploadGlossary() {
+  const input = document.getElementById('glossary-file');
+  const status = document.getElementById('glossary-status');
+  if (!input.files.length) { status.textContent = 'Оберіть файл'; return; }
+  const form = new FormData();
+  form.append('file', input.files[0]);
+  form.append('mode', document.getElementById('glossary-mode').value);
+  try {
+    const d = await fetchJson('/admin/glossary', {method: 'POST', body: form});
+    status.textContent = `Збережено: ${d.custom_terms} власних термінів`;
+    input.value = '';
+    loadGlossary();
+  } catch (e) { status.textContent = 'Помилка: ' + e.message; }
+}
+
+async function clearGlossary() {
+  const status = document.getElementById('glossary-status');
+  if (!confirm('Видалити всі власні терміни глосарію?')) return;
+  try {
+    await fetchJson('/admin/glossary/clear', {method: 'POST'});
+    status.textContent = 'Власні терміни видалено';
+    loadGlossary();
+  } catch (e) { status.textContent = 'Помилка: ' + e.message; }
+}
+
+document.addEventListener('DOMContentLoaded', loadGlossary);
+
 async function fetchJson(url, options) {
   const response = await fetch(url, options);
   const text = await response.text();
@@ -2936,6 +3735,115 @@ function collectCfg() {
   };
 }
 
+async function adminLogout() {
+  // Basic auth has no real logout: replace the browser's cached credentials
+  // with invalid ones, then leave the admin area.
+  try {
+    await fetch('/admin/logout', {
+      headers: { Authorization: 'Basic ' + btoa('logout:logout') },
+      cache: 'no-store',
+    });
+  } catch (_) {}
+  window.location.href = '/';
+}
+
+const ANN_STYLES = {
+  info: ['#eff6ff', '#bfdbfe', '#1e3a8a', 'ℹ'],
+  warning: ['#fffbeb', '#fde68a', '#92400e', '⚠'],
+  critical: ['#fef2f2', '#fecaca', '#991b1b', '⛔'],
+};
+
+function annPreview() {
+  const text = document.getElementById('ann_text').value;
+  const level = document.getElementById('ann_level').value;
+  const enabled = document.getElementById('ann_enabled').checked;
+  const dismiss = document.getElementById('ann_dismissible');
+  dismiss.disabled = level === 'critical';
+  if (level === 'critical') dismiss.checked = false;
+  document.getElementById('ann_counter').textContent = `${text.length} / 500`;
+  const box = document.getElementById('ann_preview');
+  const [bg, border, color, icon] = ANN_STYLES[level] || ANN_STYLES.info;
+  if (!text.trim()) {
+    box.style.cssText += ';background:#fff;border-color:#e5e7eb;color:#6b7280;';
+    box.textContent = '—';
+    return;
+  }
+  box.style.background = bg; box.style.borderColor = border; box.style.color = color;
+  box.style.opacity = enabled ? '1' : '.55';
+  box.textContent = `${icon}  ${text.split(/\s+/).join(' ')}` + (enabled ? '' : '   (вимкнено)');
+}
+
+function annSetStatus(text, color) {
+  const el = document.getElementById('ann-status');
+  el.textContent = text; el.style.color = color || '';
+}
+
+function annToInput(iso) {
+  // UTC ISO from the server -> value for <input type="datetime-local">.
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (isNaN(d)) return '';
+  const pad = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function annFromInput(value) {
+  // Local time typed by the admin -> UTC ISO, independent of server time zone.
+  if (!value) return null;
+  const d = new Date(value);
+  return isNaN(d) ? null : d.toISOString();
+}
+
+function annMeta(a, pub) {
+  const parts = [];
+  if (a.updated_at) parts.push(`Збережено: ${new Date(a.updated_at).toLocaleString('uk-UA')}`);
+  if (a.enabled && pub) parts.push(pub.active ? 'Зараз показується користувачам' : 'Зараз не показується (поза вказаним часом)');
+  document.getElementById('ann_meta').textContent = parts.join(' · ');
+}
+
+async function loadAnnouncementAdmin() {
+  try {
+    const [a, pub] = await Promise.all([
+      fetchJson('/admin/announcement'), fetchJson('/announcement'),
+    ]);
+    document.getElementById('ann_enabled').checked = !!a.enabled;
+    document.getElementById('ann_text').value = a.text || '';
+    document.getElementById('ann_level').value = a.level || 'info';
+    document.getElementById('ann_dismissible').checked = a.dismissible !== false;
+    document.getElementById('ann_starts').value = annToInput(a.starts_at);
+    document.getElementById('ann_ends').value = annToInput(a.ends_at);
+    annPreview();
+    annMeta(a, pub);
+  } catch (e) {
+    annSetStatus('Не вдалося завантажити: ' + e.message, '#dc2626');
+  }
+}
+
+async function saveAnnouncement() {
+  const btn = document.getElementById('btn-save-ann');
+  btn.disabled = true;
+  annSetStatus('Зберігаю...');
+  try {
+    const body = {
+      enabled: document.getElementById('ann_enabled').checked,
+      text: document.getElementById('ann_text').value,
+      level: document.getElementById('ann_level').value,
+      dismissible: document.getElementById('ann_dismissible').checked,
+      starts_at: annFromInput(document.getElementById('ann_starts').value),
+      ends_at: annFromInput(document.getElementById('ann_ends').value),
+    };
+    const res = await fetchJson('/admin/announcement', {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body),
+    });
+    annSetStatus('Збережено', '#15803d');
+    annMeta(res.announcement, res.public);
+  } catch (e) {
+    annSetStatus('Помилка: ' + e.message, '#dc2626');
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 async function refreshSystemStatus(manual = false) {
   const button = document.getElementById('btn-refresh-status');
   const message = document.getElementById('system-message');
@@ -2959,7 +3867,17 @@ async function refreshSystemStatus(manual = false) {
       : 'Немає активних підключень';
     const gpuElement = document.getElementById('system-gpu');
     const gpus = data.gpu && Array.isArray(data.gpu.gpus) ? data.gpu.gpus : [];
-    if (data.gpu && data.gpu.available && gpus.length) {
+    if (data.gpu && data.gpu.available && data.gpu.source === 'ollama' && gpus.length) {
+      const used = gpus[0].memory_used_mib == null ? 0 : gpus[0].memory_used_mib / 1024;
+      const total = gpus[0].memory_total_mib ? ` / ${(gpus[0].memory_total_mib / 1024).toFixed(1)}` : '';
+      const models = Array.isArray(data.gpu.models) ? data.gpu.models : [];
+      gpuElement.textContent = models.length
+        ? `VRAM ${used.toFixed(1)}${total} GB · ${models.map(m => m.name).join(', ')}`
+        : 'Модель не завантажена у VRAM';
+      gpuElement.title = 'Дані з Ollama /api/ps: GPU на сервері Ollama. '
+        + 'Завантаження, температура й потужність недоступні без nvidia-smi на цьому хості.';
+      gpuElement.className = 'system-value ok';
+    } else if (data.gpu && data.gpu.available && gpus.length) {
       gpuElement.textContent = gpus.map(gpu => {
         const load = gpu.utilization_percent == null ? 'n/a' : `${gpu.utilization_percent}%`;
         const used = gpu.memory_used_mib == null ? '?' : (gpu.memory_used_mib / 1024).toFixed(1);
@@ -2987,10 +3905,12 @@ async function refreshSystemStatus(manual = false) {
       message.textContent = `З'єднання справне · ${data.ollama_latency_ms} мс · моделей: ${data.models_count}`;
       message.style.color = '#15803d';
     }
+    message.textContent += ` · перевірено о ${new Date().toLocaleTimeString('uk-UA')}`;
   } catch (error) {
     document.getElementById('system-ollama').className = 'system-value err';
     document.getElementById('system-ollama').innerHTML = '<span class="status-dot err"></span>Помилка';
-    message.textContent = 'Не вдалося отримати стан сервера: ' + error.message;
+    message.textContent = 'Не вдалося отримати стан сервера: ' + error.message
+      + ` · ${new Date().toLocaleTimeString('uk-UA')}`;
     message.style.color = '#dc2626';
   } finally {
     button.disabled = false;
@@ -3108,7 +4028,7 @@ function renderStatsRows() {
     if (kind && row.kind !== kind) return false;
     if (status && row.status !== status) return false;
     if (!query) return true;
-    const haystack = [row.filename, row.ip, row.lang_from, row.lang_to, row.error]
+    const haystack = [row.file_ext, row.ip, row.lang_from, row.lang_to, row.error]
       .map(value => String(value ?? '').toLowerCase()).join(' ');
     return haystack.includes(query);
   });
@@ -3122,13 +4042,13 @@ function renderStatsRows() {
         <td style="padding:5px 8px; border-bottom:1px solid #f1f5f9;">${escapeHtml(t)}</td>
         <td style="padding:5px 8px; border-bottom:1px solid #f1f5f9;">${escapeHtml(r.ip)}</td>
         <td style="padding:5px 8px; border-bottom:1px solid #f1f5f9;">${escapeHtml(kindLabels[r.kind] || r.kind)}</td>
-        <td style="padding:5px 8px; border-bottom:1px solid #f1f5f9; max-width:200px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(r.filename)}</td>
+        <td style="padding:5px 8px; border-bottom:1px solid #f1f5f9; white-space:nowrap;">${escapeHtml(r.file_ext)}</td>
         <td style="padding:5px 8px; border-bottom:1px solid #f1f5f9;">${escapeHtml(r.lang_from)}→${escapeHtml(r.lang_to)}</td>
         <td style="padding:5px 8px; border-bottom:1px solid #f1f5f9; text-align:right;">${escapeHtml(r.chars)}</td>
         <td style="padding:5px 8px; border-bottom:1px solid #f1f5f9; text-align:right;">${escapeHtml(r.pages)}</td>
         <td style="padding:5px 8px; border-bottom:1px solid #f1f5f9; text-align:right;">${escapeHtml(r.duration)}</td>
         <td style="padding:5px 8px; border-bottom:1px solid #f1f5f9; color:${statusColors[r.status]||'#64748b'}; font-weight:500;">${escapeHtml(statusLabels[r.status] || r.status)}</td>
-        <td style="padding:5px 8px; border-bottom:1px solid #f1f5f9; color:#dc2626; max-width:250px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${escapeHtml(r.error)}">${escapeHtml(r.error)}</td>
+        <td style="padding:5px 8px; border-bottom:1px solid #f1f5f9; color:#dc2626; max-width:320px; white-space:normal; overflow-wrap:anywhere;" title="${escapeHtml(r.error)}">${escapeHtml(r.error)}</td>
       </tr>`;
     }).join('');
   document.getElementById('stats-tbody').innerHTML = rows || '<tr><td colspan="10" style="padding:20px; text-align:center; color:#94a3b8;">Немає даних за вибраними фільтрами</td></tr>';
@@ -3165,6 +4085,7 @@ loadSettings();
 loadStats();
 loadGpuHistory();
 refreshSystemStatus();
+loadAnnouncementAdmin();
 setInterval(refreshSystemStatus, 15000);
 setInterval(loadGpuHistory, 60000);
 window.addEventListener('resize', drawGpuHistory);
@@ -3201,6 +4122,22 @@ class ConfigUpdate(BaseModel):
     insert_mode: str = Field(pattern="^(replace|append|prepend)$")
     separator: str = Field(max_length=100)
     custom_prompt: str = Field(max_length=10000)
+
+STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+_STATIC_FILES = {"marked.min.js": "application/javascript; charset=utf-8"}
+
+
+@app.get("/static/{name}")
+def static_file(name: str):
+    """Serve bundled front-end libraries, so the UI needs no internet access."""
+    mime = _STATIC_FILES.get(name)
+    if mime is None:
+        return JSONResponse({"error": "not found"}, status_code=404)
+    with open(os.path.join(STATIC_DIR, name), "rb") as fh:
+        data = fh.read()
+    return Response(content=data, media_type=mime,
+                    headers={"Cache-Control": "public, max-age=86400"})
+
 
 @app.get("/", response_class=HTMLResponse)
 def index():
@@ -3243,16 +4180,81 @@ def admin_status():
         "online_clients": online_clients,
         "gpu": gpu,
         "active_jobs": len(_active),
-        "queued_jobs": _job_queue.qsize(),
+        "stored_results": len(_results),
+        "queued_jobs": _llm.stats()["waiting"],
+        "llm_slots": _llm.stats(),
+        "jobs_by_kind": _active.count_by_kind(),
     })
 
 
 @app.get("/admin/stats")
 def admin_stats(limit: int = 100):
+    limit = max(1, min(limit, 1000))
     return JSONResponse({
         "summary": get_stats_summary(),
         "recent": get_recent_stats(limit),
     })
+
+
+@app.get("/admin/glossary")
+def admin_glossary():
+    custom = _custom_glossary_entries()
+    builtin = glossary_mod.load_dir(GLOSSARY_DIR)
+    domains: dict[str, int] = {}
+    for e in builtin:
+        domains[e.domain or "—"] = domains.get(e.domain or "—", 0) + 1
+    return JSONResponse({
+        "enabled": GLOSSARY_ENABLED,
+        "active_terms": len(GLOSSARY),
+        "builtin_terms": len(builtin),
+        "builtin_domains": domains,
+        "custom_terms": len(custom),
+        "custom": [{"en": e.en, "uk": e.uk, "domain": e.domain, "note": e.note}
+                   for e in custom[:500]],
+    })
+
+
+@app.post("/admin/glossary")
+async def admin_glossary_upload(file: UploadFile = File(...), mode: str = Form("merge")):
+    """Upload a CSV/TBX glossary; ``mode`` is ``merge`` (default) or ``replace``."""
+    data = await _read_upload_limited(file, 5 * 1024 * 1024)
+    await file.close()
+    if data is None:
+        return JSONResponse({"error": "Файл глосарію завеликий (максимум 5 MB)"}, status_code=413)
+    try:
+        entries = glossary_mod.parse_file(file.filename or "", data)
+    except (glossary_mod.GlossaryError, UnicodeDecodeError) as e:
+        return JSONResponse({"error": str(e)}, status_code=400)
+    if not entries:
+        return JSONResponse({"error": "У файлі не знайдено пар термінів EN/UK"}, status_code=400)
+    if mode == "merge":
+        new_keys = {e.en.lower() for e in entries}
+        entries = entries + [e for e in _custom_glossary_entries() if e.en.lower() not in new_keys]
+    tmp = GLOSSARY_CUSTOM + ".tmp"
+    with open(tmp, "wb") as fh:
+        fh.write(glossary_mod.to_csv(entries))
+    os.replace(tmp, GLOSSARY_CUSTOM)
+    reload_glossary()
+    return JSONResponse({"ok": True, "custom_terms": len(entries), "active_terms": len(GLOSSARY)})
+
+
+@app.get("/admin/glossary/export")
+def admin_glossary_export():
+    return Response(
+        content=glossary_mod.to_csv(_custom_glossary_entries()),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": "attachment; filename=glossary_custom.csv"},
+    )
+
+
+@app.post("/admin/glossary/clear")
+def admin_glossary_clear():
+    try:
+        os.remove(GLOSSARY_CUSTOM)
+    except FileNotFoundError:
+        pass
+    reload_glossary()
+    return JSONResponse({"ok": True, "active_terms": len(GLOSSARY)})
 
 
 @app.post("/admin/stats/clear")
@@ -3260,6 +4262,53 @@ def admin_stats_clear():
     clear_stats()
     return JSONResponse({"ok": True})
 
+
+
+@app.get("/announcement")
+def get_announcement():
+    return JSONResponse(ANNOUNCEMENT.public(), headers={"Cache-Control": "no-store"})
+
+
+@app.get("/admin/announcement")
+def admin_get_announcement():
+    return JSONResponse(ANNOUNCEMENT.get(), headers={"Cache-Control": "no-store"})
+
+
+@app.post("/admin/announcement")
+def admin_set_announcement(data: AnnouncementUpdate):
+    try:
+        saved = ANNOUNCEMENT.update(data)
+    except ValueError as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+    except OSError as exc:
+        log.error(f"Announcement save failed: {exc}")
+        return JSONResponse({"ok": False, "error": "Не вдалося зберегти"}, status_code=500)
+    log.info("Announcement updated: enabled=%s level=%s", saved["enabled"], saved["level"])
+    return JSONResponse({"ok": True, "announcement": saved, "public": ANNOUNCEMENT.public()})
+
+
+@app.get("/health")
+def health(deep: bool = False):
+    """Liveness check for monitoring. ``?deep=1`` also checks the LLM server.
+
+    Unauthenticated, so it reveals no addresses, model names or user data.
+    """
+    slots = _llm.stats()
+    body = {"status": "ok", "version": APP_VERSION,
+            "active_jobs": len(_active), "llm_waiting": slots["waiting"],
+            "llm_busy": slots["busy"], "llm_slots": slots["slots"]}
+    if not deep:
+        return JSONResponse(body, headers={"Cache-Control": "no-store"})
+    try:
+        resp = req_lib.get(f"{_ollama_native_host()}/api/tags", timeout=3)
+        llm_ok = resp.status_code == 200
+    except Exception:
+        llm_ok = False
+    body["llm"] = "ok" if llm_ok else "unreachable"
+    if not llm_ok:
+        body["status"] = "degraded"
+    return JSONResponse(body, status_code=200 if llm_ok else 503,
+                        headers={"Cache-Control": "no-store"})
 
 
 @app.get("/languages")
@@ -3298,14 +4347,18 @@ def admin_gpu_history(hours: int = 3):
     })
 
 
+def _public_config(cfg: dict) -> dict:
+    return {k: v for k, v in cfg.items() if k not in SECRET_CONFIG_KEYS}
+
+
 @app.get("/config")
 def get_config():
-    return JSONResponse(CFG)
+    return JSONResponse(_public_config(CFG))
 
 
 @app.get("/config/defaults")
 def get_defaults():
-    return JSONResponse(DEFAULTS)
+    return JSONResponse(_public_config(DEFAULTS))
 
 
 @app.post("/config")
@@ -3320,28 +4373,32 @@ def post_config(data: ConfigUpdate):
     return JSONResponse({"ok": True})
 
 
+@app.get("/jobs/{request_id}/progress")
+def job_progress(request_id: str, request: Request):
+    job = _active.get(request_id, _owner(request))
+    headers = {"Cache-Control": "no-store"}
+    if job is None:
+        return JSONResponse({"error": "not found"}, status_code=404, headers=headers)
+    data = job.progress()
+    data.update(_llm.job_state(job))
+    if job.is_set():
+        data["state"] = "stopped"
+    return JSONResponse(data, headers=headers)
+
+
 @app.post("/stop/{request_id}")
-def stop_translation(request_id: str):
-    event = _active.get(request_id)
-    if event:
-        event.set()
+def stop_translation(request_id: str, request: Request):
+    if not _active.stop(request_id, _owner(request)):
+        return JSONResponse({"error": "not found"}, status_code=404)
     return JSONResponse({"ok": True})
 
 
 @app.post("/translate")
 def translate(req: TranslateRequest, request: Request):
-    global _ticket_issued
-    request_id = str(uuid.uuid4())
-    stop_event = threading.Event()
-    _active[request_id] = stop_event
+    request_id, stop_event, rejected = _start_job(request, KIND_TEXT)
+    if rejected:
+        return rejected
     client_ip = request.client.host if request.client else None
-
-    start_evt = threading.Event()
-    done_evt = threading.Event()
-    with _ticket_lock:
-        _ticket_issued += 1
-        my_ticket = _ticket_issued
-    _job_queue.put((start_evt, done_evt))
 
     def generate():
         def log_event(msg: str):
@@ -3353,6 +4410,7 @@ def translate(req: TranslateRequest, request: Request):
         started = time.time()
         final_status = "error"
         final_error = None
+        llm_ticket = None
 
         try:
             yield f"data: {json.dumps({'type': 'id', 'text': request_id})}\n\n"
@@ -3360,7 +4418,7 @@ def translate(req: TranslateRequest, request: Request):
             # Length check up front
             max_chars = CFG.get("max_chars", 30000)
             if len(req.text) > max_chars:
-                final_error = f"Text too long: {len(req.text)} > {max_chars}"
+                final_error = "text_too_long"
                 msg = (f"Текст занадто довгий: {len(req.text)} символів "
                        f"(максимум {max_chars})")
                 yield log_event(f"[{ts()}] ERROR: {msg}")
@@ -3368,14 +4426,14 @@ def translate(req: TranslateRequest, request: Request):
                 yield f"data: {json.dumps({'type': 'done'})}\n\n"
                 return
 
-            # Wait in queue until our turn
-            while not start_evt.wait(timeout=2):
+            # Wait in the shared LLM queue until our turn
+            llm_ticket = _llm.request(stop_event)
+            while not llm_ticket.wait(timeout=2):
                 if stop_event.is_set():
                     final_status = "stopped"
                     yield f"data: {json.dumps({'type': 'done'})}\n\n"
                     return
-                with _ticket_lock:
-                    ahead = my_ticket - _ticket_serving
+                ahead = _llm.position(stop_event)
                 if ahead > 0:
                     yield f"data: {json.dumps({'type': 'queue', 'ahead': ahead})}\n\n"
 
@@ -3392,7 +4450,7 @@ def translate(req: TranslateRequest, request: Request):
                 # Single LLM call with whole text — preserves cross-paragraph
                 # context (terminology, document domain). The model keeps the
                 # paragraph breaks naturally in its output.
-                translated = _translate_unit(
+                translated = _translate_plain_text(
                     normalized, req.lang_from, req.lang_to, stop_event,
                 )
                 if translated is None:
@@ -3407,26 +4465,26 @@ def translate(req: TranslateRequest, request: Request):
                 yield f"data: {json.dumps({'type': 'result', 'text': translated})}\n\n"
 
             except TranslationError as e:
-                final_error = str(e)
-                log.warning(f"Translation failed: {e}")
+                final_error = e.code
+                log.warning(f"Translation failed: {e.code}")
                 yield log_event(f"[{ts()}] ERROR: {e}")
                 yield f"data: {json.dumps({'type': 'error', 'text': str(e)})}\n\n"
             except req_lib.exceptions.Timeout:
-                final_error = "Timeout"
+                final_error = "llm_timeout"
                 log.error(f"Translation timeout after {CFG['llm_timeout']}s")
                 yield log_event(f"[{ts()}] ERROR: Timeout after {CFG['llm_timeout']}s")
-                yield f"data: {json.dumps({'type': 'error', 'text': 'Сервер не встиг відповісти. Спробуйте пізніше.'})}\n\n"
+                yield f"data: {json.dumps({'type': 'error', 'text': error_codes.message('llm_timeout')})}\n\n"
             except Exception as e:
-                final_error = str(e)
-                log.error(f"Translation error: {e}\n{traceback.format_exc()}")
-                yield log_event(f"[{ts()}] ERROR: {e}")
-                yield log_event(traceback.format_exc())
-                yield f"data: {json.dumps({'type': 'error', 'text': 'Помилка сервера. Деталі в адмін-логах.'})}\n\n"
+                final_error = error_codes.code_for_exception(e)
+                log.error(f"Translation error {final_error}: {error_codes.describe(e)}")
+                yield log_event(f"[{ts()}] ERROR: {final_error}")
+                yield f"data: {json.dumps({'type': 'error', 'text': error_codes.message(final_error)})}\n\n"
 
             yield f"data: {json.dumps({'type': 'done'})}\n\n"
         finally:
-            done_evt.set()
-            _active.pop(request_id, None)
+            if llm_ticket is not None:
+                llm_ticket.close()
+            _active.finish(request_id)
             log_stat(
                 ip=client_ip,
                 kind="text",
@@ -3447,18 +4505,10 @@ def translate(req: TranslateRequest, request: Request):
 @app.post("/translate-html")
 def translate_html(req: TranslateHtmlRequest, request: Request):
     """Translate HTML preserving formatting tags — text nodes only."""
-    global _ticket_issued
-    request_id = str(uuid.uuid4())
-    stop_event = threading.Event()
-    _active[request_id] = stop_event
+    request_id, stop_event, rejected = _start_job(request, KIND_TEXT)
+    if rejected:
+        return rejected
     client_ip = request.client.host if request.client else None
-
-    start_evt = threading.Event()
-    done_evt = threading.Event()
-    with _ticket_lock:
-        _ticket_issued += 1
-        my_ticket = _ticket_issued
-    _job_queue.put((start_evt, done_evt))
 
     def generate():
         def log_event(msg):
@@ -3469,23 +4519,25 @@ def translate_html(req: TranslateHtmlRequest, request: Request):
         started = time.time()
         final_status = "error"
         final_error = None
+        llm_ticket = None
 
         try:
             yield f"data: {json.dumps({'type': 'id', 'text': request_id})}\n\n"
 
             max_chars = CFG.get("max_chars", 30000)
             if len(req.html) > max_chars:
+                final_error = "text_too_long"
                 msg = f"Текст занадто довгий: {len(req.html)} символів (максимум {max_chars})"
                 yield f"data: {json.dumps({'type': 'error', 'text': msg})}\n\n"
                 yield f"data: {json.dumps({'type': 'done'})}\n\n"
                 return
 
-            while not start_evt.wait(timeout=2):
+            llm_ticket = _llm.request(stop_event)
+            while not llm_ticket.wait(timeout=2):
                 if stop_event.is_set():
                     yield f"data: {json.dumps({'type': 'done'})}\n\n"
                     return
-                with _ticket_lock:
-                    ahead = my_ticket - _ticket_serving
+                ahead = _llm.position(stop_event)
                 if ahead > 0:
                     yield f"data: {json.dumps({'type': 'queue', 'ahead': ahead})}\n\n"
 
@@ -3509,9 +4561,21 @@ def translate_html(req: TranslateHtmlRequest, request: Request):
 
                 yield log_event(f"[{ts()}] Markdown: {len(markdown_text)} chars")
 
-                # Stream translation of Markdown — model preserves ** ## - naturally
                 translated_md = ""
-                for token in _translate_unit_streaming(
+                if len([b for b in _PARA_SPLIT.split(markdown_text)[0::2] if b.strip()]) > 1:
+                    # Several paragraphs: translate as paragraph batches so the
+                    # blank lines between them survive (models tend to merge).
+                    translated_md = _translate_plain_text(
+                        markdown_text, req.lang_from, req.lang_to, stop_event,
+                        markdown=True) or ""
+                    if stop_event.is_set():
+                        final_status = "stopped"
+                        yield f"data: {json.dumps({'type': 'done'})}\n\n"
+                        return
+                    if translated_md:
+                        yield f"data: {json.dumps({'type': 'token', 'text': translated_md})}\n\n"
+                # One paragraph: stream it — model preserves ** ## - naturally
+                for token in [] if translated_md else _translate_unit_streaming(
                     markdown_text, req.lang_from, req.lang_to, stop_event
                 ):
                     if stop_event.is_set():
@@ -3521,6 +4585,8 @@ def translate_html(req: TranslateHtmlRequest, request: Request):
                     translated_md += token
                     yield f"data: {json.dumps({'type': 'token', 'text': token})}\n\n"
 
+                translated_md = postprocess.postprocess(
+                    markdown_text, translated_md, req.lang_to, markdown=True)
                 if not translated_md:
                     final_status = "error"
                     yield f"data: {json.dumps({'type': 'error', 'text': 'Ollama не повернув результат'})}\n\n"
@@ -3533,21 +4599,22 @@ def translate_html(req: TranslateHtmlRequest, request: Request):
                 yield f"data: {json.dumps({'type': 'result', 'text': translated_md, 'format': 'markdown'})}\n\n"
 
             except TranslationError as e:
-                final_error = str(e)
-                log.warning(f"HTML translation failed: {e}")
+                final_error = e.code
+                log.warning(f"HTML translation failed: {e.code}")
                 yield f"data: {json.dumps({'type': 'error', 'text': str(e)})}\n\n"
             except req_lib.exceptions.Timeout:
-                final_error = "Timeout"
-                yield f"data: {json.dumps({'type': 'error', 'text': 'Сервер не встиг відповісти.'})}\n\n"
+                final_error = "llm_timeout"
+                yield f"data: {json.dumps({'type': 'error', 'text': error_codes.message('llm_timeout')})}\n\n"
             except Exception as e:
-                final_error = str(e)
-                log.error(f"HTML translation error: {e}\n{traceback.format_exc()}")
-                yield f"data: {json.dumps({'type': 'error', 'text': 'Помилка сервера.'})}\n\n"
+                final_error = error_codes.code_for_exception(e)
+                log.error(f"HTML translation error {final_error}: {error_codes.describe(e)}")
+                yield f"data: {json.dumps({'type': 'error', 'text': error_codes.message(final_error)})}\n\n"
 
             yield f"data: {json.dumps({'type': 'done'})}\n\n"
         finally:
-            done_evt.set()
-            _active.pop(request_id, None)
+            if llm_ticket is not None:
+                llm_ticket.close()
+            _active.finish(request_id)
             log_stat(
                 ip=client_ip, kind="text", filename=None, file_ext=None,
                 lang_from=req.lang_from, lang_to=req.lang_to,
@@ -3589,7 +4656,7 @@ async def translate_file_endpoint(
         log_stat(
             ip=client_ip, kind="file", filename=filename, file_ext=ext,
             lang_from=lang_from, lang_to=lang_to, chars=None, pages=None,
-            duration=0, status="error", error=message,
+            duration=0, status="error", error="file_too_large",
         )
 
         def reject_large_upload():
@@ -3602,9 +4669,10 @@ async def translate_file_endpoint(
             status_code=413,
         )
 
-    request_id = str(uuid.uuid4())
-    stop_event = threading.Event()
-    _active[request_id] = stop_event
+    owner = _owner(request)
+    request_id, stop_event, rejected = _start_job(request, KIND_FILE)
+    if rejected:
+        return rejected
 
     def generate():
         def ts():
@@ -3641,13 +4709,14 @@ async def translate_file_endpoint(
                     elif kind == "meta":
                         meta.update(event[1])
                     elif kind == "progress":
-                        yield f"data: {json.dumps({'type': 'progress', 'text': event[1], 'pct': event[2]})}\n\n"
+                        yield f"data: {json.dumps({'type': 'progress', 'text': event[1], 'pct': min(99, event[2])})}\n\n"
                     elif kind == "stats":
                         yield f"data: {json.dumps({'type': 'stats', 'tok_in': event[1], 'tok_out': event[2]})}\n\n"
                     elif kind == "error":
-                        final_error = event[1]
-                        log.warning(f"[{filename}] {event[1]}")
-                        yield f"data: {json.dumps({'type': 'error', 'text': event[1]})}\n\n"
+                        final_error = error_codes.safe_code(event[1])
+                        text = event[2] if len(event) > 2 else error_codes.message(final_error)
+                        log.warning(f"[{ext} file] error {final_error}")
+                        yield f"data: {json.dumps({'type': 'error', 'text': text})}\n\n"
                         return
                     elif kind == "stopped":
                         final_status = "stopped"
@@ -3656,40 +4725,48 @@ async def translate_file_endpoint(
                         return
                     elif kind == "done":
                         _, out_filename, mime, data = event
-                        file_id = str(uuid.uuid4())
-                        _results[file_id] = (out_filename, data, mime)
+                        try:
+                            file_id = _results.put(owner, out_filename, data, mime)
+                        except ResultQuotaError:
+                            final_error = "result_quota"
+                            log.warning(f"[{ext} file] result quota exceeded "
+                                        f"({len(data)} bytes)")
+                            yield f"data: {json.dumps({'type': 'error', 'text': error_codes.message('result_quota')})}\n\n"
+                            yield f"data: {json.dumps({'type': 'done'})}\n\n"
+                            return
                         final_status = "success"
-                        yield f"data: {json.dumps({'type': 'download', 'url': f'/download/{file_id}', 'filename': out_filename})}\n\n"
+                        yield f"data: {json.dumps({'type': 'download', 'url': f'/download/{file_id}', 'filename': out_filename, 'result_id': file_id})}\n\n"
                         # Generate HTML preview for DOCX files
                         if ext == "docx":
                             try:
                                 import mammoth as _mammoth
-                                html_val = _mammoth.convert_to_html(io.BytesIO(data)).value
-                                _preview_cache[file_id] = html_val.encode("utf-8")
-                                yield f"data: {json.dumps({'type': 'preview', 'url': f'/preview/{file_id}'})}\n\n"
+                                html_val = sanitize_html(_mammoth.convert_to_html(io.BytesIO(data)).value)
+                                if _results.set_preview(file_id, owner, html_val.encode("utf-8")):
+                                    yield f"data: {json.dumps({'type': 'preview', 'url': f'/preview/{file_id}'})}\n\n"
+                                else:
+                                    yield f"data: {json.dumps({'type': 'log', 'text': 'Перегляд не створено: перевищено ліміт пам’яті для результатів'})}\n\n"
                             except ImportError:
                                 yield f"data: {json.dumps({'type': 'log', 'text': 'Перегляд недоступний: встановіть mammoth (pip install mammoth)'})}\n\n"
                             except Exception as _e:
-                                log.warning(f"mammoth preview failed: {_e}")
-                                yield f"data: {json.dumps({'type': 'log', 'text': f'Помилка генерації перегляду: {_e}'})}\n\n"
+                                log.warning("mammoth preview failed: %s", type(_e).__name__)
+                                yield f"data: {json.dumps({'type': 'log', 'text': 'Не вдалося створити перегляд'})}\n\n"
                         yield f"data: {json.dumps({'type': 'done'})}\n\n"
                         return
             except req_lib.exceptions.Timeout:
-                final_error = "Timeout від сервера перекладу"
-                log.error(f"[{filename}] Timeout")
+                final_error = "llm_timeout"
+                log.error(f"[{ext} file] Timeout")
                 yield log_event("ERROR: Timeout")
-                yield f"data: {json.dumps({'type': 'error', 'text': 'Сервер не встиг відповісти. Спробуйте пізніше.'})}\n\n"
+                yield f"data: {json.dumps({'type': 'error', 'text': error_codes.message('llm_timeout')})}\n\n"
                 return
             except Exception as e:
-                final_error = str(e)
-                log.error(f"[{filename}] {e}\n{traceback.format_exc()}")
-                yield log_event(f"ERROR: {e}")
-                yield log_event(traceback.format_exc())
-                yield f"data: {json.dumps({'type': 'error', 'text': 'Помилка сервера. Деталі в адмін-логах.'})}\n\n"
+                final_error = error_codes.code_for_exception(e)
+                log.error(f"[{ext} file] error {final_error}: {error_codes.describe(e)}")
+                yield log_event(f"ERROR: {final_error}")
+                yield f"data: {json.dumps({'type': 'error', 'text': error_codes.message(final_error)})}\n\n"
                 return
 
         finally:
-            _active.pop(request_id, None)
+            _active.finish(request_id)
             log_stat(
                 ip=client_ip,
                 kind="file",
@@ -3707,25 +4784,46 @@ async def translate_file_endpoint(
     return StreamingResponse(generate(), media_type="text/event-stream")
 
 
+_NO_STORE = {"Cache-Control": "no-store", "Pragma": "no-cache"}
+
+
 @app.get("/download/{file_id}")
-def download_file(file_id: str):
-    entry = _results.get(file_id)
+def download_file(file_id: str, request: Request):
+    entry = _results.get(file_id, _owner(request))
     if not entry:
         return JSONResponse({"error": "not found"}, status_code=404)
-    filename, data, mime = entry
     return Response(
-        content=data,
-        media_type=mime,
-        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}"},
+        content=entry.data,
+        media_type=entry.mime,
+        headers={
+            "Content-Disposition": f"attachment; filename*=UTF-8''{quote(entry.filename)}",
+            **_NO_STORE,
+        },
     )
 
 
+@app.post("/results/release")
+async def release_results(request: Request):
+    """Drop the caller's own results from memory (called by the UI)."""
+    try:
+        data = json.loads(await request.body() or b"{}")
+        ids = data.get("ids", []) if isinstance(data, dict) else []
+    except (ValueError, UnicodeDecodeError):
+        ids = []
+    if not isinstance(ids, list):
+        ids = []
+    removed = _results.release(ids[:100], _owner(request))
+    return JSONResponse({"released": removed})
+
+
 @app.get("/preview/{file_id}")
-def preview_file(file_id: str):
-    html = _preview_cache.get(file_id)
+def preview_file(file_id: str, request: Request):
+    entry = _results.get(file_id, _owner(request))
+    html = entry.preview_html if entry else None
     if not html:
         return JSONResponse({"error": "not found"}, status_code=404)
-    # Wrap in a minimal page with basic typography
+    # Wrap in a minimal page with basic typography.  The body was sanitised
+    # when stored; sanitise again so nothing unsafe is ever served.
     wrapped = (
         "<!DOCTYPE html><html><head><meta charset='UTF-8'>"
         "<style>body{font-family:sans-serif;max-width:860px;margin:40px auto;"
@@ -3733,10 +4831,15 @@ def preview_file(file_id: str):
         "table{border-collapse:collapse;width:100%}"
         "td,th{border:1px solid #ccc;padding:6px 10px}"
         "img{max-width:100%}</style></head><body>"
-        + html.decode("utf-8")
+        + sanitize_html(html.decode("utf-8"))
         + "</body></html>"
     )
-    return Response(content=wrapped, media_type="text/html; charset=utf-8")
+    return Response(content=wrapped, media_type="text/html; charset=utf-8",
+                    headers={**_NO_STORE,
+                             "Content-Security-Policy": PREVIEW_CSP,
+                             "X-Content-Type-Options": "nosniff",
+                             "Referrer-Policy": "no-referrer",
+                             "Cross-Origin-Resource-Policy": "same-origin"})
 
 
 @app.post("/heartbeat")
@@ -3762,6 +4865,45 @@ async def heartbeat_leave(request: Request):
     return JSONResponse({"ok": True})
 
 
+def _set_admin_password_cli() -> int:
+    import getpass
+    pwd = getpass.getpass("Новий пароль адміністратора: ")
+    if len(pwd) < 10:
+        print("Пароль має містити щонайменше 10 символів.")
+        return 1
+    if getpass.getpass("Повторіть пароль: ") != pwd:
+        print("Паролі не збігаються.")
+        return 1
+    cfg = load_config()
+    cfg["auth_pass_hash"] = hash_password(pwd)
+    cfg.pop("auth_pass", None)
+    save_config(cfg)
+    print(f"Пароль збережено як хеш у {CONFIG_FILE}. Перезапустіть сервіс.")
+    return 0
+
+
+_MB = 1024 * 1024
+
+
+def _body_limit_for(path: str):
+    """(max body bytes, answer as SSE, message) for a request path."""
+    if path == "/translate-file":
+        mb = int(CFG.get("max_upload_mb", 50))
+        return mb * _MB + 256 * 1024, True, f"Файл завеликий: максимальний розмір {mb} MB"
+    if path == "/admin/glossary":
+        return 5 * _MB + 64 * 1024, False, "Файл глосарію завеликий (максимум 5 MB)"
+    limit = max(2 * _MB, int(CFG.get("max_chars", 30000)) * 6 + 64 * 1024)
+    sse = path in ("/translate", "/translate-html")
+    return limit, sse, "Запит завеликий"
+
+
+# Outermost middleware: reject oversized bodies before anything parses them.
+app.add_middleware(request_limits.BodySizeLimitMiddleware, limit_for=_body_limit_for)
+
+
 if __name__ == "__main__":
+    import sys
+    if "--set-admin-password" in sys.argv[1:]:
+        sys.exit(_set_admin_password_cli())
     import uvicorn
     uvicorn.run(app, host=HOST, port=PORT)

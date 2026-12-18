@@ -170,7 +170,7 @@ def _scan_deep_xml(slide_element, elements: List[Dict], texts: List[str]):
                     tf = TextFrame(txBody, None)
                     _process_text_frame(tf, elements, texts)
                 except Exception as e:
-                    log.warning(f"Deep XML scan error: {e}")
+                    log.warning("Deep XML scan error: %s", type(e).__name__)
 
 
 def _collect_all_segments(prs: Presentation) -> Tuple[List[Dict], List[str]]:
@@ -225,7 +225,7 @@ def _apply_translation(info: Dict, original: str, translated: str,
             if text_frame.auto_size == MSO_AUTO_SIZE.NONE:
                 text_frame.auto_size = MSO_AUTO_SIZE.TEXT_TO_FIT_SHAPE
     except Exception as e:
-        log.warning(f"Error applying PPTX translation: {e}")
+        log.warning("Error applying PPTX translation: %s", type(e).__name__)
         return
 
     for run in runs[1:]:

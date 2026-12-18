@@ -1,0 +1,26 @@
+[Unit]
+Description=Interpres Atom translation server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=interpres
+Group=interpres
+WorkingDirectory=/opt/interpres-atom
+ExecStart=/opt/interpres-atom/.venv/bin/python translate_server.py
+Environment=INTERPRES_PORT=7860
+# Environment=INTERPRES_ADMIN_PASSWORD=change-me
+Restart=on-failure
+RestartSec=5
+# Documents are processed in RAM only: never swap the service's memory out
+# (cgroup v2) and do not write core dumps.
+MemorySwapMax=0
+LimitCORE=0
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

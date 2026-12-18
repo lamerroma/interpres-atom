@@ -72,7 +72,7 @@ class AdminPageTests(unittest.TestCase):
         self.assertFalse(referenced_ids - element_ids)
 
     def test_stats_values_are_html_escaped(self):
-        self.assertIn("${escapeHtml(r.filename)}", server.ADMIN_HTML)
+        self.assertIn("${escapeHtml(r.file_ext)}", server.ADMIN_HTML)
         self.assertIn("${escapeHtml(r.error)}", server.ADMIN_HTML)
         self.assertNotIn("${r.filename||''}", server.ADMIN_HTML)
         self.assertNotIn(">${r.error||''}</td>", server.ADMIN_HTML)
@@ -252,3 +252,19 @@ class AdminPageTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LocalAssetsTests(unittest.TestCase):
+    def test_ui_has_no_external_urls(self):
+        for html in (server.USER_HTML, server.ADMIN_HTML):
+            for url in re.findall(r'(?:src|href)=["\'](https?://[^"\']+)', html):
+                self.fail(f"external asset in UI: {url}")
+
+    def test_marked_is_served_locally(self):
+        from fastapi.testclient import TestClient
+        client = TestClient(server.app)
+        resp = client.get("/static/marked.min.js")
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn(b"marked v15", resp.content[:200])
+        self.assertEqual(client.get("/static/../translate_server.py").status_code, 404)
+        self.assertEqual(client.get("/static/stats.db").status_code, 404)
