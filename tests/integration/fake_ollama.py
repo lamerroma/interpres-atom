@@ -1,0 +1,143 @@
+"""Fake Ollama server (``/api/chat``, ``/api/tags``) for local tests.
+
+Answers in Ollama's NDJSON stream format.  It is not a translator: a JSON
+batch comes back with every value wrapped as ``UK<…>``, a single segment
+("Translate to X:\\n\\n<text>") as ``UK<text>``.  ``delay`` slows every
+streamed token so cancellation can be observed (prompts containing
+``slow_word`` always use ``slow_delay``); ``seen`` records prompts
+and whether the client disconnected.
+
+    server = FakeOllama(delay=0.05).start()
+    ... base_url = server.url ...
+    server.stop()
+
+Listens on 127.0.0.1 only.  Run standalone for manual UI checks:
+
+    python tests/integration/fake_ollama.py --port 18434 --delay 0.05
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+MODELS = ("translategemma:12b", "rinex20/translategemma3:12b")
+
+
+def fake_answer(prompt: str) -> str:
+    start = prompt.rfind("\n\n{")
+    if start != -1:
+        try:
+            data = json.loads(prompt[start + 2:])
+            return json.dumps({k: f"UK<{v}>" for k, v in data.items()}, ensure_ascii=False)
+        except ValueError:
+            pass
+    return "UK<" + prompt.rsplit("\n\n", 1)[-1] + ">"
+
+
+class FakeOllama:
+    def __init__(self, delay: float = 0.0, port: int = 0, answer=fake_answer,
+                 slow_word: str = "SLOW", slow_delay: float = 0.1):
+        self.delay = delay
+        self.slow_word = slow_word
+        self.slow_delay = slow_delay
+        self.answer = answer
+        self.prompts: list[str] = []
+        self.disconnects = 0
+        self.active = 0
+        owner = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                if self.path != "/api/tags":
+                    self.send_error(404)
+                    return
+                body = json.dumps({"models": [{"name": m} for m in MODELS]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                req = json.loads(self.rfile.read(length) or b"{}")
+                if self.path != "/api/chat":
+                    self.send_error(404)
+                    return
+                if req.get("model") not in MODELS:
+                    body = b'{"error":"model not found"}'
+                    self.send_response(404)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                prompt = req["messages"][-1]["content"]
+                owner.prompts.append(prompt)
+                text = owner.answer(prompt)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-ndjson")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                delay = owner.slow_delay if owner.slow_word in prompt else owner.delay
+                owner.active += 1
+                try:
+                    step = 4
+                    for i in range(0, len(text), step):
+                        self._chunk({"model": req["model"], "done": False,
+                                     "message": {"role": "assistant",
+                                                 "content": text[i:i + step]}})
+                        if delay:
+                            time.sleep(delay)
+                    self._chunk({"model": req["model"], "done": True,
+                                 "done_reason": "stop", "prompt_eval_count": len(prompt) // 4,
+                                 "eval_count": len(text) // 4, "message": {"content": ""}})
+                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
+                    owner.disconnects += 1
+                finally:
+                    owner.active -= 1
+
+            def _chunk(self, obj):
+                data = (json.dumps(obj, ensure_ascii=False) + "\n").encode()
+                self.wfile.write(f"{len(data):X}\r\n".encode() + data + b"\r\n")
+                self.wfile.flush()
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+        self.server.daemon_threads = True
+        self._thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.server.server_address[1]}"
+
+    def start(self) -> "FakeOllama":
+        self._thread.start()
+        return self
+
+    def stop(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--port", type=int, default=18434)
+    ap.add_argument("--delay", type=float, default=0.0)
+    args = ap.parse_args()
+    srv = FakeOllama(delay=args.delay, port=args.port).start()
+    print(f"fake Ollama on {srv.url}")
+    try:
+        while True:
+            time.sleep(3600)
+    except KeyboardInterrupt:
+        srv.stop()
