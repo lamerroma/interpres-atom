@@ -4,6 +4,9 @@ Every call to Ollama — from text, HTML or document jobs of any user — must
 hold a slot.  The number of slots is the number of concurrent LLM requests
 the GPU is allowed to serve (1 by default).
 
+The ordering policy lives in ``ollama_gateway.policy`` and is shared with
+the Ollama Gateway, so both queues behave the same.
+
 Slots are granted per LLM call, not per job, so a long document gives the
 GPU back between its chunks.  When the slot frees up, the next waiter is
 chosen so that:
@@ -25,8 +28,9 @@ import itertools
 import threading
 from dataclasses import dataclass, field
 
-KIND_TEXT = "text"
-KIND_FILE = "file"
+from ollama_gateway.policy import KIND_FILE, KIND_TEXT, grant_order
+
+__all__ = ["KIND_FILE", "KIND_TEXT", "LLMScheduler", "SchedulerStopped", "Ticket"]
 
 
 @dataclass(eq=False)
@@ -146,23 +150,7 @@ class LLMScheduler:
 
     def _grant_order(self) -> list[_Waiter]:
         """Waiters in the order they would be served right now."""
-        # Simulate successive grants so position() matches real behaviour.
-        pending = list(self._waiting)
-        last_kind = self._last_kind
-        served = dict(self._owner_served)
-        tick = itertools.count(10**12)
-        order = []
-        while pending:
-            kinds = {w.kind for w in pending}
-            pool = pending
-            if last_kind in kinds and len(kinds) > 1:
-                pool = [w for w in pending if w.kind != last_kind]
-            nxt = min(pool, key=lambda w: (served.get(w.owner, 0), w.seq))
-            order.append(nxt)
-            pending.remove(nxt)
-            last_kind = nxt.kind
-            served[nxt.owner] = next(tick)
-        return order
+        return grant_order(self._waiting, self._last_kind, self._owner_served)
 
 
 class Ticket:
