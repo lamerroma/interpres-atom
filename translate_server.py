@@ -5,7 +5,6 @@ import json
 import os
 import sqlite3
 import logging
-import traceback
 import datetime
 import uuid
 import threading
@@ -71,6 +70,9 @@ from session_store import (
 )
 import glossary as glossary_mod
 import postprocess
+import request_limits
+import error_codes
+from html_sanitize import PREVIEW_CSP, sanitize_html
 from llm_scheduler import KIND_FILE, KIND_TEXT, LLMScheduler, SchedulerStopped
 
 logging.basicConfig(level=logging.INFO,
@@ -240,7 +242,16 @@ def _glossary_hint(text: str, lang_from: str, lang_to: str) -> str:
 
 
 class TranslationError(RuntimeError):
-    """Raised when the translation backend cannot produce a valid result."""
+    """Raised when the translation backend cannot produce a valid result.
+
+    The message is built only from fixed text and numbers (never from
+    document content or third-party exception text); ``code`` is one of
+    ``error_codes.MESSAGES``.
+    """
+
+    def __init__(self, message: str, code: str = "translation_failed"):
+        super().__init__(message)
+        self.code = error_codes.safe_code(code)
 
 
 def _retry_count() -> int:
@@ -370,20 +381,13 @@ def _rotate_stats(conn):
     """, (overflow,))
 
 
-_STAT_ERROR_MAX = 300
-
-
-def _sanitize_stat_error(error, filename: str | None) -> str | None:
-    """Keep only a short error text with no trace of the document name."""
+def _sanitize_stat_error(error, filename: str | None = None) -> str | None:
+    """Reduce an error to an allowlisted code: free text is never stored."""
     if not error:
         return None
-    text = str(error)
-    if filename:
-        base = filename.rsplit(".", 1)[0]
-        for name in sorted({filename, base}, key=len, reverse=True):
-            if name:
-                text = text.replace(name, "<file>")
-    return text[:_STAT_ERROR_MAX]
+    if isinstance(error, BaseException):
+        return error_codes.code_for_exception(error)
+    return error_codes.safe_code(error)
 
 
 def log_stat(**kwargs):
@@ -406,7 +410,7 @@ def log_stat(**kwargs):
             _rotate_stats(conn)
             conn.commit()
     except Exception as e:
-        log.error(f"log_stat failed: {e}")
+        log.error("log_stat failed: %s", error_codes.describe(e))
 
 
 def get_recent_stats(limit=100):
@@ -969,6 +973,7 @@ def _translate_unit(text: str, lang_from: str, lang_to: str,
     content = (_glossary_hint(text, lang_from, target)
                + f"Translate to {target}:\n\n{text}")
     last_error = "невідома помилка"
+    last_code = "translation_failed"
     attempts = _retry_count()
     for attempt in range(attempts):
         if stop_event.is_set():
@@ -988,23 +993,30 @@ def _translate_unit(text: str, lang_from: str, lang_to: str,
                 return None
             if resp.status_code != 200:
                 last_error = f"Ollama повернула HTTP {resp.status_code}"
-                log.warning(f"{last_error} (attempt {attempt + 1}/{attempts}): {resp.text[:200]}")
+                last_code = "llm_http_error"
+                log.warning(f"{last_error} (attempt {attempt + 1}/{attempts})")
                 continue
             data = resp.json()
             translated = (data.get("message", {}).get("content") or "").strip()
             if not translated:
                 last_error = "Ollama повернула порожню відповідь"
+                last_code = "llm_empty"
                 log.warning(f"{last_error} (attempt {attempt + 1}/{attempts})")
                 continue
             return postprocess.postprocess(text, translated, target)
         except req_lib.exceptions.Timeout:
             last_error = f"тайм-аут Ollama після {CFG['llm_timeout']} с"
+            last_code = "llm_timeout"
             log.warning(f"{last_error} (attempt {attempt + 1}/{attempts})")
         except Exception as e:
-            last_error = f"помилка з'єднання з Ollama: {e}"
-            log.warning(f"_translate_unit {last_error} (attempt {attempt + 1}/{attempts})")
+            last_error = "помилка з'єднання з Ollama"
+            last_code = error_codes.code_for_exception(e)
+            if last_code == "internal_error":
+                last_code = "llm_unreachable"
+            log.warning(f"_translate_unit {last_error}: {error_codes.describe(e)} "
+                        f"(attempt {attempt + 1}/{attempts})")
 
-    raise TranslationError(f"Переклад не виконано: {last_error}")
+    raise TranslationError(f"Переклад не виконано: {last_error}", last_code)
 
 
 def _parse_html_to_parts(html: str):
@@ -1075,6 +1087,7 @@ def _translate_unit_streaming(text: str, lang_from: str, lang_to: str,
                + f"Translate to {target}:\n\n{text}")
 
     last_error = "невідома помилка"
+    last_code = "translation_failed"
     attempts = _retry_count()
     for attempt in range(attempts):
         emitted = False
@@ -1093,6 +1106,7 @@ def _translate_unit_streaming(text: str, lang_from: str, lang_to: str,
             )
             if resp.status_code != 200:
                 last_error = f"Ollama повернула HTTP {resp.status_code}"
+                last_code = "llm_http_error"
                 log.warning(f"{last_error} (attempt {attempt + 1}/{attempts})")
                 continue
 
@@ -1116,21 +1130,28 @@ def _translate_unit_streaming(text: str, lang_from: str, lang_to: str,
             if emitted and done_received:
                 return
             if emitted:
-                raise TranslationError("Потік перекладу обірвався до завершення")
+                raise TranslationError("Потік перекладу обірвався до завершення",
+                                       "llm_interrupted")
             last_error = "Ollama повернула порожню потокову відповідь"
+            last_code = "llm_empty"
         except req_lib.exceptions.Timeout:
             last_error = f"тайм-аут Ollama після {CFG['llm_timeout']} с"
+            last_code = "llm_timeout"
             if emitted:
-                raise TranslationError(f"Потік перекладу перервано: {last_error}")
+                raise TranslationError(f"Потік перекладу перервано: {last_error}",
+                                       "llm_interrupted")
         except TranslationError:
             raise
         except Exception as e:
-            last_error = f"помилка з'єднання з Ollama: {e}"
+            last_error = "помилка з'єднання з Ollama"
+            last_code = "llm_unreachable"
+            log.warning(f"_translate_unit_streaming: {error_codes.describe(e)}")
             if emitted:
-                raise TranslationError(f"Потік перекладу перервано: {last_error}")
+                raise TranslationError(f"Потік перекладу перервано: {last_error}",
+                                       "llm_interrupted")
         log.warning(f"_translate_unit_streaming {last_error} (attempt {attempt + 1}/{attempts})")
 
-    raise TranslationError(f"Переклад не виконано: {last_error}")
+    raise TranslationError(f"Переклад не виконано: {last_error}", last_code)
 
 
 # ── DOCX translation — see docx_translate.py ─────────────────────────────────
@@ -1225,7 +1246,7 @@ def _translate_json_segments(batch: dict, lang_to: str,
                        if k not in result or not isinstance(result[k], str) or not result[k].strip()]
             if missing:
                 log.warning(
-                    f"_translate_json_segments missing/empty keys {missing} "
+                    f"_translate_json_segments {len(missing)} missing/empty keys "
                     f"(attempt {attempt + 1})"
                 )
                 continue
@@ -1234,11 +1255,13 @@ def _translate_json_segments(batch: dict, lang_to: str,
                     for k, v in result.items()}
 
         except Exception as e:
-            log.warning(f"_translate_json_segments attempt {attempt+1} failed: {e}")
+            log.warning(f"_translate_json_segments attempt {attempt+1} failed: "
+                        f"{error_codes.describe(e)}")
 
     raise TranslationError(
         f"Переклад документа не виконано: модель не повернула коректний JSON "
-        f"після {max_retries} спроб"
+        f"після {max_retries} спроб",
+        "llm_invalid_json",
     )
 
 
@@ -1317,6 +1340,17 @@ def _advance_file_progress(stop_event, count=1):
         stop_event.advance_progress(count)
 
 
+def _translation_error_text(exc: BaseException) -> str:
+    """User-facing text for a failed translation step.
+
+    TranslationError messages are built from fixed text and numbers only, so
+    they may be shown; any other exception is reduced to its code's message.
+    """
+    if isinstance(exc, TranslationError):
+        return str(exc)
+    return error_codes.message(error_codes.code_for_exception(exc))
+
+
 def translate_docx_bytes(content, base_name, lang_from, lang_to, stop_event):
     """Generator. Yields ('log'|'progress'|'error'|'stopped'|'done', ...)."""
     try:
@@ -1324,7 +1358,8 @@ def translate_docx_bytes(content, base_name, lang_from, lang_to, stop_event):
         import docx as _docx_lib
         import io as _io
     except ImportError as e:
-        yield ("error", f"Не вдалось імпортувати модуль перекладу DOCX: {e}")
+        log.error("DOCX module import failed: %s", error_codes.describe(e))
+        yield ("error", "missing_dependency")
         return
 
     # Quick pre-check: open doc to count segments for size validation
@@ -1332,7 +1367,8 @@ def translate_docx_bytes(content, base_name, lang_from, lang_to, stop_event):
         doc_check = _docx_lib.Document(_io.BytesIO(content))
         _, originals = _collect_all_segments(doc_check)
     except Exception as e:
-        yield ("error", f"Не вдалось відкрити DOCX: {e}")
+        log.warning("DOCX open failed: %s", error_codes.describe(e))
+        yield ("error", "file_unreadable")
         return
 
     total_chars = sum(len(t) for t in originals)
@@ -1340,12 +1376,12 @@ def translate_docx_bytes(content, base_name, lang_from, lang_to, stop_event):
     yield ("log", f"DOCX: {total_segs} сегментів, {total_chars} символів")
 
     if total_segs == 0:
-        yield ("error", "У файлі не знайдено тексту для перекладу")
+        yield ("error", "no_text")
         return
 
     max_chars = CFG.get("max_chars", 30000)
     if total_chars > max_chars:
-        yield ("error",
+        yield ("error", "file_too_large",
                f"Файл занадто великий: {total_chars} символів "
                f"(максимум {max_chars})")
         return
@@ -1382,7 +1418,8 @@ def translate_docx_bytes(content, base_name, lang_from, lang_to, stop_event):
         if stop_event.is_set():
             yield ("stopped",)
         else:
-            yield ("error", f"Помилка перекладу DOCX: {e}")
+            log.warning("DOCX translation failed: %s", error_codes.describe(e))
+            yield ("error", error_codes.code_for_exception(e), _translation_error_text(e))
         return
 
     if stop_event.is_set():
@@ -1436,19 +1473,20 @@ def translate_pdf_bytes(content, base_name, lang_from, lang_to, stop_event):
     try:
         import fitz
     except ImportError:
-        yield ("error", "Бібліотека PyMuPDF не встановлена")
+        yield ("error", "missing_dependency")
         return
 
     try:
         doc = fitz.open(stream=content, filetype="pdf")
     except Exception as e:
-        yield ("error", f"Не вдалось відкрити PDF: {e}")
+        log.warning("PDF open failed: %s", error_codes.describe(e))
+        yield ("error", "file_unreadable")
         return
 
     font_kwargs = _pdf_font_kwargs()
     if font_kwargs is None:
-        yield ("error", "Не знайдено шрифт з кирилицею для PDF: встановіть пакет "
-                        "pymupdf-fonts (pip) або fonts-dejavu-core (apt)")
+        log.error("No Cyrillic PDF font: install pymupdf-fonts (pip) or fonts-dejavu-core (apt)")
+        yield ("error", "missing_font")
         return
 
     total_pages = len(doc)
@@ -1457,7 +1495,7 @@ def translate_pdf_bytes(content, base_name, lang_from, lang_to, stop_event):
     max_pages = CFG.get("max_pdf_pages", 10)
     if total_pages > max_pages:
         doc.close()
-        yield ("error",
+        yield ("error", "pdf_too_many_pages",
                f"PDF занадто великий: {total_pages} сторінок "
                f"(максимум {max_pages})")
         return
@@ -1510,7 +1548,8 @@ def translate_pdf_bytes(content, base_name, lang_from, lang_to, stop_event):
                 translated = _translate_unit(text, lang_from, lang_to, stop_event)
             except Exception as e:
                 doc.close()
-                yield ("error", f"Помилка перекладу: {e}")
+                log.warning("PDF translation failed: %s", error_codes.describe(e))
+                yield ("error", error_codes.code_for_exception(e), _translation_error_text(e))
                 return
 
             if translated is None:
@@ -1560,18 +1599,19 @@ def translate_txt_bytes(content, base_name, lang_from, lang_to, stop_event):
     try:
         text = content.decode("utf-8", errors="replace")
     except Exception as e:
-        yield ("error", f"Не вдалось прочитати файл: {e}")
+        log.warning("TXT decode failed: %s", error_codes.describe(e))
+        yield ("error", "file_unreadable")
         return
 
     max_chars = CFG.get("max_chars", 30000)
     if len(text) > max_chars:
-        yield ("error",
+        yield ("error", "file_too_large",
                f"Файл занадто великий: {len(text)} символів "
                f"(максимум {max_chars})")
         return
 
     if not text.strip():
-        yield ("error", "Файл порожній")
+        yield ("error", "empty_file")
         return
 
     paragraphs = text.replace("\r\n", "\n").split("\n\n")
@@ -1594,7 +1634,8 @@ def translate_txt_bytes(content, base_name, lang_from, lang_to, stop_event):
         try:
             result = _translate_unit(para, lang_from, lang_to, stop_event)
         except Exception as e:
-            yield ("error", str(e))
+            log.warning("TXT translation failed: %s", error_codes.describe(e))
+            yield ("error", error_codes.code_for_exception(e), _translation_error_text(e))
             return
 
         if result is None:
@@ -1618,14 +1659,16 @@ def translate_pptx_bytes(content, base_name, lang_from, lang_to, stop_event):
         from pptx_translate import translate_pptx, _collect_all_segments as _pptx_segments
         from pptx import Presentation as _Prs
     except ImportError as e:
-        yield ("error", f"Не вдалось імпортувати модуль перекладу PPTX: {e}")
+        log.error("PPTX module import failed: %s", error_codes.describe(e))
+        yield ("error", "missing_dependency")
         return
 
     try:
         prs_check = _Prs(io.BytesIO(content))
         _, originals = _pptx_segments(prs_check)
     except Exception as e:
-        yield ("error", f"Не вдалось відкрити PPTX: {e}")
+        log.warning("PPTX open failed: %s", error_codes.describe(e))
+        yield ("error", "file_unreadable")
         return
 
     total_chars = sum(len(t) for t in originals)
@@ -1633,12 +1676,12 @@ def translate_pptx_bytes(content, base_name, lang_from, lang_to, stop_event):
     yield ("log", f"PPTX: {total_segs} сегментів, {total_chars} символів")
 
     if total_segs == 0:
-        yield ("error", "У файлі не знайдено тексту для перекладу")
+        yield ("error", "no_text")
         return
 
     max_chars = CFG.get("max_chars", 30000)
     if total_chars > max_chars:
-        yield ("error",
+        yield ("error", "file_too_large",
                f"Файл занадто великий: {total_chars} символів "
                f"(максимум {max_chars})")
         return
@@ -1674,7 +1717,8 @@ def translate_pptx_bytes(content, base_name, lang_from, lang_to, stop_event):
         if stop_event.is_set():
             yield ("stopped",)
         else:
-            yield ("error", f"Помилка перекладу PPTX: {e}")
+            log.warning("PPTX translation failed: %s", error_codes.describe(e))
+            yield ("error", error_codes.code_for_exception(e), _translation_error_text(e))
         return
 
     if stop_event.is_set():
@@ -1695,14 +1739,16 @@ def translate_xlsx_bytes(content, base_name, lang_from, lang_to, stop_event):
         from xlsx_translate import translate_xlsx, _collect_texts as _xlsx_texts
         import zipfile as _zf
     except ImportError as e:
-        yield ("error", f"Не вдалось імпортувати модуль перекладу XLSX: {e}")
+        log.error("XLSX module import failed: %s", error_codes.describe(e))
+        yield ("error", "missing_dependency")
         return
 
     try:
         with _zf.ZipFile(io.BytesIO(content), 'r') as zf:
             originals = _xlsx_texts(zf)
     except Exception as e:
-        yield ("error", f"Не вдалось відкрити XLSX: {e}")
+        log.warning("XLSX open failed: %s", error_codes.describe(e))
+        yield ("error", "file_unreadable")
         return
 
     total_chars = sum(len(t) for t in originals)
@@ -1710,12 +1756,12 @@ def translate_xlsx_bytes(content, base_name, lang_from, lang_to, stop_event):
     yield ("log", f"XLSX: {total_segs} рядків, {total_chars} символів")
 
     if total_segs == 0:
-        yield ("error", "У файлі не знайдено тексту для перекладу")
+        yield ("error", "no_text")
         return
 
     max_chars = CFG.get("max_chars", 30000)
     if total_chars > max_chars:
-        yield ("error",
+        yield ("error", "file_too_large",
                f"Файл занадто великий: {total_chars} символів "
                f"(максимум {max_chars})")
         return
@@ -1751,7 +1797,8 @@ def translate_xlsx_bytes(content, base_name, lang_from, lang_to, stop_event):
         if stop_event.is_set():
             yield ("stopped",)
         else:
-            yield ("error", f"Помилка перекладу XLSX: {e}")
+            log.warning("XLSX translation failed: %s", error_codes.describe(e))
+            yield ("error", error_codes.code_for_exception(e), _translation_error_text(e))
         return
 
     if stop_event.is_set():
@@ -2321,7 +2368,7 @@ USER_HTML = r"""<!DOCTYPE html>
     <button id="btn-preview-pdf" onclick="savePdf()">&#128438; Зберегти PDF</button>
     <button id="btn-preview-close" onclick="closePreview()">&#10005; Закрити</button>
   </div>
-  <iframe id="preview-iframe" sandbox="allow-same-origin allow-scripts allow-modals"></iframe>
+  <iframe id="preview-iframe" sandbox="allow-same-origin allow-modals" referrerpolicy="no-referrer"></iframe>
 </div>
 
 <script>
@@ -4363,7 +4410,7 @@ def translate(req: TranslateRequest, request: Request):
             # Length check up front
             max_chars = CFG.get("max_chars", 30000)
             if len(req.text) > max_chars:
-                final_error = f"Text too long: {len(req.text)} > {max_chars}"
+                final_error = "text_too_long"
                 msg = (f"Текст занадто довгий: {len(req.text)} символів "
                        f"(максимум {max_chars})")
                 yield log_event(f"[{ts()}] ERROR: {msg}")
@@ -4410,21 +4457,20 @@ def translate(req: TranslateRequest, request: Request):
                 yield f"data: {json.dumps({'type': 'result', 'text': translated})}\n\n"
 
             except TranslationError as e:
-                final_error = str(e)
-                log.warning(f"Translation failed: {e}")
+                final_error = e.code
+                log.warning(f"Translation failed: {e.code}")
                 yield log_event(f"[{ts()}] ERROR: {e}")
                 yield f"data: {json.dumps({'type': 'error', 'text': str(e)})}\n\n"
             except req_lib.exceptions.Timeout:
-                final_error = "Timeout"
+                final_error = "llm_timeout"
                 log.error(f"Translation timeout after {CFG['llm_timeout']}s")
                 yield log_event(f"[{ts()}] ERROR: Timeout after {CFG['llm_timeout']}s")
-                yield f"data: {json.dumps({'type': 'error', 'text': 'Сервер не встиг відповісти. Спробуйте пізніше.'})}\n\n"
+                yield f"data: {json.dumps({'type': 'error', 'text': error_codes.message('llm_timeout')})}\n\n"
             except Exception as e:
-                final_error = str(e)
-                log.error(f"Translation error: {e}\n{traceback.format_exc()}")
-                yield log_event(f"[{ts()}] ERROR: {e}")
-                yield log_event(traceback.format_exc())
-                yield f"data: {json.dumps({'type': 'error', 'text': 'Помилка сервера. Деталі в адмін-логах.'})}\n\n"
+                final_error = error_codes.code_for_exception(e)
+                log.error(f"Translation error {final_error}: {error_codes.describe(e)}")
+                yield log_event(f"[{ts()}] ERROR: {final_error}")
+                yield f"data: {json.dumps({'type': 'error', 'text': error_codes.message(final_error)})}\n\n"
 
             yield f"data: {json.dumps({'type': 'done'})}\n\n"
         finally:
@@ -4472,6 +4518,7 @@ def translate_html(req: TranslateHtmlRequest, request: Request):
 
             max_chars = CFG.get("max_chars", 30000)
             if len(req.html) > max_chars:
+                final_error = "text_too_long"
                 msg = f"Текст занадто довгий: {len(req.html)} символів (максимум {max_chars})"
                 yield f"data: {json.dumps({'type': 'error', 'text': msg})}\n\n"
                 yield f"data: {json.dumps({'type': 'done'})}\n\n"
@@ -4544,16 +4591,16 @@ def translate_html(req: TranslateHtmlRequest, request: Request):
                 yield f"data: {json.dumps({'type': 'result', 'text': translated_md, 'format': 'markdown'})}\n\n"
 
             except TranslationError as e:
-                final_error = str(e)
-                log.warning(f"HTML translation failed: {e}")
+                final_error = e.code
+                log.warning(f"HTML translation failed: {e.code}")
                 yield f"data: {json.dumps({'type': 'error', 'text': str(e)})}\n\n"
             except req_lib.exceptions.Timeout:
-                final_error = "Timeout"
-                yield f"data: {json.dumps({'type': 'error', 'text': 'Сервер не встиг відповісти.'})}\n\n"
+                final_error = "llm_timeout"
+                yield f"data: {json.dumps({'type': 'error', 'text': error_codes.message('llm_timeout')})}\n\n"
             except Exception as e:
-                final_error = str(e)
-                log.error(f"HTML translation error: {e}\n{traceback.format_exc()}")
-                yield f"data: {json.dumps({'type': 'error', 'text': 'Помилка сервера.'})}\n\n"
+                final_error = error_codes.code_for_exception(e)
+                log.error(f"HTML translation error {final_error}: {error_codes.describe(e)}")
+                yield f"data: {json.dumps({'type': 'error', 'text': error_codes.message(final_error)})}\n\n"
 
             yield f"data: {json.dumps({'type': 'done'})}\n\n"
         finally:
@@ -4601,7 +4648,7 @@ async def translate_file_endpoint(
         log_stat(
             ip=client_ip, kind="file", filename=filename, file_ext=ext,
             lang_from=lang_from, lang_to=lang_to, chars=None, pages=None,
-            duration=0, status="error", error=message,
+            duration=0, status="error", error="file_too_large",
         )
 
         def reject_large_upload():
@@ -4658,9 +4705,10 @@ async def translate_file_endpoint(
                     elif kind == "stats":
                         yield f"data: {json.dumps({'type': 'stats', 'tok_in': event[1], 'tok_out': event[2]})}\n\n"
                     elif kind == "error":
-                        final_error = event[1]
-                        log.warning(f"[{ext} file] {_sanitize_stat_error(event[1], filename)}")
-                        yield f"data: {json.dumps({'type': 'error', 'text': event[1]})}\n\n"
+                        final_error = error_codes.safe_code(event[1])
+                        text = event[2] if len(event) > 2 else error_codes.message(final_error)
+                        log.warning(f"[{ext} file] error {final_error}")
+                        yield f"data: {json.dumps({'type': 'error', 'text': text})}\n\n"
                         return
                     elif kind == "stopped":
                         final_status = "stopped"
@@ -4676,28 +4724,27 @@ async def translate_file_endpoint(
                         if ext == "docx":
                             try:
                                 import mammoth as _mammoth
-                                html_val = _mammoth.convert_to_html(io.BytesIO(data)).value
+                                html_val = sanitize_html(_mammoth.convert_to_html(io.BytesIO(data)).value)
                                 _results.set_preview(file_id, owner, html_val.encode("utf-8"))
                                 yield f"data: {json.dumps({'type': 'preview', 'url': f'/preview/{file_id}'})}\n\n"
                             except ImportError:
                                 yield f"data: {json.dumps({'type': 'log', 'text': 'Перегляд недоступний: встановіть mammoth (pip install mammoth)'})}\n\n"
                             except Exception as _e:
-                                log.warning(f"mammoth preview failed: {_e}")
-                                yield f"data: {json.dumps({'type': 'log', 'text': f'Помилка генерації перегляду: {_e}'})}\n\n"
+                                log.warning("mammoth preview failed: %s", type(_e).__name__)
+                                yield f"data: {json.dumps({'type': 'log', 'text': 'Не вдалося створити перегляд'})}\n\n"
                         yield f"data: {json.dumps({'type': 'done'})}\n\n"
                         return
             except req_lib.exceptions.Timeout:
-                final_error = "Timeout від сервера перекладу"
+                final_error = "llm_timeout"
                 log.error(f"[{ext} file] Timeout")
                 yield log_event("ERROR: Timeout")
-                yield f"data: {json.dumps({'type': 'error', 'text': 'Сервер не встиг відповісти. Спробуйте пізніше.'})}\n\n"
+                yield f"data: {json.dumps({'type': 'error', 'text': error_codes.message('llm_timeout')})}\n\n"
                 return
             except Exception as e:
-                final_error = str(e)
-                log.error(f"[{ext} file] {_sanitize_stat_error(e, filename)}\n{traceback.format_exc()}")
-                yield log_event(f"ERROR: {e}")
-                yield log_event(traceback.format_exc())
-                yield f"data: {json.dumps({'type': 'error', 'text': 'Помилка сервера. Деталі в адмін-логах.'})}\n\n"
+                final_error = error_codes.code_for_exception(e)
+                log.error(f"[{ext} file] error {final_error}: {error_codes.describe(e)}")
+                yield log_event(f"ERROR: {final_error}")
+                yield f"data: {json.dumps({'type': 'error', 'text': error_codes.message(final_error)})}\n\n"
                 return
 
         finally:
@@ -4757,7 +4804,8 @@ def preview_file(file_id: str, request: Request):
     html = entry.preview_html if entry else None
     if not html:
         return JSONResponse({"error": "not found"}, status_code=404)
-    # Wrap in a minimal page with basic typography
+    # Wrap in a minimal page with basic typography.  The body was sanitised
+    # when stored; sanitise again so nothing unsafe is ever served.
     wrapped = (
         "<!DOCTYPE html><html><head><meta charset='UTF-8'>"
         "<style>body{font-family:sans-serif;max-width:860px;margin:40px auto;"
@@ -4765,11 +4813,15 @@ def preview_file(file_id: str, request: Request):
         "table{border-collapse:collapse;width:100%}"
         "td,th{border:1px solid #ccc;padding:6px 10px}"
         "img{max-width:100%}</style></head><body>"
-        + html.decode("utf-8")
+        + sanitize_html(html.decode("utf-8"))
         + "</body></html>"
     )
     return Response(content=wrapped, media_type="text/html; charset=utf-8",
-                    headers=_NO_STORE)
+                    headers={**_NO_STORE,
+                             "Content-Security-Policy": PREVIEW_CSP,
+                             "X-Content-Type-Options": "nosniff",
+                             "Referrer-Policy": "no-referrer",
+                             "Cross-Origin-Resource-Policy": "same-origin"})
 
 
 @app.post("/heartbeat")
@@ -4810,6 +4862,25 @@ def _set_admin_password_cli() -> int:
     save_config(cfg)
     print(f"Пароль збережено як хеш у {CONFIG_FILE}. Перезапустіть сервіс.")
     return 0
+
+
+_MB = 1024 * 1024
+
+
+def _body_limit_for(path: str):
+    """(max body bytes, answer as SSE, message) for a request path."""
+    if path == "/translate-file":
+        mb = int(CFG.get("max_upload_mb", 50))
+        return mb * _MB + 256 * 1024, True, f"Файл завеликий: максимальний розмір {mb} MB"
+    if path == "/admin/glossary":
+        return 5 * _MB + 64 * 1024, False, "Файл глосарію завеликий (максимум 5 MB)"
+    limit = max(2 * _MB, int(CFG.get("max_chars", 30000)) * 6 + 64 * 1024)
+    sse = path in ("/translate", "/translate-html")
+    return limit, sse, "Запит завеликий"
+
+
+# Outermost middleware: reject oversized bodies before anything parses them.
+app.add_middleware(request_limits.BodySizeLimitMiddleware, limit_for=_body_limit_for)
 
 
 if __name__ == "__main__":

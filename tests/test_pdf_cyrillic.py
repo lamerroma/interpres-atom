@@ -38,7 +38,8 @@ class PdfCyrillicTests(unittest.TestCase):
         with patch.object(server, "_pdf_font_kwargs", return_value=None):
             errors, done = run_pdf(self.content)
         self.assertTrue(errors)
-        self.assertIn("кирилицею", errors[0][1])
+        self.assertEqual(errors[0][1], "missing_font")
+        self.assertIn("кирилицею", server.error_codes.message(errors[0][1]))
         self.assertFalse(done)
 
 

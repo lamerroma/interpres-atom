@@ -255,7 +255,7 @@ def _apply_translation(element_info: Dict, original_text: str, translated_text: 
             first_idx = i
             break
     if first_idx == -1:
-        log.warning(f"No live run found for translation '{final_text[:40]}'")
+        log.warning("No live run found for a translated segment (%d chars)", len(final_text))
         return
     for run in runs[first_idx + 1:]:
         parent = run.element.getparent()

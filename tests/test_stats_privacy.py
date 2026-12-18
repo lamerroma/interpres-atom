@@ -29,14 +29,14 @@ class StatsPrivacyTests(unittest.TestCase):
         row = server.get_recent_stats(1)[0]
         self.assertIsNone(row["filename"])
         self.assertEqual(row["file_ext"], "docx")
-        self.assertNotIn("Звіт АЕС", row["error"])
-        self.assertIn("<file>", row["error"])
+        # Free text is never stored: only an allowlisted code.
+        self.assertEqual(row["error"], "internal_error")
         with open(self.db, "rb") as fh:
             self.assertNotIn("Звіт АЕС".encode("utf-8"), fh.read())
 
-    def test_error_text_is_truncated(self):
-        server.log_stat(kind="text", status="error", error="x" * 5000)
-        self.assertEqual(len(server.get_recent_stats(1)[0]["error"]), 300)
+    def test_known_error_code_is_stored_as_is(self):
+        server.log_stat(kind="text", status="error", error="llm_timeout")
+        self.assertEqual(server.get_recent_stats(1)[0]["error"], "llm_timeout")
 
     def test_existing_file_names_are_scrubbed_on_startup(self):
         conn = sqlite3.connect(self.db)
