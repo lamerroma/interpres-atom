@@ -8,6 +8,7 @@ written to disk and no text is logged.  See docs/v2/adapters/TEXT.md.
 from text_adapter.engine import TextEvent, TextTranslator, TranslatorSettings
 from text_adapter.errors import (
     Cancelled,
+    EngineBusy,
     EngineRejected,
     EngineTimeout,
     EngineUnavailable,
@@ -15,13 +16,16 @@ from text_adapter.errors import (
     TextAdapterError,
     TranslationFailed,
 )
+from text_adapter.gateway import GatewayLink
 from text_adapter.ollama import OllamaChatClient
 
 __all__ = [
     "Cancelled",
+    "EngineBusy",
     "EngineRejected",
     "EngineTimeout",
     "EngineUnavailable",
+    "GatewayLink",
     "InputTooLarge",
     "OllamaChatClient",
     "TextAdapterError",

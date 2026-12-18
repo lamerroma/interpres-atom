@@ -273,6 +273,18 @@ _STATS_KEEP = 200  # max detailed records to keep
 
 
 def init_stats_db():
+    # INTERPRES_STATS_DB may point to a separate writable directory (Docker
+    # volume, /var/lib/...), so the application code can stay read-only.
+    # SQLite also writes its journal next to the database file.
+    db_dir = os.path.dirname(os.path.abspath(STATS_DB))
+    try:
+        os.makedirs(db_dir, exist_ok=True)
+    except OSError as e:
+        raise RuntimeError(f"Cannot create the statistics directory {db_dir} "
+                           f"(INTERPRES_STATS_DB): {type(e).__name__}") from None
+    if not os.access(db_dir, os.W_OK):
+        raise RuntimeError(f"The statistics directory {db_dir} is not writable; "
+                           "set INTERPRES_STATS_DB to a writable path")
     with _stats_conn() as conn:
         conn.execute("""
             CREATE TABLE IF NOT EXISTS stats (
@@ -4358,7 +4370,10 @@ def job_progress(request_id: str, request: Request):
     if job is None:
         return JSONResponse({"error": "not found"}, status_code=404, headers=headers)
     data = job.progress()
-    data.update(_llm.job_state(job))
+    if _GATEWAY is not None and job.kind == KIND_TEXT and _text_engine() == "v2":
+        data.update(_gateway_job_state(request_id))
+    else:
+        data.update(_llm.job_state(job))
     if job.is_set():
         data["state"] = "stopped"
     return JSONResponse(data, headers=headers)
@@ -4366,8 +4381,11 @@ def job_progress(request_id: str, request: Request):
 
 @app.post("/stop/{request_id}")
 def stop_translation(request_id: str, request: Request):
-    if not _active.stop(request_id, _owner(request)):
+    job = _active.get(request_id, _owner(request))
+    if job is None or not _active.stop(request_id, _owner(request)):
         return JSONResponse({"error": "not found"}, status_code=404)
+    if _GATEWAY is not None and job.kind == KIND_TEXT:
+        _gateway_cancel(request_id)
     return JSONResponse({"ok": True})
 
 
@@ -4383,6 +4401,80 @@ def _text_engine() -> str:
     return "legacy" if value == "legacy" else "v2"
 
 
+# ── Ollama Gateway for the text adapter (Issue #8, docs/v2/adapters/TEXT.md) ─
+# With INTERPRES_GATEWAY_URL set, text translations call Ollama only through
+# the gateway (Bearer token, owner = HMAC of the session, job = request id)
+# and wait in its shared queue; the local LLMScheduler is not used for them,
+# so no slot is held while waiting at the gateway.  Documents keep using
+# ``base_url`` and the local scheduler until their modules move over.
+# The token comes from INTERPRES_GATEWAY_TOKEN or INTERPRES_GATEWAY_TOKEN_FILE
+# (Docker secret) only: never from translator_config.json, never logged.
+# Without a valid token the text adapter refuses to run instead of falling
+# back to Ollama directly.
+def _gateway_secret() -> str:
+    token = os.environ.get("INTERPRES_GATEWAY_TOKEN", "")
+    path = os.environ.get("INTERPRES_GATEWAY_TOKEN_FILE", "")
+    if not token and path:
+        try:
+            with open(path, encoding="utf-8") as fh:
+                token = fh.read().strip()
+        except OSError:
+            log.error("Cannot read INTERPRES_GATEWAY_TOKEN_FILE")
+    return token
+
+
+def _load_gateway() -> tuple["text_adapter.GatewayLink | None", bool]:
+    """(link, configured): configured without a link = misconfiguration."""
+    url = os.environ.get("INTERPRES_GATEWAY_URL", "").strip()
+    if not url:
+        return None, False
+    try:
+        link = text_adapter.GatewayLink(
+            url, _gateway_secret(),
+            queue_timeout=float(os.environ.get("INTERPRES_GATEWAY_QUEUE_TIMEOUT", "900")))
+    except ValueError as e:
+        # the message names the setting, never the token
+        log.error(f"Ollama Gateway disabled for text translation: {e}")
+        return None, True
+    log.info(f"Text translation uses the Ollama Gateway at {link.base_url}")
+    return link, True
+
+
+_GATEWAY, _GATEWAY_CONFIGURED = _load_gateway()
+_GATEWAY_STATES = {"waiting": "waiting", "running": "running", "stopping": "running"}
+
+
+def _gateway_cancel(request_id: str) -> None:
+    """Cancel a text job at the gateway in the background (idempotent)."""
+    if _GATEWAY is not None:
+        threading.Thread(target=_GATEWAY.cancel, args=(request_id,),
+                         name="gateway-cancel", daemon=True).start()
+
+
+def _gateway_job_state(request_id: str) -> dict:
+    st = _GATEWAY.job_state(request_id) if _GATEWAY is not None else None
+    state = _GATEWAY_STATES.get((st or {}).get("state"), "outside")
+    if state == "waiting":
+        return {"state": "waiting", "ahead": max(1, st.get("ahead") or 1)}
+    if state == "running":
+        return {"state": "running", "ahead": 0}
+    return {"state": "outside", "ahead": None}
+
+
+def _gateway_heartbeat(request_id: str):
+    """Queue position for the SSE stream: an event when it changes."""
+    last = {"ahead": None}
+
+    def beat():
+        st = _gateway_job_state(request_id)
+        ahead = st["ahead"]
+        if ahead is None or ahead == last["ahead"]:
+            return None
+        last["ahead"] = ahead
+        return text_adapter.TextEvent("queue", ahead=ahead)
+    return beat
+
+
 @contextmanager
 def _text_slot(stop_event):
     try:
@@ -4392,14 +4484,21 @@ def _text_slot(stop_event):
         raise text_adapter.Cancelled()
 
 
-def _text_translator(stop_event) -> "text_adapter.TextTranslator":
+def _text_translator(stop_event, owner: str | None = None,
+                     request_id: str | None = None) -> "text_adapter.TextTranslator":
     timeout = float(CFG.get("llm_timeout", 180))
-    client = text_adapter.OllamaChatClient(
-        CFG["base_url"], CFG["model"],
-        temperature=float(CFG.get("temperature", 0.1)),
-        num_predict=int(CFG.get("max_tokens", 4096)),
-        read_timeout=timeout,
-    )
+    common = dict(temperature=float(CFG.get("temperature", 0.1)),
+                  num_predict=int(CFG.get("max_tokens", 4096)),
+                  read_timeout=timeout)
+    if _GATEWAY is not None and request_id:
+        client = text_adapter.OllamaChatClient(
+            _GATEWAY.base_url, CFG["model"],
+            headers=_GATEWAY.credentials(owner, request_id),
+            queue_timeout=_GATEWAY.queue_timeout, **common)
+        slot, heartbeat = None, _gateway_heartbeat(request_id)
+    else:
+        client = text_adapter.OllamaChatClient(CFG["base_url"], CFG["model"], **common)
+        slot, heartbeat = (lambda: _text_slot(stop_event)), None
     settings = text_adapter.TranslatorSettings(
         max_chars=int(CFG.get("max_chars", 30000)),
         batch_chars=int(CFG.get("chunk_size", 3000)),
@@ -4408,7 +4507,7 @@ def _text_translator(stop_event) -> "text_adapter.TextTranslator":
     )
     return text_adapter.TextTranslator(
         client, settings, glossary_hint=_glossary_hint,
-        slot=lambda: _text_slot(stop_event),
+        slot=slot, heartbeat=heartbeat,
     )
 
 
@@ -4423,6 +4522,8 @@ def _translate_v2(req: "TranslateRequest", request: Request):
     def sse(data: dict) -> str:
         return f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
 
+    owner = _owner(request)
+
     def generate():
         started = time.time()
         final_status = "error"
@@ -4430,7 +4531,14 @@ def _translate_v2(req: "TranslateRequest", request: Request):
         llm_ticket = None
         try:
             yield sse({"type": "id", "text": request_id})
-            translator = _text_translator(stop_event)
+            if _GATEWAY_CONFIGURED and _GATEWAY is None:
+                final_error = "gateway_not_configured"
+                yield sse({"type": "error", "text": "Переклад тексту тимчасово недоступний: "
+                           "шлюз мовної моделі налаштовано неповністю. "
+                           "Зверніться до адміністратора."})
+                yield sse({"type": "done"})
+                return
+            translator = _text_translator(stop_event, owner, request_id)
             max_chars = translator.settings.max_chars
             if len(req.text) > max_chars:
                 final_error = f"Text too long: {len(req.text)} > {max_chars}"
@@ -4444,18 +4552,22 @@ def _translate_v2(req: "TranslateRequest", request: Request):
                 yield sse({"type": "done"})
                 return
 
-            # Wait in the shared LLM queue (shown to the user); each model
-            # call inside the adapter also holds a scheduler slot.
-            llm_ticket = _llm.request(stop_event)
-            while not llm_ticket.wait(timeout=2):
-                if stop_event.is_set():
-                    final_status = "stopped"
-                    yield sse({"type": "done"})
-                    return
-                ahead = _llm.position(stop_event)
-                if ahead > 0:
-                    yield sse({"type": "queue", "ahead": ahead})
-            yield sse({"type": "queue", "ahead": 0})
+            if _GATEWAY is None:
+                # Wait in the local LLM queue (shown to the user); each model
+                # call inside the adapter also holds a scheduler slot.
+                llm_ticket = _llm.request(stop_event)
+                while not llm_ticket.wait(timeout=2):
+                    if stop_event.is_set():
+                        final_status = "stopped"
+                        yield sse({"type": "done"})
+                        return
+                    ahead = _llm.position(stop_event)
+                    if ahead > 0:
+                        yield sse({"type": "queue", "ahead": ahead})
+                yield sse({"type": "queue", "ahead": 0})
+            # Gateway mode: no local ticket or slot; each model call waits in
+            # the gateway's shared queue and the position comes as "queue"
+            # events from the adapter's heartbeat.
 
             try:
                 events = translator.translate(req.text, req.lang_from,
@@ -4467,6 +4579,8 @@ def _translate_v2(req: "TranslateRequest", request: Request):
                                        "total": event.total})
                         elif event.type == "partial":
                             yield sse({"type": "partial", "text": event.text})
+                        elif event.type == "queue":
+                            yield sse({"type": "queue", "ahead": event.ahead})
                         elif event.type == "result":
                             final_status = "success"
                             yield sse({"type": "result", "text": event.text,
@@ -4487,6 +4601,10 @@ def _translate_v2(req: "TranslateRequest", request: Request):
         finally:
             if llm_ticket is not None:
                 llm_ticket.close()
+            if final_status != "success":
+                # stop, disconnect or error: drop any call of this job still
+                # queued or running at the gateway and refuse late retries
+                _gateway_cancel(request_id)
             _active.finish(request_id)
             log_stat(
                 ip=client_ip, kind="text", filename=None, file_ext=None,

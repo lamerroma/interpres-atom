@@ -46,6 +46,7 @@ class FakeOllama:
         self.slow_delay = slow_delay
         self.answer = answer
         self.prompts: list[str] = []
+        self.headers: list[dict] = []   # request headers of every /api/chat call
         self.disconnects = 0
         self.active = 0
         owner = self
@@ -82,6 +83,7 @@ class FakeOllama:
                     return
                 prompt = req["messages"][-1]["content"]
                 owner.prompts.append(prompt)
+                owner.headers.append({k.lower(): v for k, v in self.headers.items()})
                 text = owner.answer(prompt)
                 self.send_response(200)
                 self.send_header("Content-Type", "application/x-ndjson")

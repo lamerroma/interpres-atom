@@ -44,6 +44,15 @@ class TranslationFailed(TextAdapterError):
     http_status = 502
 
 
+class EngineBusy(TextAdapterError):
+    """The shared queue is full or the wait in it timed out (gateway 429/503).
+
+    Not retried at once: a retry would only join the same full queue."""
+    code = "engine_busy"
+    default_message = "Черга перекладу зараз переповнена. Спробуйте за кілька хвилин."
+    http_status = 503
+
+
 class InputTooLarge(TextAdapterError):
     code = "input_too_large"
     default_message = "Текст занадто довгий."

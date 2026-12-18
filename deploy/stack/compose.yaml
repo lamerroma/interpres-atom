@@ -1,0 +1,100 @@
+# Interpres-Atom + Ollama Gateway together (lab stack, Docker Compose v2).
+#
+# The gateway is the only way the text adapter reaches Ollama: Bearer token,
+# one shared GPU queue, cancellation.  Its port is NOT published: only
+# containers on the "backend" network reach it.  Interpres-Atom publishes the
+# web UI (7862).  Documents still use ``base_url`` from translator_config.json
+# (direct Ollama + local queue) until their modules move to the gateway.
+#
+# First start (from this directory; see README.md):
+#   ./make-secrets.sh                       # tokens into ./secrets (not in Git)
+#   cp gateway.env.example gateway.env      # set GATEWAY_OLLAMA_URL
+#   docker compose build
+#   docker compose run --rm --entrypoint python interpres-atom \
+#       -c "import shutil; shutil.copy('/app/translator_config.example.json', '/data/translator_config.json')"
+#   docker compose run --rm interpres-atom --set-admin-password
+#   docker compose up -d
+#
+# This lab gateway talks to the current Ollama over the network; the target
+# layout (gateway on the GPU VM, network_mode: host) is
+# deploy/ollama-gateway/compose.yaml.  Do not restrict the current Ollama
+# until all v1 clients have moved (Issue #8).
+name: interpres
+
+services:
+  ollama-gateway:
+    build:
+      context: ../..
+      dockerfile: ollama_gateway/Dockerfile
+    image: interpres/ollama-gateway:0.1.0
+    env_file: gateway.env
+    environment:
+      GATEWAY_HOST: 0.0.0.0              # inside the container; port not published
+      GATEWAY_PORT: "11435"
+      GATEWAY_CLIENTS_FILE: /run/secrets/gateway_clients.json
+      GATEWAY_MONITOR_TOKEN_FILE: /run/secrets/gateway_monitor_token
+    secrets: [gateway_clients.json, gateway_monitor_token]
+    networks: [backend]
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,noexec,nosuid
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 256m            # bodies capped by GATEWAY_MAX_INFLIGHT_BYTES (64 MiB)
+    memswap_limit: 256m        # no swap
+    pids_limit: 64
+    logging:
+      driver: json-file
+      options: {max-size: "5m", max-file: "2"}
+
+  interpres-atom:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    image: interpres/interpres-atom:2.0-dev
+    environment:
+      INTERPRES_PORT: "7862"
+      INTERPRES_GATEWAY_URL: http://ollama-gateway:11435
+      INTERPRES_GATEWAY_TOKEN_FILE: /run/secrets/interpres_gateway_token
+      INTERPRES_GATEWAY_QUEUE_TIMEOUT: ${GATEWAY_QUEUE_TIMEOUT:-900}
+      # writable data outside the read-only code
+      INTERPRES_STATS_DB: /data/stats.db
+      INTERPRES_CONFIG_FILE: /data/translator_config.json
+    secrets: [interpres_gateway_token]
+    volumes:
+      - interpres-data:/data
+    ports:
+      - "${INTERPRES_BIND:-0.0.0.0}:7862:7862"
+    networks: [backend]
+    depends_on:
+      ollama-gateway:
+        condition: service_healthy
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 2g
+    memswap_limit: 2g          # no swap: documents never leave RAM
+    pids_limit: 256
+    ulimits:
+      core: 0                  # no core dumps with document contents
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
+
+networks:
+  backend: {}
+
+volumes:
+  interpres-data: {}           # stats.db, config, glossary, announcement; no documents
+
+secrets:
+  interpres_gateway_token:
+    file: ./secrets/interpres_gateway_token
+  gateway_clients.json:
+    file: ./secrets/gateway_clients.json
+  gateway_monitor_token:
+    file: ./secrets/gateway_monitor_token

@@ -20,7 +20,16 @@ stop does not wait for the model to finish.  ``done_reason == "length"``
 (output cut by ``num_predict``) is reported, so a truncated translation is
 never returned as complete.
 
-No text, prompt or response is logged; log lines carry only codes.
+Through the Ollama Gateway (``docs/v2/adapters/TEXT.md``, "Шлюз") the
+same client sends ``Authorization: Bearer <token>:<owner>:<job>:text``
+(``headers``) and allows ``queue_timeout`` more seconds before the response
+headers, because the gateway answers only once the call holds a GPU slot.
+Gateway refusals map to adapter errors: 401/403 -> ``EngineRejected``,
+409 (job cancelled) -> ``Cancelled``, 429/503 -> ``EngineBusy``; an error
+line at the end of a stream maps by its ``code``.
+
+No text, prompt, response or credential is logged; log lines carry only
+codes.
 """
 
 from __future__ import annotations
@@ -35,11 +44,12 @@ import ssl
 import threading
 import time
 from dataclasses import dataclass
-from typing import Callable, Optional
+from typing import Callable, Mapping, Optional
 from urllib.parse import urlsplit
 
 from text_adapter.errors import (
     Cancelled,
+    EngineBusy,
     EngineRejected,
     EngineTimeout,
     EngineUnavailable,
@@ -50,6 +60,14 @@ log = logging.getLogger("translator.text_adapter")
 
 _MAX_LINE = 1 << 20          # one NDJSON line from Ollama
 _MAX_BODY = 4 << 20          # /api/tags
+
+# ``code`` of the error line the gateway appends to a broken stream
+_STREAM_ERRORS = {
+    "cancelled": Cancelled,
+    "ollama_timeout": EngineTimeout,
+    "ollama_unavailable": EngineUnavailable,
+    "ollama_error": EngineUnavailable,
+}
 
 
 @dataclass
@@ -136,6 +154,8 @@ class OllamaChatClient:
                  temperature: float = 0.1, num_predict: int = 4096,
                  connect_timeout: float = 10.0, read_timeout: float = 180.0,
                  total_timeout: Optional[float] = None,
+                 headers: Optional[Mapping[str, str]] = None,
+                 queue_timeout: float = 0.0,
                  clock: Callable[[], float] = time.monotonic):
         url = urlsplit(native_host(base_url))
         if url.scheme not in ("http", "https") or not url.hostname:
@@ -149,8 +169,20 @@ class OllamaChatClient:
         self.num_predict = int(num_predict)
         self.connect_timeout = float(connect_timeout)
         self.read_timeout = float(read_timeout)
-        self.total_timeout = float(total_timeout or 2 * read_timeout)
+        # extra wait allowed before the response headers (gateway queue)
+        self.queue_timeout = max(0.0, float(queue_timeout or 0))
+        self.total_timeout = float(total_timeout or 2 * read_timeout + self.queue_timeout)
+        # credentials for the gateway; kept out of repr and never logged
+        self._headers = dict(headers or {})
         self._clock = clock
+
+    @property
+    def via_gateway(self) -> bool:
+        return bool(self._headers)
+
+    def __repr__(self) -> str:
+        return (f"OllamaChatClient(model={self.model!r}, "
+                f"gateway={self.via_gateway})")
 
     # ── transport ───────────────────────────────────────────────────────────
     def _open_socket(self, watch: Optional["_Watch"], timeout: float) -> socket.socket:
@@ -199,15 +231,22 @@ class OllamaChatClient:
                  connect_timeout: float, read_timeout: float,
                  watch: Optional["_Watch"] = None):
         sock = self._open_socket(watch, connect_timeout)
-        sock.settimeout(read_timeout)           # per-recv read timeout
+        # Until the headers arrive the call may wait in the gateway queue.
+        sock.settimeout(read_timeout + self.queue_timeout)
         conn = http.client.HTTPConnection(self.hostname, self.port)
         conn.sock = sock                         # never connects by itself
         headers = {"Accept": "application/x-ndjson, application/json",
                    "Connection": "close"}
         if body is not None:
             headers["Content-Type"] = "application/json"
+        headers.update(self._headers)
         conn.request(method, self.prefix + path, body=body, headers=headers)
-        return conn, conn.getresponse()
+        resp = conn.getresponse()
+        try:
+            sock.settimeout(read_timeout)        # per-recv read timeout
+        except OSError:
+            pass
+        return conn, resp
 
     # ── chat ────────────────────────────────────────────────────────────────
     def chat(self, prompt: str, cancel: threading.Event,
@@ -234,10 +273,10 @@ class OllamaChatClient:
                 _, resp = self._request("POST", "/api/chat", body,
                                         self.connect_timeout, self.read_timeout, watch)
                 watch.check()
-                self._check_status(resp.status)
+                self._check_status(resp.status, self.via_gateway)
                 return self._collect(resp, on_token, watch)
             except (Cancelled, EngineTimeout, EngineRejected, EngineUnavailable,
-                    TranslationFailed):
+                    EngineBusy, TranslationFailed):
                 watch.check()
                 raise
             except socket.timeout as e:
@@ -254,10 +293,20 @@ class OllamaChatClient:
                 watch.kill()
 
     @staticmethod
-    def _check_status(status: int) -> None:
+    def _check_status(status: int, gateway: bool = False) -> None:
         if status == 200:
             return
         log.warning("Ollama chat HTTP %s", status)
+        if gateway:
+            if status in (401, 403):
+                raise EngineRejected("Шлюз мовної моделі відхилив доступ сервісу перекладу. "
+                                     "Зверніться до адміністратора.")
+            if status == 409:
+                raise Cancelled()            # the job was cancelled at the gateway
+            if status == 504:
+                raise EngineTimeout()
+        if status == 429 or (gateway and status == 503):
+            raise EngineBusy()
         if status == 404:
             raise EngineRejected("Модель перекладу не знайдена на сервері. "
                                  "Зверніться до адміністратора.")
@@ -288,8 +337,10 @@ class OllamaChatClient:
             if not isinstance(data, dict):
                 continue
             if data.get("error"):
-                log.warning("Ollama stream reported an error")
-                raise EngineRejected()
+                code = data.get("code")
+                log.warning("Ollama stream reported an error (%s)",
+                            code if code in _STREAM_ERRORS else "-")
+                raise _STREAM_ERRORS.get(code, EngineRejected)()
             token = (data.get("message") or {}).get("content") or ""
             if token:
                 parts.append(token)

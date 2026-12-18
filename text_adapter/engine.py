@@ -12,8 +12,11 @@ passed on while the call is still running.  Closing the generator (for
 example when the browser disconnects) or setting ``cancel`` stops the
 worker and closes the connection to Ollama, which stops generation.
 
-Each request to Ollama is made inside ``slot()`` (the shared LLM scheduler
-of the server, later a common gateway), so the GPU limit covers every call.
+Each request to Ollama is made inside ``slot()``: the local LLM scheduler
+of the server, or nothing in gateway mode, where every call waits in the
+shared queue of the Ollama Gateway instead (never in both).  ``heartbeat``
+is called by the consumer when no event came for a while; it may return a
+``queue`` event (position at the gateway) to pass on to the user.
 """
 
 from __future__ import annotations
@@ -29,6 +32,7 @@ from typing import Callable, ContextManager, Iterator, Optional
 from text_adapter import checks, prompts, segments
 from text_adapter.errors import (
     Cancelled,
+    EngineBusy,
     EngineRejected,
     EngineTimeout,
     EngineUnavailable,
@@ -52,12 +56,14 @@ class TranslatorSettings:
     soft_wraps: bool = True       # join lines broken mid-sentence
     repair_identifiers: bool = True
     partial_interval: float = 0.25  # seconds between streamed updates
+    heartbeat_interval: float = 2.0  # seconds without events before heartbeat()
 
 
 @dataclass
 class TextEvent:
-    type: str                      # "progress" | "partial" | "result"
+    type: str                      # "progress" | "partial" | "result" | "queue"
     text: Optional[str] = None
+    ahead: Optional[int] = None    # "queue": calls ahead at the gateway
     done: Optional[int] = None
     total: Optional[int] = None
     warnings: list = field(default_factory=list)
@@ -87,11 +93,13 @@ class TextTranslator:
                  settings: Optional[TranslatorSettings] = None, *,
                  glossary_hint: Optional[Callable[[str, str, str], str]] = None,
                  slot: Optional[Callable[[], ContextManager]] = None,
-                 postprocess: Optional[Callable[[str, str, str], str]] = None):
+                 postprocess: Optional[Callable[[str, str, str], str]] = None,
+                 heartbeat: Optional[Callable[[], Optional[TextEvent]]] = None):
         self.client = client
         self.settings = settings or TranslatorSettings()
         self._hint = glossary_hint or (lambda text, src, tgt: "")
         self._slot = slot or nullcontext
+        self._heartbeat = heartbeat
         if postprocess is None:
             import postprocess as _pp
             postprocess = lambda src, out, tgt: _pp.postprocess(src, out, tgt)  # noqa: E731
@@ -114,6 +122,7 @@ class TextTranslator:
             daemon=True,
         )
         worker.start()
+        quiet_since = time.monotonic()
         try:
             while True:
                 try:
@@ -121,7 +130,15 @@ class TextTranslator:
                 except queue.Empty:
                     if stop.is_set() and not worker.is_alive():
                         raise Cancelled()
+                    if (self._heartbeat is not None and not stop.is_set()
+                            and time.monotonic() - quiet_since
+                            >= self.settings.heartbeat_interval):
+                        quiet_since = time.monotonic()
+                        beat = self._heartbeat()
+                        if beat is not None:
+                            yield beat
                     continue
+                quiet_since = time.monotonic()
                 if item is _DONE:
                     return
                 if isinstance(item, BaseException):
@@ -243,7 +260,7 @@ class _Ctx:
                 self.stats["tokens_in"] += reply.prompt_tokens
                 self.stats["tokens_out"] += reply.output_tokens
                 return reply
-            except EngineRejected:
+            except (EngineRejected, EngineBusy):
                 raise
             except (EngineUnavailable, EngineTimeout, TranslationFailed) as e:
                 last = e
