@@ -1,0 +1,5 @@
+# Ollama Gateway runtime (pinned; versions tested in this repo's CI run)
+fastapi==0.168.3
+starlette==1.7.0
+uvicorn[standard]==0.54.0
+httpx==0.29.0

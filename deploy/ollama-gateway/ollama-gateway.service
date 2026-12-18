@@ -1,0 +1,34 @@
+# Native install (no Docker) on the GPU host, next to Ollama:
+#   useradd --system --no-create-home --shell /usr/sbin/nologin ollama-gw
+#   python3 -m venv /opt/ollama-gateway/.venv
+#   /opt/ollama-gateway/.venv/bin/pip install -r /opt/interpres-atom/ollama_gateway/requirements.txt
+#   install -m 600 -o root gateway.env /etc/ollama-gateway.env
+#   cp ollama-gateway.service /etc/systemd/system/ && systemctl enable --now ollama-gateway
+[Unit]
+Description=Interpres-Atom Ollama Gateway (shared GPU queue)
+After=network-online.target ollama.service
+Wants=network-online.target
+
+[Service]
+User=ollama-gw
+Group=ollama-gw
+WorkingDirectory=/opt/interpres-atom
+EnvironmentFile=/etc/ollama-gateway.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/ollama-gateway/.venv/bin/python -m ollama_gateway
+Restart=on-failure
+RestartSec=3
+# hardening: no writes anywhere, private /tmp, no new privileges
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=false
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryMax=256M
+MemorySwapMax=0
+
+[Install]
+WantedBy=multi-user.target

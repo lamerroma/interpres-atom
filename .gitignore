@@ -15,3 +15,4 @@ bench-results/
 translator_config.json
 glossary_custom.csv
 glossary_custom.csv.tmp
+deploy/ollama-gateway/gateway.env

@@ -1,0 +1,3 @@
+*
+!ollama_gateway/
+ollama_gateway/__pycache__
