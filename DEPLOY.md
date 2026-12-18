@@ -57,7 +57,10 @@ systemctl restart interpres-atom
 | `INTERPRES_HOST` / `INTERPRES_PORT` | `0.0.0.0` / `7860` | Адреса і порт вебсервера |
 | `INTERPRES_ADMIN_PASSWORD` | — | Пароль адмін-панелі (замість хешу в конфігу) |
 | `INTERPRES_CONFIG_FILE` | `translator_config.json` | Шлях до конфігу |
-| `INTERPRES_STATS_DB` | `stats.db` | База технічної статистики (без вмісту й імен файлів) |
+| `INTERPRES_STATS_DB` | `stats.db` | База технічної статистики (без вмісту й імен файлів). Можна винести в окремий каталог із правом запису (каталог створюється, SQLite пише журнал поруч), тоді каталог коду лишається read-only |
+| `INTERPRES_GATEWAY_URL` | — | Текстовий переклад через Ollama Gateway (`docs/v2/adapters/TEXT.md`, розділ 8) |
+| `INTERPRES_GATEWAY_TOKEN` / `INTERPRES_GATEWAY_TOKEN_FILE` | — | Токен модуля для шлюзу (краще файл, `chmod 600`); не зберігати в конфігу чи Git |
+| `INTERPRES_GATEWAY_QUEUE_TIMEOUT` | `900` | Скільки секунд виклик може чекати в черзі шлюзу |
 | `INTERPRES_RESULT_TTL` | `900` | Скільки секунд результат перекладу живе в RAM |
 | `INTERPRES_LLM_SLOTS` | `1` | Одночасних запитів до моделі (GPU) |
 | `INTERPRES_MAX_JOBS_PER_USER` | `3` | Активних перекладів на один браузер |

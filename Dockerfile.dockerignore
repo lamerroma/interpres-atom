@@ -1,0 +1,11 @@
+*
+!requirements.txt
+!*.py
+!text_adapter/
+!ollama_gateway/
+!glossaries/
+!static/
+!translator_config.example.json
+!LICENSE
+!NOTICE
+**/__pycache__
