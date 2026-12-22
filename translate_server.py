@@ -5,7 +5,6 @@ import json
 import os
 import sqlite3
 import logging
-import traceback
 import datetime
 import uuid
 import threading
@@ -66,11 +65,14 @@ from admin_auth import (
 )
 from announcement import AnnouncementStore, AnnouncementUpdate
 from session_store import (
-    OWNER_COOKIE, ActiveJobs, Job, JobLimitError, ResultStore,
+    OWNER_COOKIE, ActiveJobs, Job, JobLimitError, ResultQuotaError, ResultStore,
     new_owner_token, valid_owner_token,
 )
 import glossary as glossary_mod
 import postprocess
+import request_limits
+import error_codes
+from html_sanitize import PREVIEW_CSP, sanitize_html
 from llm_scheduler import KIND_FILE, KIND_TEXT, LLMScheduler, SchedulerStopped
 import text_adapter
 
@@ -241,7 +243,16 @@ def _glossary_hint(text: str, lang_from: str, lang_to: str) -> str:
 
 
 class TranslationError(RuntimeError):
-    """Raised when the translation backend cannot produce a valid result."""
+    """Raised when the translation backend cannot produce a valid result.
+
+    The message is built only from fixed text and numbers (never from
+    document content or third-party exception text); ``code`` is one of
+    ``error_codes.MESSAGES``.
+    """
+
+    def __init__(self, message: str, code: str = "translation_failed"):
+        super().__init__(message)
+        self.code = error_codes.safe_code(code)
 
 
 def _retry_count() -> int:
@@ -383,20 +394,13 @@ def _rotate_stats(conn):
     """, (overflow,))
 
 
-_STAT_ERROR_MAX = 300
-
-
-def _sanitize_stat_error(error, filename: str | None) -> str | None:
-    """Keep only a short error text with no trace of the document name."""
+def _sanitize_stat_error(error, filename: str | None = None) -> str | None:
+    """Reduce an error to an allowlisted code: free text is never stored."""
     if not error:
         return None
-    text = str(error)
-    if filename:
-        base = filename.rsplit(".", 1)[0]
-        for name in sorted({filename, base}, key=len, reverse=True):
-            if name:
-                text = text.replace(name, "<file>")
-    return text[:_STAT_ERROR_MAX]
+    if isinstance(error, BaseException):
+        return error_codes.code_for_exception(error)
+    return error_codes.safe_code(error)
 
 
 def log_stat(**kwargs):
@@ -419,7 +423,7 @@ def log_stat(**kwargs):
             _rotate_stats(conn)
             conn.commit()
     except Exception as e:
-        log.error(f"log_stat failed: {e}")
+        log.error("log_stat failed: %s", error_codes.describe(e))
 
 
 def get_recent_stats(limit=100):
@@ -596,9 +600,103 @@ _active = ActiveJobs(
     max_per_owner=_env_int("INTERPRES_MAX_JOBS_PER_USER", 3),
     max_total=_env_int("INTERPRES_MAX_JOBS", 50),
 )
-# All requests to the LLM server, from every user and job, go through this
-# scheduler; one slot = one request on the GPU at a time.
-_llm = LLMScheduler(slots=_env_int("INTERPRES_LLM_SLOTS", 1, minimum=1))
+# ── Ollama Gateway for the text adapter (Issue #8, docs/v2/adapters/TEXT.md) ─
+# With INTERPRES_GATEWAY_URL set, text translations call Ollama only through
+# the gateway (Bearer token, owner = HMAC of the session, job = request id)
+# and wait in its shared queue; the local LLMScheduler is not used for them,
+# so no slot is held while waiting at the gateway.  Documents keep using
+# ``base_url`` and the local scheduler until their modules move over.
+# (Superseded for the v1 engines too: see _llm_post below.)
+# The token comes from INTERPRES_GATEWAY_TOKEN or INTERPRES_GATEWAY_TOKEN_FILE
+# (Docker secret) only: never from translator_config.json, never logged.
+# Without a valid token the text adapter refuses to run instead of falling
+# back to Ollama directly.
+def _gateway_secret() -> str:
+    token = os.environ.get("INTERPRES_GATEWAY_TOKEN", "")
+    path = os.environ.get("INTERPRES_GATEWAY_TOKEN_FILE", "")
+    if not token and path:
+        try:
+            with open(path, encoding="utf-8") as fh:
+                token = fh.read().strip()
+        except OSError:
+            log.error("Cannot read INTERPRES_GATEWAY_TOKEN_FILE")
+    return token
+
+
+def _load_gateway() -> tuple["text_adapter.GatewayLink | None", bool]:
+    """(link, configured): configured without a link = misconfiguration."""
+    url = os.environ.get("INTERPRES_GATEWAY_URL", "").strip()
+    if not url:
+        return None, False
+    try:
+        link = text_adapter.GatewayLink(
+            url, _gateway_secret(),
+            queue_timeout=float(os.environ.get("INTERPRES_GATEWAY_QUEUE_TIMEOUT", "900")))
+    except ValueError as e:
+        # the message names the setting, never the token
+        log.error(f"Ollama Gateway disabled for text translation: {e}")
+        return None, True
+    log.info(f"Text translation uses the Ollama Gateway at {link.base_url}")
+    return link, True
+
+
+_GATEWAY, _GATEWAY_CONFIGURED = _load_gateway()
+
+
+# All requests to the LLM server, from every user and job, go through one
+# queue.  Without the gateway that is this local scheduler (one slot = one
+# request on the GPU at a time).  With INTERPRES_GATEWAY_URL the gateway's
+# queue is the only one: every engine, also the v1 ones, sends its model
+# calls there (_llm_post), and the local scheduler grants at once so that no
+# job holds a local slot or ticket while it waits at the gateway.
+_LOCAL_LLM_QUEUE = not _GATEWAY_CONFIGURED
+_llm = LLMScheduler(slots=_env_int("INTERPRES_LLM_SLOTS", 1, minimum=1)
+                    if _LOCAL_LLM_QUEUE else 1_000_000)
+
+_GATEWAY_HTTP = req_lib.Session()
+_GATEWAY_HTTP.trust_env = False      # the token never goes through an env proxy
+
+
+def _llm_post(path: str, job, *, payload: dict, stream: bool = False,
+              openai: bool = False):
+    """POST to the model server for a v1 engine.
+
+    ``path`` is the native Ollama path (``/api/chat``) or, with ``openai``,
+    the OpenAI-compatible one (``/chat/completions`` under ``/v1``).  With the
+    gateway the call carries ``<token>:<owner>:<job>:<kind>`` of ``job`` (the
+    request's stop event) and waits in the gateway queue; a misconfigured
+    gateway fails closed instead of calling Ollama directly."""
+    if _GATEWAY_CONFIGURED:
+        if _GATEWAY is None:
+            raise req_lib.exceptions.ConnectionError("gateway not configured")
+        url = _GATEWAY.base_url + ("/v1" + path if openai else path)
+        headers = _GATEWAY.credentials(
+            getattr(job, "owner", None), getattr(job, "request_id", None) or "v1",
+            getattr(job, "kind", KIND_TEXT))
+        headers["Content-Type"] = "application/json"
+        timeout = (10, float(CFG["llm_timeout"]) + _GATEWAY.queue_timeout)
+        return _GATEWAY_HTTP.post(url, json=payload, headers=headers, timeout=timeout,
+                                  stream=stream, allow_redirects=False)
+    if openai:
+        return req_lib.post(f"{CFG['base_url']}{path}",
+                            headers={"Authorization": "Bearer dummy",
+                                     "Content-Type": "application/json"},
+                            json=payload, timeout=CFG["llm_timeout"], stream=stream)
+    extra = {"stream": True} if stream else {}       # same call shape as before
+    return req_lib.post(f"{_ollama_native_host()}{path}", json=payload,
+                        timeout=CFG["llm_timeout"], **extra)
+
+
+def _llm_get_tags(timeout: float, path: str = "/api/tags"):
+    """GET an info endpoint of the model server (``/api/tags``, ``/api/ps``),
+    through the gateway if configured."""
+    if _GATEWAY_CONFIGURED:
+        if _GATEWAY is None:
+            raise req_lib.exceptions.ConnectionError("gateway not configured")
+        return _GATEWAY_HTTP.get(_GATEWAY.base_url + path, timeout=timeout,
+                                 headers=_GATEWAY.credentials(None, "health"),
+                                 allow_redirects=False)
+    return req_lib.get(f"{_ollama_native_host()}{path}", timeout=timeout)
 
 
 def _llm_bound(on_stop):
@@ -649,7 +747,15 @@ def _start_job(request: Request, kind: str):
         return None, None, StreamingResponse(
             reject(), media_type="text/event-stream", status_code=429)
     return request_id, job, None
-_results = ResultStore(ttl_seconds=RESULT_TTL)
+_MIB = 1024 * 1024
+# RAM quotas for finished results (file + preview), see session_store.
+RESULT_MAX_MB = _env_int("INTERPRES_RESULT_MAX_MB", 1024, 1)
+RESULT_MAX_MB_PER_USER = _env_int("INTERPRES_RESULT_MAX_MB_PER_USER", 200, 1)
+RESULT_MAX_PER_USER = _env_int("INTERPRES_RESULT_MAX_PER_USER", 10, 1)
+_results = ResultStore(ttl_seconds=RESULT_TTL,
+                       max_total_bytes=RESULT_MAX_MB * _MIB,
+                       max_owner_bytes=RESULT_MAX_MB_PER_USER * _MIB,
+                       max_owner_items=RESULT_MAX_PER_USER)
 
 
 _STATS_PURGE_EVERY = 3600
@@ -757,9 +863,8 @@ def _ollama_gpu_status() -> dict:
     Ollama does not report utilisation, temperature or power, so those stay
     None. Used when nvidia-smi is not available on this host.
     """
-    host = _ollama_native_host()
     try:
-        resp = req_lib.get(f"{host}/api/ps", timeout=3)
+        resp = _llm_get_tags(timeout=3, path="/api/ps")
         resp.raise_for_status()
         loaded = resp.json().get("models", []) or []
     except Exception as exc:
@@ -911,12 +1016,10 @@ def split_chunks(text: str) -> list[str]:
 
 @_llm_bound(on_stop=lambda *a, **k: None)
 def call_llm(messages: list, stop_event: threading.Event) -> str | None:
-    resp = req_lib.post(
-        f"{CFG['base_url']}/chat/completions",
-        headers={"Authorization": "Bearer dummy", "Content-Type": "application/json"},
-        json={"model": CFG["model"], "stream": True, "max_tokens": CFG["max_tokens"], "messages": messages},
-        timeout=CFG["llm_timeout"],
-        stream=True,
+    resp = _llm_post(
+        "/chat/completions", stop_event, openai=True, stream=True,
+        payload={"model": CFG["model"], "stream": True, "max_tokens": CFG["max_tokens"],
+                 "messages": messages},
     )
     collected = []
     for raw_line in resp.iter_lines():
@@ -982,42 +1085,49 @@ def _translate_unit(text: str, lang_from: str, lang_to: str,
     content = (_glossary_hint(text, lang_from, target)
                + f"Translate to {target}:\n\n{text}")
     last_error = "невідома помилка"
+    last_code = "translation_failed"
     attempts = _retry_count()
     for attempt in range(attempts):
         if stop_event.is_set():
             return None
         try:
-            resp = req_lib.post(
-                f"{_ollama_native_host()}/api/chat",
-                json={
+            resp = _llm_post(
+                "/api/chat", stop_event, stream=False,
+                payload={
                     "model": CFG["model"],
                     "messages": [{"role": "user", "content": content}],
                     "stream": False,
                     "options": _ollama_options(),
                 },
-                timeout=CFG["llm_timeout"],
             )
             if stop_event.is_set():
                 return None
             if resp.status_code != 200:
                 last_error = f"Ollama повернула HTTP {resp.status_code}"
-                log.warning(f"{last_error} (attempt {attempt + 1}/{attempts}): {resp.text[:200]}")
+                last_code = "llm_http_error"
+                log.warning(f"{last_error} (attempt {attempt + 1}/{attempts})")
                 continue
             data = resp.json()
             translated = (data.get("message", {}).get("content") or "").strip()
             if not translated:
                 last_error = "Ollama повернула порожню відповідь"
+                last_code = "llm_empty"
                 log.warning(f"{last_error} (attempt {attempt + 1}/{attempts})")
                 continue
             return postprocess.postprocess(text, translated, target)
         except req_lib.exceptions.Timeout:
             last_error = f"тайм-аут Ollama після {CFG['llm_timeout']} с"
+            last_code = "llm_timeout"
             log.warning(f"{last_error} (attempt {attempt + 1}/{attempts})")
         except Exception as e:
-            last_error = f"помилка з'єднання з Ollama: {e}"
-            log.warning(f"_translate_unit {last_error} (attempt {attempt + 1}/{attempts})")
+            last_error = "помилка з'єднання з Ollama"
+            last_code = error_codes.code_for_exception(e)
+            if last_code == "internal_error":
+                last_code = "llm_unreachable"
+            log.warning(f"_translate_unit {last_error}: {error_codes.describe(e)} "
+                        f"(attempt {attempt + 1}/{attempts})")
 
-    raise TranslationError(f"Переклад не виконано: {last_error}")
+    raise TranslationError(f"Переклад не виконано: {last_error}", last_code)
 
 
 def _parse_html_to_parts(html: str):
@@ -1088,24 +1198,24 @@ def _translate_unit_streaming(text: str, lang_from: str, lang_to: str,
                + f"Translate to {target}:\n\n{text}")
 
     last_error = "невідома помилка"
+    last_code = "translation_failed"
     attempts = _retry_count()
     for attempt in range(attempts):
         emitted = False
         done_received = False
         try:
-            resp = req_lib.post(
-                f"{_ollama_native_host()}/api/chat",
-                json={
+            resp = _llm_post(
+                "/api/chat", stop_event, stream=True,
+                payload={
                     "model": CFG["model"],
                     "messages": [{"role": "user", "content": content}],
                     "stream": True,
                     "options": _ollama_options(),
                 },
-                timeout=CFG["llm_timeout"],
-                stream=True,
             )
             if resp.status_code != 200:
                 last_error = f"Ollama повернула HTTP {resp.status_code}"
+                last_code = "llm_http_error"
                 log.warning(f"{last_error} (attempt {attempt + 1}/{attempts})")
                 continue
 
@@ -1129,21 +1239,28 @@ def _translate_unit_streaming(text: str, lang_from: str, lang_to: str,
             if emitted and done_received:
                 return
             if emitted:
-                raise TranslationError("Потік перекладу обірвався до завершення")
+                raise TranslationError("Потік перекладу обірвався до завершення",
+                                       "llm_interrupted")
             last_error = "Ollama повернула порожню потокову відповідь"
+            last_code = "llm_empty"
         except req_lib.exceptions.Timeout:
             last_error = f"тайм-аут Ollama після {CFG['llm_timeout']} с"
+            last_code = "llm_timeout"
             if emitted:
-                raise TranslationError(f"Потік перекладу перервано: {last_error}")
+                raise TranslationError(f"Потік перекладу перервано: {last_error}",
+                                       "llm_interrupted")
         except TranslationError:
             raise
         except Exception as e:
-            last_error = f"помилка з'єднання з Ollama: {e}"
+            last_error = "помилка з'єднання з Ollama"
+            last_code = "llm_unreachable"
+            log.warning(f"_translate_unit_streaming: {error_codes.describe(e)}")
             if emitted:
-                raise TranslationError(f"Потік перекладу перервано: {last_error}")
+                raise TranslationError(f"Потік перекладу перервано: {last_error}",
+                                       "llm_interrupted")
         log.warning(f"_translate_unit_streaming {last_error} (attempt {attempt + 1}/{attempts})")
 
-    raise TranslationError(f"Переклад не виконано: {last_error}")
+    raise TranslationError(f"Переклад не виконано: {last_error}", last_code)
 
 
 # ── DOCX translation — see docx_translate.py ─────────────────────────────────
@@ -1189,15 +1306,14 @@ def _translate_json_segments(batch: dict, lang_to: str,
         if stop_event.is_set():
             return batch
         try:
-            resp = req_lib.post(
-                f"{_ollama_native_host()}/api/chat",
-                json={
+            resp = _llm_post(
+                "/api/chat", stop_event, stream=False,
+                payload={
                     "model": CFG["model"],
                     "messages": [{"role": "user", "content": prompt}],
                     "stream": False,
                     "options": _ollama_options(),
                 },
-                timeout=CFG["llm_timeout"],
             )
             if stop_event.is_set():
                 return batch
@@ -1238,7 +1354,7 @@ def _translate_json_segments(batch: dict, lang_to: str,
                        if k not in result or not isinstance(result[k], str) or not result[k].strip()]
             if missing:
                 log.warning(
-                    f"_translate_json_segments missing/empty keys {missing} "
+                    f"_translate_json_segments {len(missing)} missing/empty keys "
                     f"(attempt {attempt + 1})"
                 )
                 continue
@@ -1247,11 +1363,13 @@ def _translate_json_segments(batch: dict, lang_to: str,
                     for k, v in result.items()}
 
         except Exception as e:
-            log.warning(f"_translate_json_segments attempt {attempt+1} failed: {e}")
+            log.warning(f"_translate_json_segments attempt {attempt+1} failed: "
+                        f"{error_codes.describe(e)}")
 
     raise TranslationError(
         f"Переклад документа не виконано: модель не повернула коректний JSON "
-        f"після {max_retries} спроб"
+        f"після {max_retries} спроб",
+        "llm_invalid_json",
     )
 
 
@@ -1330,6 +1448,17 @@ def _advance_file_progress(stop_event, count=1):
         stop_event.advance_progress(count)
 
 
+def _translation_error_text(exc: BaseException) -> str:
+    """User-facing text for a failed translation step.
+
+    TranslationError messages are built from fixed text and numbers only, so
+    they may be shown; any other exception is reduced to its code's message.
+    """
+    if isinstance(exc, TranslationError):
+        return str(exc)
+    return error_codes.message(error_codes.code_for_exception(exc))
+
+
 def translate_docx_bytes(content, base_name, lang_from, lang_to, stop_event):
     """Generator. Yields ('log'|'progress'|'error'|'stopped'|'done', ...)."""
     try:
@@ -1337,7 +1466,8 @@ def translate_docx_bytes(content, base_name, lang_from, lang_to, stop_event):
         import docx as _docx_lib
         import io as _io
     except ImportError as e:
-        yield ("error", f"Не вдалось імпортувати модуль перекладу DOCX: {e}")
+        log.error("DOCX module import failed: %s", error_codes.describe(e))
+        yield ("error", "missing_dependency")
         return
 
     # Quick pre-check: open doc to count segments for size validation
@@ -1345,7 +1475,8 @@ def translate_docx_bytes(content, base_name, lang_from, lang_to, stop_event):
         doc_check = _docx_lib.Document(_io.BytesIO(content))
         _, originals = _collect_all_segments(doc_check)
     except Exception as e:
-        yield ("error", f"Не вдалось відкрити DOCX: {e}")
+        log.warning("DOCX open failed: %s", error_codes.describe(e))
+        yield ("error", "file_unreadable")
         return
 
     total_chars = sum(len(t) for t in originals)
@@ -1353,12 +1484,12 @@ def translate_docx_bytes(content, base_name, lang_from, lang_to, stop_event):
     yield ("log", f"DOCX: {total_segs} сегментів, {total_chars} символів")
 
     if total_segs == 0:
-        yield ("error", "У файлі не знайдено тексту для перекладу")
+        yield ("error", "no_text")
         return
 
     max_chars = CFG.get("max_chars", 30000)
     if total_chars > max_chars:
-        yield ("error",
+        yield ("error", "file_too_large",
                f"Файл занадто великий: {total_chars} символів "
                f"(максимум {max_chars})")
         return
@@ -1395,7 +1526,8 @@ def translate_docx_bytes(content, base_name, lang_from, lang_to, stop_event):
         if stop_event.is_set():
             yield ("stopped",)
         else:
-            yield ("error", f"Помилка перекладу DOCX: {e}")
+            log.warning("DOCX translation failed: %s", error_codes.describe(e))
+            yield ("error", error_codes.code_for_exception(e), _translation_error_text(e))
         return
 
     if stop_event.is_set():
@@ -1449,19 +1581,20 @@ def translate_pdf_bytes(content, base_name, lang_from, lang_to, stop_event):
     try:
         import fitz
     except ImportError:
-        yield ("error", "Бібліотека PyMuPDF не встановлена")
+        yield ("error", "missing_dependency")
         return
 
     try:
         doc = fitz.open(stream=content, filetype="pdf")
     except Exception as e:
-        yield ("error", f"Не вдалось відкрити PDF: {e}")
+        log.warning("PDF open failed: %s", error_codes.describe(e))
+        yield ("error", "file_unreadable")
         return
 
     font_kwargs = _pdf_font_kwargs()
     if font_kwargs is None:
-        yield ("error", "Не знайдено шрифт з кирилицею для PDF: встановіть пакет "
-                        "pymupdf-fonts (pip) або fonts-dejavu-core (apt)")
+        log.error("No Cyrillic PDF font: install pymupdf-fonts (pip) or fonts-dejavu-core (apt)")
+        yield ("error", "missing_font")
         return
 
     total_pages = len(doc)
@@ -1470,7 +1603,7 @@ def translate_pdf_bytes(content, base_name, lang_from, lang_to, stop_event):
     max_pages = CFG.get("max_pdf_pages", 10)
     if total_pages > max_pages:
         doc.close()
-        yield ("error",
+        yield ("error", "pdf_too_many_pages",
                f"PDF занадто великий: {total_pages} сторінок "
                f"(максимум {max_pages})")
         return
@@ -1523,7 +1656,8 @@ def translate_pdf_bytes(content, base_name, lang_from, lang_to, stop_event):
                 translated = _translate_unit(text, lang_from, lang_to, stop_event)
             except Exception as e:
                 doc.close()
-                yield ("error", f"Помилка перекладу: {e}")
+                log.warning("PDF translation failed: %s", error_codes.describe(e))
+                yield ("error", error_codes.code_for_exception(e), _translation_error_text(e))
                 return
 
             if translated is None:
@@ -1573,18 +1707,19 @@ def translate_txt_bytes(content, base_name, lang_from, lang_to, stop_event):
     try:
         text = content.decode("utf-8", errors="replace")
     except Exception as e:
-        yield ("error", f"Не вдалось прочитати файл: {e}")
+        log.warning("TXT decode failed: %s", error_codes.describe(e))
+        yield ("error", "file_unreadable")
         return
 
     max_chars = CFG.get("max_chars", 30000)
     if len(text) > max_chars:
-        yield ("error",
+        yield ("error", "file_too_large",
                f"Файл занадто великий: {len(text)} символів "
                f"(максимум {max_chars})")
         return
 
     if not text.strip():
-        yield ("error", "Файл порожній")
+        yield ("error", "empty_file")
         return
 
     paragraphs = text.replace("\r\n", "\n").split("\n\n")
@@ -1607,7 +1742,8 @@ def translate_txt_bytes(content, base_name, lang_from, lang_to, stop_event):
         try:
             result = _translate_unit(para, lang_from, lang_to, stop_event)
         except Exception as e:
-            yield ("error", str(e))
+            log.warning("TXT translation failed: %s", error_codes.describe(e))
+            yield ("error", error_codes.code_for_exception(e), _translation_error_text(e))
             return
 
         if result is None:
@@ -1631,14 +1767,16 @@ def translate_pptx_bytes(content, base_name, lang_from, lang_to, stop_event):
         from pptx_translate import translate_pptx, _collect_all_segments as _pptx_segments
         from pptx import Presentation as _Prs
     except ImportError as e:
-        yield ("error", f"Не вдалось імпортувати модуль перекладу PPTX: {e}")
+        log.error("PPTX module import failed: %s", error_codes.describe(e))
+        yield ("error", "missing_dependency")
         return
 
     try:
         prs_check = _Prs(io.BytesIO(content))
         _, originals = _pptx_segments(prs_check)
     except Exception as e:
-        yield ("error", f"Не вдалось відкрити PPTX: {e}")
+        log.warning("PPTX open failed: %s", error_codes.describe(e))
+        yield ("error", "file_unreadable")
         return
 
     total_chars = sum(len(t) for t in originals)
@@ -1646,12 +1784,12 @@ def translate_pptx_bytes(content, base_name, lang_from, lang_to, stop_event):
     yield ("log", f"PPTX: {total_segs} сегментів, {total_chars} символів")
 
     if total_segs == 0:
-        yield ("error", "У файлі не знайдено тексту для перекладу")
+        yield ("error", "no_text")
         return
 
     max_chars = CFG.get("max_chars", 30000)
     if total_chars > max_chars:
-        yield ("error",
+        yield ("error", "file_too_large",
                f"Файл занадто великий: {total_chars} символів "
                f"(максимум {max_chars})")
         return
@@ -1687,7 +1825,8 @@ def translate_pptx_bytes(content, base_name, lang_from, lang_to, stop_event):
         if stop_event.is_set():
             yield ("stopped",)
         else:
-            yield ("error", f"Помилка перекладу PPTX: {e}")
+            log.warning("PPTX translation failed: %s", error_codes.describe(e))
+            yield ("error", error_codes.code_for_exception(e), _translation_error_text(e))
         return
 
     if stop_event.is_set():
@@ -1708,14 +1847,16 @@ def translate_xlsx_bytes(content, base_name, lang_from, lang_to, stop_event):
         from xlsx_translate import translate_xlsx, _collect_texts as _xlsx_texts
         import zipfile as _zf
     except ImportError as e:
-        yield ("error", f"Не вдалось імпортувати модуль перекладу XLSX: {e}")
+        log.error("XLSX module import failed: %s", error_codes.describe(e))
+        yield ("error", "missing_dependency")
         return
 
     try:
         with _zf.ZipFile(io.BytesIO(content), 'r') as zf:
             originals = _xlsx_texts(zf)
     except Exception as e:
-        yield ("error", f"Не вдалось відкрити XLSX: {e}")
+        log.warning("XLSX open failed: %s", error_codes.describe(e))
+        yield ("error", "file_unreadable")
         return
 
     total_chars = sum(len(t) for t in originals)
@@ -1723,12 +1864,12 @@ def translate_xlsx_bytes(content, base_name, lang_from, lang_to, stop_event):
     yield ("log", f"XLSX: {total_segs} рядків, {total_chars} символів")
 
     if total_segs == 0:
-        yield ("error", "У файлі не знайдено тексту для перекладу")
+        yield ("error", "no_text")
         return
 
     max_chars = CFG.get("max_chars", 30000)
     if total_chars > max_chars:
-        yield ("error",
+        yield ("error", "file_too_large",
                f"Файл занадто великий: {total_chars} символів "
                f"(максимум {max_chars})")
         return
@@ -1764,7 +1905,8 @@ def translate_xlsx_bytes(content, base_name, lang_from, lang_to, stop_event):
         if stop_event.is_set():
             yield ("stopped",)
         else:
-            yield ("error", f"Помилка перекладу XLSX: {e}")
+            log.warning("XLSX translation failed: %s", error_codes.describe(e))
+            yield ("error", error_codes.code_for_exception(e), _translation_error_text(e))
         return
 
     if stop_event.is_set():
@@ -2336,7 +2478,7 @@ USER_HTML = r"""<!DOCTYPE html>
     <button id="btn-preview-pdf" onclick="savePdf()">&#128438; Зберегти PDF</button>
     <button id="btn-preview-close" onclick="closePreview()">&#10005; Закрити</button>
   </div>
-  <iframe id="preview-iframe" sandbox="allow-same-origin allow-scripts allow-modals"></iframe>
+  <iframe id="preview-iframe" sandbox="allow-same-origin allow-modals" referrerpolicy="no-referrer"></iframe>
 </div>
 
 <script>
@@ -4147,7 +4289,7 @@ def admin_status():
     models = []
     error = None
     try:
-        resp = req_lib.get(f"{_ollama_native_host()}/api/tags", timeout=5)
+        resp = _llm_get_tags(timeout=5)
         if resp.status_code == 200:
             models = [m.get("name", "") for m in resp.json().get("models", [])]
             ollama_ok = True
@@ -4290,7 +4432,7 @@ def health(deep: bool = False):
     if not deep:
         return JSONResponse(body, headers={"Cache-Control": "no-store"})
     try:
-        resp = req_lib.get(f"{_ollama_native_host()}/api/tags", timeout=3)
+        resp = _llm_get_tags(timeout=3)
         llm_ok = resp.status_code == 200
     except Exception:
         llm_ok = False
@@ -4310,7 +4452,7 @@ def get_languages():
 @app.get("/models")
 def get_models():
     try:
-        resp = req_lib.get(f"{_ollama_native_host()}/api/tags", timeout=5)
+        resp = _llm_get_tags(timeout=5)
         if resp.status_code == 200:
             data = resp.json()
             models = [m["name"] for m in data.get("models", [])]
@@ -4388,7 +4530,8 @@ def stop_translation(request_id: str, request: Request):
         return JSONResponse({"error": "not found"}, status_code=404)
     if getattr(job, "engine", None) == "docutranslate":
         _gateway_cancel(request_id, _DOC_GATEWAY)
-    elif _GATEWAY is not None and job.kind == KIND_TEXT:
+    elif _GATEWAY is not None:
+        # text and v1 document jobs: drop their queued/running gateway calls
         _gateway_cancel(request_id)
     return JSONResponse({"ok": True})
 
@@ -4405,46 +4548,6 @@ def _text_engine() -> str:
     return "legacy" if value == "legacy" else "v2"
 
 
-# ── Ollama Gateway for the text adapter (Issue #8, docs/v2/adapters/TEXT.md) ─
-# With INTERPRES_GATEWAY_URL set, text translations call Ollama only through
-# the gateway (Bearer token, owner = HMAC of the session, job = request id)
-# and wait in its shared queue; the local LLMScheduler is not used for them,
-# so no slot is held while waiting at the gateway.  Documents keep using
-# ``base_url`` and the local scheduler until their modules move over.
-# The token comes from INTERPRES_GATEWAY_TOKEN or INTERPRES_GATEWAY_TOKEN_FILE
-# (Docker secret) only: never from translator_config.json, never logged.
-# Without a valid token the text adapter refuses to run instead of falling
-# back to Ollama directly.
-def _gateway_secret() -> str:
-    token = os.environ.get("INTERPRES_GATEWAY_TOKEN", "")
-    path = os.environ.get("INTERPRES_GATEWAY_TOKEN_FILE", "")
-    if not token and path:
-        try:
-            with open(path, encoding="utf-8") as fh:
-                token = fh.read().strip()
-        except OSError:
-            log.error("Cannot read INTERPRES_GATEWAY_TOKEN_FILE")
-    return token
-
-
-def _load_gateway() -> tuple["text_adapter.GatewayLink | None", bool]:
-    """(link, configured): configured without a link = misconfiguration."""
-    url = os.environ.get("INTERPRES_GATEWAY_URL", "").strip()
-    if not url:
-        return None, False
-    try:
-        link = text_adapter.GatewayLink(
-            url, _gateway_secret(),
-            queue_timeout=float(os.environ.get("INTERPRES_GATEWAY_QUEUE_TIMEOUT", "900")))
-    except ValueError as e:
-        # the message names the setting, never the token
-        log.error(f"Ollama Gateway disabled for text translation: {e}")
-        return None, True
-    log.info(f"Text translation uses the Ollama Gateway at {link.base_url}")
-    return link, True
-
-
-_GATEWAY, _GATEWAY_CONFIGURED = _load_gateway()
 _GATEWAY_STATES = {"waiting": "waiting", "running": "running", "stopping": "running"}
 
 
@@ -4651,7 +4754,7 @@ def translate(req: TranslateRequest, request: Request):
             # Length check up front
             max_chars = CFG.get("max_chars", 30000)
             if len(req.text) > max_chars:
-                final_error = f"Text too long: {len(req.text)} > {max_chars}"
+                final_error = "text_too_long"
                 msg = (f"Текст занадто довгий: {len(req.text)} символів "
                        f"(максимум {max_chars})")
                 yield log_event(f"[{ts()}] ERROR: {msg}")
@@ -4698,21 +4801,20 @@ def translate(req: TranslateRequest, request: Request):
                 yield f"data: {json.dumps({'type': 'result', 'text': translated})}\n\n"
 
             except TranslationError as e:
-                final_error = str(e)
-                log.warning(f"Translation failed: {e}")
+                final_error = e.code
+                log.warning(f"Translation failed: {e.code}")
                 yield log_event(f"[{ts()}] ERROR: {e}")
                 yield f"data: {json.dumps({'type': 'error', 'text': str(e)})}\n\n"
             except req_lib.exceptions.Timeout:
-                final_error = "Timeout"
+                final_error = "llm_timeout"
                 log.error(f"Translation timeout after {CFG['llm_timeout']}s")
                 yield log_event(f"[{ts()}] ERROR: Timeout after {CFG['llm_timeout']}s")
-                yield f"data: {json.dumps({'type': 'error', 'text': 'Сервер не встиг відповісти. Спробуйте пізніше.'})}\n\n"
+                yield f"data: {json.dumps({'type': 'error', 'text': error_codes.message('llm_timeout')})}\n\n"
             except Exception as e:
-                final_error = str(e)
-                log.error(f"Translation error: {e}\n{traceback.format_exc()}")
-                yield log_event(f"[{ts()}] ERROR: {e}")
-                yield log_event(traceback.format_exc())
-                yield f"data: {json.dumps({'type': 'error', 'text': 'Помилка сервера. Деталі в адмін-логах.'})}\n\n"
+                final_error = error_codes.code_for_exception(e)
+                log.error(f"Translation error {final_error}: {error_codes.describe(e)}")
+                yield log_event(f"[{ts()}] ERROR: {final_error}")
+                yield f"data: {json.dumps({'type': 'error', 'text': error_codes.message(final_error)})}\n\n"
 
             yield f"data: {json.dumps({'type': 'done'})}\n\n"
         finally:
@@ -4760,6 +4862,7 @@ def translate_html(req: TranslateHtmlRequest, request: Request):
 
             max_chars = CFG.get("max_chars", 30000)
             if len(req.html) > max_chars:
+                final_error = "text_too_long"
                 msg = f"Текст занадто довгий: {len(req.html)} символів (максимум {max_chars})"
                 yield f"data: {json.dumps({'type': 'error', 'text': msg})}\n\n"
                 yield f"data: {json.dumps({'type': 'done'})}\n\n"
@@ -4832,16 +4935,16 @@ def translate_html(req: TranslateHtmlRequest, request: Request):
                 yield f"data: {json.dumps({'type': 'result', 'text': translated_md, 'format': 'markdown'})}\n\n"
 
             except TranslationError as e:
-                final_error = str(e)
-                log.warning(f"HTML translation failed: {e}")
+                final_error = e.code
+                log.warning(f"HTML translation failed: {e.code}")
                 yield f"data: {json.dumps({'type': 'error', 'text': str(e)})}\n\n"
             except req_lib.exceptions.Timeout:
-                final_error = "Timeout"
-                yield f"data: {json.dumps({'type': 'error', 'text': 'Сервер не встиг відповісти.'})}\n\n"
+                final_error = "llm_timeout"
+                yield f"data: {json.dumps({'type': 'error', 'text': error_codes.message('llm_timeout')})}\n\n"
             except Exception as e:
-                final_error = str(e)
-                log.error(f"HTML translation error: {e}\n{traceback.format_exc()}")
-                yield f"data: {json.dumps({'type': 'error', 'text': 'Помилка сервера.'})}\n\n"
+                final_error = error_codes.code_for_exception(e)
+                log.error(f"HTML translation error {final_error}: {error_codes.describe(e)}")
+                yield f"data: {json.dumps({'type': 'error', 'text': error_codes.message(final_error)})}\n\n"
 
             yield f"data: {json.dumps({'type': 'done'})}\n\n"
         finally:
@@ -4889,7 +4992,7 @@ async def translate_file_endpoint(
         log_stat(
             ip=client_ip, kind="file", filename=filename, file_ext=ext,
             lang_from=lang_from, lang_to=lang_to, chars=None, pages=None,
-            duration=0, status="error", error=message,
+            duration=0, status="error", error="file_too_large",
         )
 
         def reject_large_upload():
@@ -4903,6 +5006,20 @@ async def translate_file_endpoint(
         )
 
     owner = _owner(request)
+    if _DOC_ADAPTER is None and ext in _DOC_REFUSED:
+        # DocuTranslate was requested but is not usable: fail closed
+        log_stat(ip=client_ip, kind="file", filename=filename, file_ext=ext,
+                 lang_from=lang_from, lang_to=lang_to, chars=None, pages=None,
+                 duration=0, status="error", error="doc_engine_not_configured")
+
+        def refuse_doc_engine():
+            text = ("Переклад документів цього формату тимчасово недоступний: сервіс "
+                    "перекладу документів налаштовано неповністю. Зверніться до адміністратора.")
+            yield f"data: {json.dumps({'type': 'error', 'text': text}, ensure_ascii=False)}\n\n"
+            yield f"data: {json.dumps({'type': 'done'})}\n\n"
+
+        return StreamingResponse(refuse_doc_engine(), media_type="text/event-stream",
+                                 status_code=503)
     if _doc_engine_for(ext) is not None:
         return _translate_file_docutranslate(request, content, filename, ext,
                                              lang_from, lang_to, owner, client_ip)
@@ -4949,9 +5066,10 @@ async def translate_file_endpoint(
                     elif kind == "stats":
                         yield f"data: {json.dumps({'type': 'stats', 'tok_in': event[1], 'tok_out': event[2]})}\n\n"
                     elif kind == "error":
-                        final_error = event[1]
-                        log.warning(f"[{ext} file] {_sanitize_stat_error(event[1], filename)}")
-                        yield f"data: {json.dumps({'type': 'error', 'text': event[1]})}\n\n"
+                        final_error = error_codes.safe_code(event[1])
+                        text = event[2] if len(event) > 2 else error_codes.message(final_error)
+                        log.warning(f"[{ext} file] error {final_error}")
+                        yield f"data: {json.dumps({'type': 'error', 'text': text})}\n\n"
                         return
                     elif kind == "stopped":
                         final_status = "stopped"
@@ -4960,35 +5078,44 @@ async def translate_file_endpoint(
                         return
                     elif kind == "done":
                         _, out_filename, mime, data = event
-                        file_id = _results.put(owner, out_filename, data, mime)
+                        try:
+                            file_id = _results.put(owner, out_filename, data, mime)
+                        except ResultQuotaError:
+                            final_error = "result_quota"
+                            log.warning(f"[{ext} file] result quota exceeded "
+                                        f"({len(data)} bytes)")
+                            yield f"data: {json.dumps({'type': 'error', 'text': error_codes.message('result_quota')})}\n\n"
+                            yield f"data: {json.dumps({'type': 'done'})}\n\n"
+                            return
                         final_status = "success"
                         yield f"data: {json.dumps({'type': 'download', 'url': f'/download/{file_id}', 'filename': out_filename, 'result_id': file_id})}\n\n"
                         # Generate HTML preview for DOCX files
                         if ext == "docx":
                             try:
                                 import mammoth as _mammoth
-                                html_val = _mammoth.convert_to_html(io.BytesIO(data)).value
-                                _results.set_preview(file_id, owner, html_val.encode("utf-8"))
-                                yield f"data: {json.dumps({'type': 'preview', 'url': f'/preview/{file_id}'})}\n\n"
+                                html_val = sanitize_html(_mammoth.convert_to_html(io.BytesIO(data)).value)
+                                if _results.set_preview(file_id, owner, html_val.encode("utf-8")):
+                                    yield f"data: {json.dumps({'type': 'preview', 'url': f'/preview/{file_id}'})}\n\n"
+                                else:
+                                    yield f"data: {json.dumps({'type': 'log', 'text': 'Перегляд не створено: перевищено ліміт пам’яті для результатів'})}\n\n"
                             except ImportError:
                                 yield f"data: {json.dumps({'type': 'log', 'text': 'Перегляд недоступний: встановіть mammoth (pip install mammoth)'})}\n\n"
                             except Exception as _e:
-                                log.warning(f"mammoth preview failed: {_e}")
-                                yield f"data: {json.dumps({'type': 'log', 'text': f'Помилка генерації перегляду: {_e}'})}\n\n"
+                                log.warning("mammoth preview failed: %s", type(_e).__name__)
+                                yield f"data: {json.dumps({'type': 'log', 'text': 'Не вдалося створити перегляд'})}\n\n"
                         yield f"data: {json.dumps({'type': 'done'})}\n\n"
                         return
             except req_lib.exceptions.Timeout:
-                final_error = "Timeout від сервера перекладу"
+                final_error = "llm_timeout"
                 log.error(f"[{ext} file] Timeout")
                 yield log_event("ERROR: Timeout")
-                yield f"data: {json.dumps({'type': 'error', 'text': 'Сервер не встиг відповісти. Спробуйте пізніше.'})}\n\n"
+                yield f"data: {json.dumps({'type': 'error', 'text': error_codes.message('llm_timeout')})}\n\n"
                 return
             except Exception as e:
-                final_error = str(e)
-                log.error(f"[{ext} file] {_sanitize_stat_error(e, filename)}\n{traceback.format_exc()}")
-                yield log_event(f"ERROR: {e}")
-                yield log_event(traceback.format_exc())
-                yield f"data: {json.dumps({'type': 'error', 'text': 'Помилка сервера. Деталі в адмін-логах.'})}\n\n"
+                final_error = error_codes.code_for_exception(e)
+                log.error(f"[{ext} file] error {final_error}: {error_codes.describe(e)}")
+                yield log_event(f"ERROR: {final_error}")
+                yield f"data: {json.dumps({'type': 'error', 'text': error_codes.message(final_error)})}\n\n"
                 return
 
         finally:
@@ -5026,13 +5153,29 @@ _NO_STORE = {"Cache-Control": "no-store", "Pragma": "no-cache"}
 _DOC_POLL = 1.0
 
 
+_OFFICE_FORMATS = ("docx", "xlsx", "pptx")
+
+
 def _load_doc_engine():
-    if os.environ.get("INTERPRES_DOC_ENGINE", "legacy").strip().lower() != "docutranslate":
-        return None, None
+    """(adapter, gateway link, formats refused): fail closed.
+
+    If DocuTranslate is requested but cannot be used (no gateway, unreadable
+    token, bad settings, unknown INTERPRES_DOC_ENGINE value), its formats are
+    refused with an error instead of silently going to the v1 engine."""
+    engine = os.environ.get("INTERPRES_DOC_ENGINE", "").strip().lower()
+    if engine in ("", "legacy"):
+        return None, None, frozenset()
+    raw = [f.strip().lower().lstrip(".") for f in os.environ.get(
+        "INTERPRES_DOCUTRANSLATE_FORMATS", "docx").split(",") if f.strip()]
+    wanted = frozenset(raw) if raw and set(raw) <= set(_OFFICE_FORMATS) \
+        else frozenset(_OFFICE_FORMATS)
+    if engine != "docutranslate":
+        log.error("Unknown INTERPRES_DOC_ENGINE; documents refused (fail closed)")
+        return None, None, frozenset(_OFFICE_FORMATS)
     if _GATEWAY is None:
         log.error("INTERPRES_DOC_ENGINE=docutranslate needs the Ollama Gateway "
-                  "(INTERPRES_GATEWAY_URL and token); document engine disabled")
-        return None, None
+                  "(INTERPRES_GATEWAY_URL and token); documents refused (fail closed)")
+        return None, None, wanted
     from adapters.docutranslate import DocuTranslateAdapter, DocuTranslateConfig
     token = os.environ.get("INTERPRES_GATEWAY_DOC_TOKEN", "")
     path = os.environ.get("INTERPRES_GATEWAY_DOC_TOKEN_FILE", "")
@@ -5041,33 +5184,31 @@ def _load_doc_engine():
             with open(path, encoding="utf-8") as fh:
                 token = fh.read().strip()
         except OSError:
-            log.error("Cannot read INTERPRES_GATEWAY_DOC_TOKEN_FILE")
-            return None, None
+            log.error("Cannot read INTERPRES_GATEWAY_DOC_TOKEN_FILE; documents refused")
+            return None, None, wanted
     try:
         link = (text_adapter.GatewayLink(_GATEWAY.base_url, token,
                                          queue_timeout=_GATEWAY.queue_timeout)
                 if token else _GATEWAY)
-        formats = [f.strip() for f in os.environ.get(
-            "INTERPRES_DOCUTRANSLATE_FORMATS", "docx").split(",") if f.strip()]
         cfg = DocuTranslateConfig.from_mapping({
             "base_url": os.environ.get("INTERPRES_DOCUTRANSLATE_URL", "http://127.0.0.1:8010"),
             # the address DocuTranslate itself uses to reach the gateway
             "llm_base_url": os.environ.get("INTERPRES_DOCUTRANSLATE_LLM_URL")
                             or link.base_url + "/v1",
             "model": os.environ.get("INTERPRES_DOCUTRANSLATE_MODEL") or CFG["model"],
-            "formats": formats,
+            "formats": raw,
             "max_upload_bytes": int(CFG.get("max_upload_mb", 50)) * 1024 * 1024,
             "max_active_jobs": _env_int("INTERPRES_DOCUTRANSLATE_MAX_JOBS", 4, minimum=1),
             "result_ttl": float(os.environ.get("INTERPRES_DOCUTRANSLATE_RESULT_TTL", "300")),
         })
-    except ValueError as e:
-        log.error(f"DocuTranslate engine disabled: {e}")
-        return None, None
+    except (ValueError, TypeError) as e:
+        log.error(f"DocuTranslate settings invalid ({type(e).__name__}); documents refused")
+        return None, None, wanted
     log.info(f"Documents ({', '.join(cfg.formats)}) use DocuTranslate through the gateway")
-    return DocuTranslateAdapter(cfg), link
+    return DocuTranslateAdapter(cfg), link, frozenset()
 
 
-_DOC_ADAPTER, _DOC_GATEWAY = _load_doc_engine()
+_DOC_ADAPTER, _DOC_GATEWAY, _DOC_REFUSED = _load_doc_engine()
 
 
 def _doc_engine_for(ext: str):
@@ -5096,14 +5237,16 @@ def _release_doc_jobs() -> None:
 
 
 def _docx_preview(file_id: str, owner: str, data: bytes):
+    """Sanitised HTML preview within the result quotas, or None."""
     try:
         import mammoth as _mammoth
-        html_val = _mammoth.convert_to_html(io.BytesIO(data)).value
-        _results.set_preview(file_id, owner, html_val.encode("utf-8"))
-        return f"/preview/{file_id}"
+        html_val = sanitize_html(_mammoth.convert_to_html(io.BytesIO(data)).value)
     except Exception as e:
         log.warning(f"mammoth preview failed: {type(e).__name__}")
         return None
+    if not _results.set_preview(file_id, owner, html_val.encode("utf-8")):
+        return None                       # over the RAM quota: download only
+    return f"/preview/{file_id}"
 
 
 def _translate_file_docutranslate(request: Request, content: bytes, filename: str,
@@ -5186,7 +5329,12 @@ def _translate_file_docutranslate(request: Request, content: bytes, filename: st
             st_["error"] = e.code
             yield sse({"type": "error", "text": e.message})
             return
-        file_id = _results.put(owner, res.filename, res.data, res.mime)
+        try:
+            file_id = _results.put(owner, res.filename, res.data, res.mime)
+        except ResultQuotaError:
+            st_["error"] = "result_quota"
+            yield sse({"type": "error", "text": error_codes.message("result_quota")})
+            return
         st_["status"] = "success"
         yield sse({"type": "download", "url": f"/download/{file_id}",
                    "filename": res.filename, "result_id": file_id})
@@ -5262,7 +5410,8 @@ def preview_file(file_id: str, request: Request):
     html = entry.preview_html if entry else None
     if not html:
         return JSONResponse({"error": "not found"}, status_code=404)
-    # Wrap in a minimal page with basic typography
+    # Wrap in a minimal page with basic typography.  The body was sanitised
+    # when stored; sanitise again so nothing unsafe is ever served.
     wrapped = (
         "<!DOCTYPE html><html><head><meta charset='UTF-8'>"
         "<style>body{font-family:sans-serif;max-width:860px;margin:40px auto;"
@@ -5270,11 +5419,15 @@ def preview_file(file_id: str, request: Request):
         "table{border-collapse:collapse;width:100%}"
         "td,th{border:1px solid #ccc;padding:6px 10px}"
         "img{max-width:100%}</style></head><body>"
-        + html.decode("utf-8")
+        + sanitize_html(html.decode("utf-8"))
         + "</body></html>"
     )
     return Response(content=wrapped, media_type="text/html; charset=utf-8",
-                    headers=_NO_STORE)
+                    headers={**_NO_STORE,
+                             "Content-Security-Policy": PREVIEW_CSP,
+                             "X-Content-Type-Options": "nosniff",
+                             "Referrer-Policy": "no-referrer",
+                             "Cross-Origin-Resource-Policy": "same-origin"})
 
 
 @app.post("/heartbeat")
@@ -5315,6 +5468,25 @@ def _set_admin_password_cli() -> int:
     save_config(cfg)
     print(f"Пароль збережено як хеш у {CONFIG_FILE}. Перезапустіть сервіс.")
     return 0
+
+
+_MB = 1024 * 1024
+
+
+def _body_limit_for(path: str):
+    """(max body bytes, answer as SSE, message) for a request path."""
+    if path == "/translate-file":
+        mb = int(CFG.get("max_upload_mb", 50))
+        return mb * _MB + 256 * 1024, True, f"Файл завеликий: максимальний розмір {mb} MB"
+    if path == "/admin/glossary":
+        return 5 * _MB + 64 * 1024, False, "Файл глосарію завеликий (максимум 5 MB)"
+    limit = max(2 * _MB, int(CFG.get("max_chars", 30000)) * 6 + 64 * 1024)
+    sse = path in ("/translate", "/translate-html")
+    return limit, sse, "Запит завеликий"
+
+
+# Outermost middleware: reject oversized bodies before anything parses them.
+app.add_middleware(request_limits.BodySizeLimitMiddleware, limit_for=_body_limit_for)
 
 
 if __name__ == "__main__":

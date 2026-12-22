@@ -40,18 +40,86 @@ class StoredResult:
     preview_html: bytes | None = None
 
 
-class ResultStore:
-    """Thread-safe, owner-bound, TTL-limited in-memory result storage."""
+class ResultQuotaError(RuntimeError):
+    """The result would not fit into the configured RAM quota."""
 
-    def __init__(self, ttl_seconds: float, clock=time.monotonic):
+
+class ResultStore:
+    """Thread-safe, owner-bound, TTL-limited in-memory result storage.
+
+    Quotas (``None`` = unlimited) count the result file plus its preview:
+
+    * ``max_owner_items`` / ``max_owner_bytes``: per client.  When a new
+      result would exceed them, that client's own oldest results are dropped
+      first; a single result larger than ``max_owner_bytes`` is refused.
+    * ``max_total_bytes``: the whole server.  Other clients' results are never
+      dropped to make room: the new result is refused instead.
+
+    A refused ``put`` raises :class:`ResultQuotaError`; a preview that does not
+    fit is not stored (``set_preview`` returns False).
+    """
+
+    def __init__(self, ttl_seconds: float, clock=time.monotonic,
+                 max_total_bytes: int | None = None,
+                 max_owner_bytes: int | None = None,
+                 max_owner_items: int | None = None):
         self.ttl_seconds = ttl_seconds
+        self.max_total_bytes = max_total_bytes
+        self.max_owner_bytes = max_owner_bytes
+        self.max_owner_items = max_owner_items
         self._clock = clock
         self._items: dict[str, StoredResult] = {}
         self._lock = threading.Lock()
 
+    @staticmethod
+    def _size(item: StoredResult) -> int:
+        return len(item.data) + len(item.preview_html or b"")
+
+    def total_bytes(self) -> int:
+        with self._lock:
+            return sum(self._size(i) for i in self._items.values())
+
+    def _purge_expired_locked(self) -> None:
+        now = self._clock()
+        for rid in [r for r, i in self._items.items() if i.expires_at <= now]:
+            del self._items[rid]
+
+    def _make_room_locked(self, owner: str, extra: int, keep: str | None = None) -> bool:
+        """Drop ``owner``'s oldest results until ``extra`` more bytes (and,
+        for a new result, one more item) fit.  Returns False if they cannot."""
+        if self.max_owner_bytes is not None and extra > self.max_owner_bytes:
+            return False
+        if self.max_total_bytes is not None and extra > self.max_total_bytes:
+            return False
+        new_item = keep is None
+        # Insertion order == age, so the first entries are the oldest.
+        mine = [r for r, i in self._items.items() if i.owner == owner and r != keep]
+
+        def owner_over():
+            bytes_used = sum(self._size(self._items[r]) for r in mine)
+            if keep is not None:
+                bytes_used += self._size(self._items[keep])
+            count = len(mine) + 1
+            return ((self.max_owner_bytes is not None
+                     and bytes_used + extra > self.max_owner_bytes)
+                    or (new_item and self.max_owner_items is not None
+                        and count > self.max_owner_items))
+
+        def total_over():
+            return (self.max_total_bytes is not None
+                    and sum(self._size(i) for i in self._items.values()) + extra
+                    > self.max_total_bytes)
+
+        while mine and (owner_over() or total_over()):
+            del self._items[mine.pop(0)]
+        return not owner_over() and not total_over()
+
     def put(self, owner: str, filename: str, data: bytes, mime: str) -> str:
         result_id = secrets.token_urlsafe(24)
         with self._lock:
+            self._purge_expired_locked()
+            if not self._make_room_locked(owner, len(data)):
+                raise ResultQuotaError("result quota exceeded")
             self._items[result_id] = StoredResult(
                 owner=owner,
                 filename=filename,
@@ -65,6 +133,11 @@ class ResultStore:
         with self._lock:
             item = self._get_locked(result_id, owner)
             if item is None:
+                return False
+            old = item.preview_html
+            item.preview_html = None
+            if not self._make_room_locked(owner, len(html), keep=result_id):
+                item.preview_html = old
                 return False
             item.preview_html = html
             return True

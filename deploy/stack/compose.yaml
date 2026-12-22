@@ -6,8 +6,10 @@
 # "backend" is an internal network: the gateway and DocuTranslate ports are
 # not published and DocuTranslate has no route outside it (no CDN, no other
 # egress).  Only the gateway is also on "egress" to reach Ollama.
-# Formats not sent to DocuTranslate (PDF, TXT, XLSX/PPTX until enabled) still
-# use ``base_url`` from translator_config.json (direct Ollama + local queue).
+# Formats not sent to DocuTranslate (PDF, TXT, XLSX/PPTX until enabled) use
+# the v1 engines, whose model calls also go through the gateway (kind "file"
+# or "text"), so there is one GPU queue.  ``base_url`` is not used for model
+# calls while INTERPRES_GATEWAY_URL is set.
 #
 # First start (from this directory; see README.md):
 #   ./make-secrets.sh                       # tokens into ./secrets (not in Git)
@@ -120,7 +122,7 @@ services:
       driver: none
 
 networks:
-  front: {}                    # published web UI; Interpres-Atom egress for v1 paths
+  front: {}                    # published web UI
   backend:
     internal: true             # gateway, DocuTranslate, Interpres-Atom only
   egress: {}                   # the gateway's way to Ollama

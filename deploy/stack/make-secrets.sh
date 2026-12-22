@@ -18,9 +18,10 @@ with open("secrets/interpres_gateway_token", "w") as f:
     f.write(ia + "\n")
 with open("secrets/docutranslate_gateway_token", "w") as f:
     f.write(dt + "\n")
-# least privilege: text for Interpres-Atom, file for DocuTranslate jobs
+# Interpres-Atom: text + its v1 document engines (PDF, TXT...); DocuTranslate:
+# documents only
 with open("secrets/gateway_clients.json", "w") as f:
-    json.dump([{"name": "interpres", "token": ia, "kinds": ["text"]},
+    json.dump([{"name": "interpres", "token": ia, "kinds": ["text", "file"]},
                {"name": "docutranslate", "token": dt, "kinds": ["file"]}], f)
 with open("secrets/gateway_monitor_token", "w") as f:
     f.write(secrets.token_urlsafe(32) + "\n")

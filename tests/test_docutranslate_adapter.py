@@ -51,6 +51,15 @@ RESULT = ooxml("docx", "translated")
 BASE = "http://dt.test:8010"
 
 
+
+GOOD_STATS = {
+    "glossary": None,
+    "translation": {"input_tokens": 10, "output_tokens": 10, "request_count": 1,
+                    "unresolved_errors": 0, "unresolved_error_rate": 0.0},
+    "total": {"input_tokens": 10, "output_tokens": 10, "request_count": 1,
+              "unresolved_errors": 0, "unresolved_error_rate": 0.0},
+}
+
 class FakeResponse:
     """Streamed response: ``payload`` is JSON-encoded unless it is bytes."""
 
@@ -156,7 +165,7 @@ class FakeDocuTranslate:
             return FakeResponse(404, {"detail": "not found"})
         downloads = ({t["fmt"]: f"/service/download/{rest[0]}/{t['fmt']}",
                       "html": "x"} if t["download_ready"] else {})
-        return FakeResponse(200, {
+        body = {
             "task_id": rest[0], "is_processing": t["is_processing"],
             "status": self._status_of(t),
             "status_message": "正在处理 'secret-name.docx'...",
@@ -164,7 +173,12 @@ class FakeDocuTranslate:
             "download_ready": t["download_ready"],
             "progress_percent": t["progress_percent"],
             "original_filename": "document.docx", "downloads": downloads,
-        })
+            # same shape as DocuTranslate 1.7.6 / 1.7.11 (set with download_ready)
+            "statistics": t.get("statistics", GOOD_STATS) if t["download_ready"] else None,
+        }
+        if getattr(self, "v176", False):
+            body.pop("status")          # DocuTranslate 1.7.6 has no "status" field
+        return FakeResponse(200, body)
 
     def _get_content(self, rest):
         t = self.tasks.get(rest[0])
@@ -810,3 +824,73 @@ class SafeNameTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CompletionVerificationTests(AdapterTestCase):
+    """A "completed" task is a full translation only with clean statistics
+    (DocuTranslate keeps the source text for failed model calls)."""
+
+    def finish_with(self, stats):
+        job = self.adapter.start(DOCX, "a.docx")
+        t = self.engine.only_task()
+        if stats != "absent":
+            t["statistics"] = stats
+        else:
+            t["statistics"] = None
+        self.engine.finish()
+        return job, self.adapter.status(job)
+
+    def assert_failed(self, stats):
+        job, st = self.finish_with(stats)
+        self.assertEqual(st.state, JobState.FAILED, stats)
+        self.assertFalse(st.result_ready)
+        self.assertNotEqual(st.progress, 100)
+        with self.assertRaises(ResultNotReady):
+            self.adapter.result(job)
+        self.adapter.release(job)
+
+    def test_clean_statistics_succeed(self):
+        job, st = self.finish_with(GOOD_STATS)
+        self.assertEqual(st.state, JobState.SUCCEEDED)
+        self.assertEqual(self.adapter.result(job).data, RESULT)
+
+    def test_no_text_document_succeeds(self):
+        empty = {"glossary": None,
+                 "translation": {"request_count": 0, "unresolved_errors": 0,
+                                 "unresolved_error_rate": 0.0}}
+        self.assertEqual(self.finish_with(empty)[1].state, JobState.SUCCEEDED)
+
+    def test_unresolved_errors_fail(self):
+        bad = {"translation": {"request_count": 3, "unresolved_errors": 1,
+                               "unresolved_error_rate": 0.33}}
+        job, st = self.finish_with(bad)
+        self.assertEqual(st.state, JobState.FAILED)
+        self.assertIn("не переклала", st.error)
+
+    def test_missing_or_malformed_statistics_fail(self):
+        good = GOOD_STATS["translation"]
+        for stats in ("absent", {}, [], "ok", {"translation": None},
+                      {"translation": "x"},
+                      {"translation": {**good, "unresolved_errors": None}},
+                      {"translation": {**good, "unresolved_errors": "0"}},
+                      {"translation": {**good, "unresolved_errors": False}},
+                      {"translation": {**good, "unresolved_errors": -1}},
+                      {"translation": {k: v for k, v in good.items() if k != "request_count"}},
+                      {"translation": {**good, "unresolved_error_rate": "0"}},
+                      {"translation": {**good, "unresolved_error_rate": float("nan")}},
+                      {"translation": {**good, "unresolved_error_rate": 0.5}},
+                      {"translation": good, "glossary": "x"},
+                      {"translation": good, "glossary": {**good, "unresolved_errors": 2}},
+                      {"translation": good, "total": {**good, "unresolved_errors": 1}}):
+            with self.subTest(stats=stats):
+                self.assert_failed(stats)
+
+    def test_docutranslate_176_shape(self):
+        """1.7.6 sends no "status"; the same statistics rule applies."""
+        self.engine.v176 = True
+        job, st = self.finish_with(GOOD_STATS)
+        self.assertEqual(st.state, JobState.SUCCEEDED)
+        self.adapter.release(job)
+        self.assert_failed({"translation": {"request_count": 1, "unresolved_errors": 1,
+                                            "unresolved_error_rate": 1.0}})
+        self.assert_failed("absent")

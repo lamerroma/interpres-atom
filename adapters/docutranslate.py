@@ -99,6 +99,8 @@ MSG_INPUT_INVALID = "Файл пошкоджений або не є докуме
 MSG_UNTRANSLATED = ("Мовна модель не переклала частину документа (фрагментів: {n}). "
                     "Результат не видано, щоб не підмінити переклад оригіналом. "
                     "Спробуйте пізніше.")
+MSG_UNVERIFIED = ("Сервіс перекладу не підтвердив, що документ перекладено повністю. "
+                  "Результат не видано.")
 
 
 @dataclass
@@ -263,18 +265,44 @@ def is_valid_ooxml(data: bytes, fmt: str, max_unpacked: int) -> bool:
     return sum(i.file_size for i in infos) <= max_unpacked
 
 
-def _unresolved_errors(body: Mapping[str, Any]) -> int:
-    """Model calls DocuTranslate gave up on (``statistics``), 0 if unknown."""
+def _int(value) -> Optional[int]:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def completion_problem(body: Mapping[str, Any]) -> Optional[str]:
+    """Why a "completed" task must not count as a full translation, or None.
+
+    DocuTranslate (checked on 1.7.6 and 1.7.11) marks a task completed even
+    when model calls failed and keeps the source text for those segments.
+    Its ``statistics`` (set in the same update as ``download_ready``) are the
+    only signal, so they are required: missing or malformed statistics, a
+    malformed counter or any unresolved error fail the job (fail closed).
+    """
     stats = body.get("statistics")
     if not isinstance(stats, Mapping):
-        return 0
-    total = 0
-    for part in ("glossary", "translation"):
-        value = (stats.get(part) or {}).get("unresolved_errors") if isinstance(
-            stats.get(part), Mapping) else None
-        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
-            total += value
-    return total
+        return MSG_UNVERIFIED
+    translation = stats.get("translation")
+    if not isinstance(translation, Mapping):
+        return MSG_UNVERIFIED
+    unresolved = 0
+    for part in ("translation", "glossary", "total"):
+        section = stats.get(part)
+        if section is None and part != "translation":
+            continue                       # glossary/total may be absent or null
+        if not isinstance(section, Mapping):
+            return MSG_UNVERIFIED
+        errors = _int(section.get("unresolved_errors"))
+        requests_made = _int(section.get("request_count"))
+        if errors is None or errors < 0 or requests_made is None or requests_made < 0:
+            return MSG_UNVERIFIED
+        rate = section.get("unresolved_error_rate", 0)
+        if not isinstance(rate, (int, float)) or isinstance(rate, bool) or rate != rate:
+            return MSG_UNVERIFIED
+        if errors > 0 or rate > 0:
+            unresolved = max(unresolved, errors, 1)
+    if unresolved:
+        return MSG_UNTRANSLATED.format(n=unresolved)
+    return None
 
 
 class DocuTranslateAdapter(DocumentAdapter):
@@ -606,11 +634,9 @@ class DocuTranslateAdapter(DocumentAdapter):
             self._finish(job, JobState.FAILED, MSG_ENGINE_FAILED)
         elif status == "completed" and body.get("download_ready"):
             downloads = body.get("downloads") or {}
-            unresolved = _unresolved_errors(body)
-            if unresolved:
-                # DocuTranslate 1.7.11 reports "completed" even when model
-                # calls failed and keeps the source text for those segments.
-                self._finish(job, JobState.FAILED, MSG_UNTRANSLATED.format(n=unresolved))
+            problem = completion_problem(body)
+            if problem:
+                self._finish(job, JobState.FAILED, problem)
             elif job.fmt in downloads:
                 with self._lock:
                     if job.state.terminal or job.cancel_reason:
