@@ -6,7 +6,7 @@ from docx import Document
 from docx.shared import Pt
 
 NUMBERS = ["1 234", "15,7", "0.35", "DN 300", "C30/37", "A500C", "REI 120",
-           "2026-12-17", "12.5 MPa"]
+           "2026-12-17", "12.5"]
 
 
 def short_docx() -> bytes:

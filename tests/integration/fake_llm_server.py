@@ -2,7 +2,8 @@
 
 Lets DocuTranslate run end to end without a GPU: it finds the JSON segment
 block in the prompt and answers with the same keys, every value prefixed
-with ``[UK] ``. Supports streaming (SSE) and non-streaming replies.
+with ``[UK] ``.  Like the real model it writes numbers and units in the
+Ukrainian way (``1234``, ``0,35``, ``12,5 МПа``), see ``localize``. Supports streaming (SSE) and non-streaming replies.
 Optional ``--delay`` slows each reply so cancel can be tested.
 
     python tests/integration/fake_llm_server.py --port 18080 --delay 0.5
@@ -22,6 +23,13 @@ _BLOCK = re.compile(r"```json\s*\n(.*?)\n```", re.DOTALL)
 DELAY = 0.0
 
 
+def localize(text: str) -> str:
+    """What translategemma did to numbers in the laboratory on 2026-12-22."""
+    text = re.sub(r"(?<![\w.,\-/])(\d{1,3}) (\d{3})(?![\w.,])", r"\1\2", text)
+    text = re.sub(r"(?<![\w.,\-/])(\d+)\.(\d+)(?![\w\-/]|\.\d)", r"\1,\2", text)
+    return re.sub(r"(?<=\d )MPa\b", "МПа", text)
+
+
 def fake_translate(prompt: str) -> str:
     blocks = _INPUT.findall(prompt) or _BLOCK.findall(prompt)
     for raw in reversed(blocks):
@@ -30,7 +38,7 @@ def fake_translate(prompt: str) -> str:
         except ValueError:
             continue
         if isinstance(data, dict):
-            out = {k: (f"[UK] {v}" if isinstance(v, str) else v) for k, v in data.items()}
+            out = {k: (f"[UK] {localize(v)}" if isinstance(v, str) else v) for k, v in data.items()}
             return "```json\n" + json.dumps(out, ensure_ascii=False) + "\n```"
     return "[UK] " + prompt[-200:]
 

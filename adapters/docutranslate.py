@@ -22,8 +22,8 @@ Security and privacy rules (docs/v2/ARCHITECTURE.md):
   it) is logged or returned in error messages;
 * HTTP redirects are never followed, every response body is read as a
   stream with a hard size cap, and OOXML structure is checked both ways;
-* for XLSX and PPTX the engine's file is only a source of translated texts:
-  they are written into the original package (``adapters/ooxml_merge.py``),
+* the engine's file is only a source of translated texts:
+  they are written into the original package (``adapters/ooxml_merge.py``, ``docx_merge.py``),
   so formulas, numbers, formatting and structure are the original ones;
 * cancel and release are reported as done only after the engine confirmed
   them; until then they stay pending and :meth:`sweep` retries them.

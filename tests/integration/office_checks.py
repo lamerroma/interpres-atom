@@ -1,4 +1,4 @@
-"""What a translated XLSX/PPTX must have in common with its source.
+"""What a translated DOCX/XLSX/PPTX must have in common with its source.
 
 Used by the tests with a simulated engine, with a real DocuTranslate and a
 fake model, and by the live acceptance test with a real model: the checks do
@@ -17,6 +17,7 @@ from openpyxl import load_workbook
 from pptx import Presentation
 from pptx.enum.shapes import MSO_SHAPE_TYPE
 
+from text_adapter import quantities
 from text_adapter.checks import compare
 
 # parts that hold translatable text; every other part must be byte-identical
@@ -47,6 +48,47 @@ def check_package(src: bytes, out: bytes, text_parts) -> None:
         inline = name.startswith("xl/worksheets/") and b"inlineStr" in a[name]
         if not text_parts.fullmatch(name) and not inline:
             assert body == a[name], f"{name} changed"
+
+
+# ── DOCX ────────────────────────────────────────────────────────────────────
+_DOCX_TEXT = re.compile(r"word/(document|header\d*|footer\d*|footnotes|endnotes)\.xml")
+_W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+
+
+def docx_paragraphs(data: bytes, part: str = "word/document.xml") -> list[str]:
+    """Texts of all paragraphs, also in tables and text boxes."""
+    root, space = etree.fromstring(parts(data)[part]), {_W + "tab": "\t", _W + "br": "\n"}
+    return ["".join(space.get(t.tag, t.text or "") for t in p.iter(_W + "t", *space)
+                    if next(t.iterancestors(_W + "p")) is p) for p in root.iter(_W + "p")]
+
+
+def _skeleton(body: bytes) -> bytes:
+    """The part without the letters: every element and property that is left
+    must be the one of the source."""
+    root = etree.fromstring(body)
+    for el in list(root.iter(_W + "t", _W + "noBreakHyphen", _W + "softHyphen")):
+        if el.tag == _W + "t":
+            el.text = None
+            el.attrib.clear()
+        else:                             # part of a word that was translated
+            el.getparent().remove(el)
+    return etree.tostring(root, method="c14n")
+
+
+def spelled_numbers(text: str) -> list[str]:
+    """Numbers exactly as written; units may be translated ("m3/h", "м3/год")."""
+    return sorted(m.group(0) for m in quantities.NUM.finditer(quantities.blank_units(text)))
+
+
+def check_docx(src: bytes, out: bytes) -> None:
+    check_package(src, out, _DOCX_TEXT)
+    a, b = parts(src), parts(out)
+    for name in filter(_DOCX_TEXT.fullmatch, a):
+        assert _skeleton(a[name]) == _skeleton(b[name]), f"{name}: structure or format changed"
+        for x, y in zip(docx_paragraphs(src, name), docx_paragraphs(out, name)):
+            assert spelled_numbers(x) == spelled_numbers(y), (x, y)
+            issues = compare(x, y, "English", "Ukrainian")
+            assert not issues.count, (x, y, issues)
 
 
 # ── XLSX ────────────────────────────────────────────────────────────────────

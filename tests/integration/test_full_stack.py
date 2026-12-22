@@ -26,7 +26,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from tests.integration.office_checks import check_pptx, check_xlsx
+from tests.integration.office_checks import check_docx, check_pptx, check_xlsx
 from tests.integration.stack import Stack, docutranslate_bin
 from tests.integration.synthetic_docs import NUMBERS, long_docx, short_docx, structure
 from tests.integration.synthetic_office import rich_pptx, rich_xlsx
@@ -111,6 +111,7 @@ def check_document(fmt, source, result):
         assert (a["paragraphs"], a["tables"], a["cells"]) == \
                (b["paragraphs"], b["tables"], b["cells"])
         assert a["text"] != b["text"]
+        check_docx(source, result)         # spelling of numbers, values, units, format
         assert not [n for n in NUMBERS if n in a["text"] and n not in b["text"]]
     else:
         {"xlsx": check_xlsx, "pptx": check_pptx}[fmt](source, result)
