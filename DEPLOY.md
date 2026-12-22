@@ -58,7 +58,7 @@ systemctl restart interpres-atom
 | `INTERPRES_ADMIN_PASSWORD` | — | Пароль адмін-панелі (замість хешу в конфігу) |
 | `INTERPRES_CONFIG_FILE` | `translator_config.json` | Шлях до конфігу |
 | `INTERPRES_STATS_DB` | `stats.db` | База технічної статистики (без вмісту й імен файлів). Можна винести в окремий каталог із правом запису (каталог створюється, SQLite пише журнал поруч), тоді каталог коду лишається read-only |
-| `INTERPRES_GATEWAY_URL` | — | Текстовий переклад через Ollama Gateway (`docs/v2/adapters/TEXT.md`, розділ 8) |
+| `INTERPRES_GATEWAY_URL` | — | Усі виклики моделі (текст, DocuTranslate і старі рушії документів) — через Ollama Gateway (`docs/v2/adapters/TEXT.md`, розділ 8). `INTERPRES_LLM_SLOTS` і `base_url` тоді не діють: черга одна, у шлюзі |
 | `INTERPRES_GATEWAY_TOKEN` / `INTERPRES_GATEWAY_TOKEN_FILE` | — | Токен модуля для шлюзу (краще файл, `chmod 600`); не зберігати в конфігу чи Git |
 | `INTERPRES_GATEWAY_QUEUE_TIMEOUT` | `900` | Скільки секунд виклик може чекати в черзі шлюзу |
 | `INTERPRES_DOC_ENGINE` | `legacy` | `docutranslate` — DOCX через DocuTranslate і шлюз (`docs/v2/adapters/DOCUTRANSLATE.md`) |

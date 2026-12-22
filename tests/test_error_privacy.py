@@ -32,6 +32,10 @@ class ErrorPrivacyTests(unittest.TestCase):
         p.start()
         self.addCleanup(p.stop)
         server.init_stats_db()
+        # These tests cover the v1 text path; the v2 adapter has its own test.
+        env = patch.dict(os.environ, {"INTERPRES_TEXT_ENGINE": "legacy"})
+        env.start()
+        self.addCleanup(env.stop)
         self.cap = _Capture()
         self.cap.setFormatter(logging.Formatter("%(name)s %(message)s"))
         root = logging.getLogger()
@@ -111,13 +115,23 @@ class ErrorPrivacyTests(unittest.TestCase):
         self.assertEqual(row["error"], "file_unreadable")
 
     def test_connection_error_text_not_leaked(self):
+        """v1 text path (INTERPRES_TEXT_ENGINE=legacy)."""
         import requests
-        with patch.object(server.req_lib, "post",
-                          side_effect=requests.ConnectionError(f"host {MARKER}")):
+        with patch.dict(os.environ, {"INTERPRES_TEXT_ENGINE": "legacy"}), \
+                patch.object(server.req_lib, "post",
+                             side_effect=requests.ConnectionError(f"host {MARKER}")):
             resp = self.client.post("/translate", json={
                 "text": "Hello", "lang_from": "English", "lang_to": "Ukrainian"})
         row = self.assert_marker_absent(resp.text)
         self.assertEqual(row["error"], "llm_unreachable")
+
+    def test_v2_text_engine_error_code_is_allowlisted(self):
+        with patch.dict(server.CFG, {"base_url": "http://127.0.0.1:9/v1", "retry": 1}), \
+                patch.dict(os.environ, {"INTERPRES_TEXT_ENGINE": ""}):
+            resp = self.client.post("/translate", json={
+                "text": f"Hello {MARKER}", "lang_from": "English", "lang_to": "Ukrainian"})
+        self.assertNotIn(MARKER, "".join(self.cap.records))
+        self.assertEqual(server.get_recent_stats(1)[0]["error"], "engine_unavailable")
 
     def test_unexpected_exception_in_text_translation(self):
         with patch.object(server, "_translate_plain_text",

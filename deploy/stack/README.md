@@ -2,7 +2,7 @@
 
 Три контейнери:
 
-* `interpres-atom` — вебінтерфейс на порту 7862 (мережі `front` і `backend`); текст — через шлюз, DOCX — через DocuTranslate, решта форматів — старим шляхом на `base_url`;
+* `interpres-atom` — вебінтерфейс на порту 7862 (мережі `front` і `backend`); текст — через шлюз, DOCX — через DocuTranslate, решта форматів — старими рушіями, але їхні виклики моделі теж ідуть через шлюз;
 * `ollama-gateway` — спільна черга GPU (`backend` + `egress` до Ollama); порт не публікується;
 * `docutranslate` — лише в `backend` (внутрішня мережа без виходу назовні: ні CDN, ні інших адрес); порт не публікується.
 
@@ -10,7 +10,7 @@
 DocuTranslate пише лише в tmpfs `/tmp` (файли завдання до release), його журнали не зберігаються (`logging: none`, бо помилки моделі можуть цитувати текст).
 Записуваний диск — лише том `interpres-data` (`/data`: `stats.db`, `translator_config.json`, глосарій, оголошення). Документи на диск не пишуться.
 
-Токени (`make-secrets.sh`): `interpres` — лише `text`, `docutranslate` — лише `file`.
+Токени (`make-secrets.sh`): `interpres` — `text` і `file` (старі рушії документів), `docutranslate` — лише `file`.
 
 ## Запуск
 
@@ -25,7 +25,7 @@ docker compose run --rm interpres-atom --set-admin-password
 docker compose up -d
 ```
 
-Потім в адмінці задати `base_url` (для документів) і модель; модель має бути в `GATEWAY_ALLOWED_MODELS`.
+Потім в адмінці задати модель; вона має бути в `GATEWAY_ALLOWED_MODELS`. `base_url` у режимі шлюзу для викликів моделі не використовується.
 
 Ротація токенів: `rm -r secrets && ./make-secrets.sh && docker compose up -d --force-recreate`.
 

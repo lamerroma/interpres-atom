@@ -70,7 +70,7 @@ python -m pytest -v -s tests/integration/test_docutranslate_live.py
 
 ## Вебінтерфейс і шлюз (#4, #7, #8)
 
-Вмикається `INTERPRES_DOC_ENGINE=docutranslate` (відкат — `legacy` або не задавати). Потрібен Ollama Gateway (`INTERPRES_GATEWAY_URL` і токен): без нього рушій не вмикається, документи йдуть старим шляхом.
+Вмикається `INTERPRES_DOC_ENGINE=docutranslate` (відкат — `legacy` або не задавати). Потрібен Ollama Gateway (`INTERPRES_GATEWAY_URL` і токен). Якщо DocuTranslate увімкнено, але його не можна використати (немає шлюзу, не читається токен, хибні налаштування, невідоме значення `INTERPRES_DOC_ENGINE`), його формати відхиляються з повідомленням для адміністратора: автоматичного переходу на старий рушій немає (fail closed).
 
 | Що | Як |
 |---|---|
@@ -79,7 +79,8 @@ python -m pytest -v -s tests/integration/test_docutranslate_live.py
 | Спільна черга | Interpres-Atom передає DocuTranslate для кожного завдання `api_key = <токен>:<власник>:<завдання>:file` (власник — HMAC сесії, завдання — `request_id`). Тому всі виклики моделі DocuTranslate чекають у тій самій черзі шлюзу, що й текст, і чергуються з ним по одному виклику. Локальний `LLMScheduler` для цих завдань не використовується. Окремий токен `INTERPRES_GATEWAY_DOC_TOKEN(_FILE)` (у шлюзі клієнт лише з видом `file`); без нього — токен тексту. |
 | Скасування | «Зупинити», закриття вкладки або помилка: `cancel` + `release` в адаптері (DocuTranslate видаляє тимчасову теку) і `DELETE /gateway/v1/jobs/{job}` у шлюзі (очікувані виклики знімаються, пізні — 409). Непідтверджені release повторює фоновий `sweep()` кожні 30 с; при зупинці сервера — `release_all()`. |
 | Ізоляція | `/stop`, `/jobs/{id}/progress`, `/download` перевіряють власника; чужий `request_id` → 404. |
-| Неперекладений результат | DocuTranslate 1.7.11 повідомляє «completed», навіть якщо всі виклики моделі впали, і віддає оригінальний текст. Адаптер читає `statistics.*.unresolved_errors` і в такому разі повертає помилку замість документа. Версії без `statistics` цю перевірку не проходять (перевірити для 1.7.6). |
+| Неперекладений результат | DocuTranslate (1.7.6 і 1.7.11) повідомляє про завершення, навіть якщо виклики моделі впали, і лишає для них оригінальний текст. Тому `statistics` обов'язкові: результат видається лише якщо `statistics.translation` (і `glossary`/`total`, якщо є) має цілі `request_count` ≥ 0 і `unresolved_errors` = 0 та `unresolved_error_rate` = 0. Відсутні, порожні чи некоректні статистики або будь-яка невирішена помилка — завдання FAILED. Обидві версії ставлять `statistics` в одному оновленні з `download_ready` (перевірено в коді 1.7.6 і 1.7.11 та на запущених серверах). |
+| Пам'ять і прев'ю | Результат і HTML-прев'ю рахуються в квотах `INTERPRES_RESULT_MAX_MB`, `INTERPRES_RESULT_MAX_MB_PER_USER`, `INTERPRES_RESULT_MAX_PER_USER`; що не вміщається — відхиляється (прев'ю просто не створюється). Прев'ю очищується `html_sanitize.py` під час збереження і ще раз під час видачі, з CSP без скриптів і `sandbox`; перегляд і друк працюють. |
 | Ліміти | `INTERPRES_DOCUTRANSLATE_MAX_JOBS` (4), `INTERPRES_DOCUTRANSLATE_RESULT_TTL` (300 с у рушії; результат у RAM Interpres-Atom — `INTERPRES_RESULT_TTL`), розмір завантаження — `max_upload_mb`. |
 
 RAM-only запуск у Docker: `deploy/stack/` (DocuTranslate без запису на диск, без виходу в мережу, без збереження журналів).

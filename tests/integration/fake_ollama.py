@@ -97,6 +97,28 @@ class FakeOllama:
                 owner.prompts.append(prompt)
                 owner.headers.append({k.lower(): v for k, v in self.headers.items()})
                 text = owner.answer(prompt)
+                if req.get("stream") is False:      # one JSON object, like Ollama
+                    owner.active += 1
+                    started = time.monotonic()
+                    try:
+                        time.sleep(owner.delay * (len(text) // 4 + 1))
+                        body = json.dumps({"model": req["model"], "done": True,
+                                           "done_reason": "stop",
+                                           "prompt_eval_count": len(prompt) // 4,
+                                           "eval_count": len(text) // 4,
+                                           "message": {"role": "assistant", "content": text}},
+                                          ensure_ascii=False).encode()
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                    except (BrokenPipeError, ConnectionResetError):
+                        owner.disconnects += 1
+                    finally:
+                        owner.active -= 1
+                        owner.calls.append(("/api/chat", started, time.monotonic()))
+                    return
                 self.send_response(200)
                 self.send_header("Content-Type", "application/x-ndjson")
                 self.send_header("Transfer-Encoding", "chunked")

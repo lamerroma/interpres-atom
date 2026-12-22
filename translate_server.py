@@ -600,9 +600,103 @@ _active = ActiveJobs(
     max_per_owner=_env_int("INTERPRES_MAX_JOBS_PER_USER", 3),
     max_total=_env_int("INTERPRES_MAX_JOBS", 50),
 )
-# All requests to the LLM server, from every user and job, go through this
-# scheduler; one slot = one request on the GPU at a time.
-_llm = LLMScheduler(slots=_env_int("INTERPRES_LLM_SLOTS", 1, minimum=1))
+# ── Ollama Gateway for the text adapter (Issue #8, docs/v2/adapters/TEXT.md) ─
+# With INTERPRES_GATEWAY_URL set, text translations call Ollama only through
+# the gateway (Bearer token, owner = HMAC of the session, job = request id)
+# and wait in its shared queue; the local LLMScheduler is not used for them,
+# so no slot is held while waiting at the gateway.  Documents keep using
+# ``base_url`` and the local scheduler until their modules move over.
+# (Superseded for the v1 engines too: see _llm_post below.)
+# The token comes from INTERPRES_GATEWAY_TOKEN or INTERPRES_GATEWAY_TOKEN_FILE
+# (Docker secret) only: never from translator_config.json, never logged.
+# Without a valid token the text adapter refuses to run instead of falling
+# back to Ollama directly.
+def _gateway_secret() -> str:
+    token = os.environ.get("INTERPRES_GATEWAY_TOKEN", "")
+    path = os.environ.get("INTERPRES_GATEWAY_TOKEN_FILE", "")
+    if not token and path:
+        try:
+            with open(path, encoding="utf-8") as fh:
+                token = fh.read().strip()
+        except OSError:
+            log.error("Cannot read INTERPRES_GATEWAY_TOKEN_FILE")
+    return token
+
+
+def _load_gateway() -> tuple["text_adapter.GatewayLink | None", bool]:
+    """(link, configured): configured without a link = misconfiguration."""
+    url = os.environ.get("INTERPRES_GATEWAY_URL", "").strip()
+    if not url:
+        return None, False
+    try:
+        link = text_adapter.GatewayLink(
+            url, _gateway_secret(),
+            queue_timeout=float(os.environ.get("INTERPRES_GATEWAY_QUEUE_TIMEOUT", "900")))
+    except ValueError as e:
+        # the message names the setting, never the token
+        log.error(f"Ollama Gateway disabled for text translation: {e}")
+        return None, True
+    log.info(f"Text translation uses the Ollama Gateway at {link.base_url}")
+    return link, True
+
+
+_GATEWAY, _GATEWAY_CONFIGURED = _load_gateway()
+
+
+# All requests to the LLM server, from every user and job, go through one
+# queue.  Without the gateway that is this local scheduler (one slot = one
+# request on the GPU at a time).  With INTERPRES_GATEWAY_URL the gateway's
+# queue is the only one: every engine, also the v1 ones, sends its model
+# calls there (_llm_post), and the local scheduler grants at once so that no
+# job holds a local slot or ticket while it waits at the gateway.
+_LOCAL_LLM_QUEUE = not _GATEWAY_CONFIGURED
+_llm = LLMScheduler(slots=_env_int("INTERPRES_LLM_SLOTS", 1, minimum=1)
+                    if _LOCAL_LLM_QUEUE else 1_000_000)
+
+_GATEWAY_HTTP = req_lib.Session()
+_GATEWAY_HTTP.trust_env = False      # the token never goes through an env proxy
+
+
+def _llm_post(path: str, job, *, payload: dict, stream: bool = False,
+              openai: bool = False):
+    """POST to the model server for a v1 engine.
+
+    ``path`` is the native Ollama path (``/api/chat``) or, with ``openai``,
+    the OpenAI-compatible one (``/chat/completions`` under ``/v1``).  With the
+    gateway the call carries ``<token>:<owner>:<job>:<kind>`` of ``job`` (the
+    request's stop event) and waits in the gateway queue; a misconfigured
+    gateway fails closed instead of calling Ollama directly."""
+    if _GATEWAY_CONFIGURED:
+        if _GATEWAY is None:
+            raise req_lib.exceptions.ConnectionError("gateway not configured")
+        url = _GATEWAY.base_url + ("/v1" + path if openai else path)
+        headers = _GATEWAY.credentials(
+            getattr(job, "owner", None), getattr(job, "request_id", None) or "v1",
+            getattr(job, "kind", KIND_TEXT))
+        headers["Content-Type"] = "application/json"
+        timeout = (10, float(CFG["llm_timeout"]) + _GATEWAY.queue_timeout)
+        return _GATEWAY_HTTP.post(url, json=payload, headers=headers, timeout=timeout,
+                                  stream=stream, allow_redirects=False)
+    if openai:
+        return req_lib.post(f"{CFG['base_url']}{path}",
+                            headers={"Authorization": "Bearer dummy",
+                                     "Content-Type": "application/json"},
+                            json=payload, timeout=CFG["llm_timeout"], stream=stream)
+    extra = {"stream": True} if stream else {}       # same call shape as before
+    return req_lib.post(f"{_ollama_native_host()}{path}", json=payload,
+                        timeout=CFG["llm_timeout"], **extra)
+
+
+def _llm_get_tags(timeout: float, path: str = "/api/tags"):
+    """GET an info endpoint of the model server (``/api/tags``, ``/api/ps``),
+    through the gateway if configured."""
+    if _GATEWAY_CONFIGURED:
+        if _GATEWAY is None:
+            raise req_lib.exceptions.ConnectionError("gateway not configured")
+        return _GATEWAY_HTTP.get(_GATEWAY.base_url + path, timeout=timeout,
+                                 headers=_GATEWAY.credentials(None, "health"),
+                                 allow_redirects=False)
+    return req_lib.get(f"{_ollama_native_host()}{path}", timeout=timeout)
 
 
 def _llm_bound(on_stop):
@@ -769,9 +863,8 @@ def _ollama_gpu_status() -> dict:
     Ollama does not report utilisation, temperature or power, so those stay
     None. Used when nvidia-smi is not available on this host.
     """
-    host = _ollama_native_host()
     try:
-        resp = req_lib.get(f"{host}/api/ps", timeout=3)
+        resp = _llm_get_tags(timeout=3, path="/api/ps")
         resp.raise_for_status()
         loaded = resp.json().get("models", []) or []
     except Exception as exc:
@@ -923,12 +1016,10 @@ def split_chunks(text: str) -> list[str]:
 
 @_llm_bound(on_stop=lambda *a, **k: None)
 def call_llm(messages: list, stop_event: threading.Event) -> str | None:
-    resp = req_lib.post(
-        f"{CFG['base_url']}/chat/completions",
-        headers={"Authorization": "Bearer dummy", "Content-Type": "application/json"},
-        json={"model": CFG["model"], "stream": True, "max_tokens": CFG["max_tokens"], "messages": messages},
-        timeout=CFG["llm_timeout"],
-        stream=True,
+    resp = _llm_post(
+        "/chat/completions", stop_event, openai=True, stream=True,
+        payload={"model": CFG["model"], "stream": True, "max_tokens": CFG["max_tokens"],
+                 "messages": messages},
     )
     collected = []
     for raw_line in resp.iter_lines():
@@ -1000,15 +1091,14 @@ def _translate_unit(text: str, lang_from: str, lang_to: str,
         if stop_event.is_set():
             return None
         try:
-            resp = req_lib.post(
-                f"{_ollama_native_host()}/api/chat",
-                json={
+            resp = _llm_post(
+                "/api/chat", stop_event, stream=False,
+                payload={
                     "model": CFG["model"],
                     "messages": [{"role": "user", "content": content}],
                     "stream": False,
                     "options": _ollama_options(),
                 },
-                timeout=CFG["llm_timeout"],
             )
             if stop_event.is_set():
                 return None
@@ -1114,16 +1204,14 @@ def _translate_unit_streaming(text: str, lang_from: str, lang_to: str,
         emitted = False
         done_received = False
         try:
-            resp = req_lib.post(
-                f"{_ollama_native_host()}/api/chat",
-                json={
+            resp = _llm_post(
+                "/api/chat", stop_event, stream=True,
+                payload={
                     "model": CFG["model"],
                     "messages": [{"role": "user", "content": content}],
                     "stream": True,
                     "options": _ollama_options(),
                 },
-                timeout=CFG["llm_timeout"],
-                stream=True,
             )
             if resp.status_code != 200:
                 last_error = f"Ollama повернула HTTP {resp.status_code}"
@@ -1218,15 +1306,14 @@ def _translate_json_segments(batch: dict, lang_to: str,
         if stop_event.is_set():
             return batch
         try:
-            resp = req_lib.post(
-                f"{_ollama_native_host()}/api/chat",
-                json={
+            resp = _llm_post(
+                "/api/chat", stop_event, stream=False,
+                payload={
                     "model": CFG["model"],
                     "messages": [{"role": "user", "content": prompt}],
                     "stream": False,
                     "options": _ollama_options(),
                 },
-                timeout=CFG["llm_timeout"],
             )
             if stop_event.is_set():
                 return batch
@@ -4202,7 +4289,7 @@ def admin_status():
     models = []
     error = None
     try:
-        resp = req_lib.get(f"{_ollama_native_host()}/api/tags", timeout=5)
+        resp = _llm_get_tags(timeout=5)
         if resp.status_code == 200:
             models = [m.get("name", "") for m in resp.json().get("models", [])]
             ollama_ok = True
@@ -4345,7 +4432,7 @@ def health(deep: bool = False):
     if not deep:
         return JSONResponse(body, headers={"Cache-Control": "no-store"})
     try:
-        resp = req_lib.get(f"{_ollama_native_host()}/api/tags", timeout=3)
+        resp = _llm_get_tags(timeout=3)
         llm_ok = resp.status_code == 200
     except Exception:
         llm_ok = False
@@ -4365,7 +4452,7 @@ def get_languages():
 @app.get("/models")
 def get_models():
     try:
-        resp = req_lib.get(f"{_ollama_native_host()}/api/tags", timeout=5)
+        resp = _llm_get_tags(timeout=5)
         if resp.status_code == 200:
             data = resp.json()
             models = [m["name"] for m in data.get("models", [])]
@@ -4443,7 +4530,8 @@ def stop_translation(request_id: str, request: Request):
         return JSONResponse({"error": "not found"}, status_code=404)
     if getattr(job, "engine", None) == "docutranslate":
         _gateway_cancel(request_id, _DOC_GATEWAY)
-    elif _GATEWAY is not None and job.kind == KIND_TEXT:
+    elif _GATEWAY is not None:
+        # text and v1 document jobs: drop their queued/running gateway calls
         _gateway_cancel(request_id)
     return JSONResponse({"ok": True})
 
@@ -4460,46 +4548,6 @@ def _text_engine() -> str:
     return "legacy" if value == "legacy" else "v2"
 
 
-# ── Ollama Gateway for the text adapter (Issue #8, docs/v2/adapters/TEXT.md) ─
-# With INTERPRES_GATEWAY_URL set, text translations call Ollama only through
-# the gateway (Bearer token, owner = HMAC of the session, job = request id)
-# and wait in its shared queue; the local LLMScheduler is not used for them,
-# so no slot is held while waiting at the gateway.  Documents keep using
-# ``base_url`` and the local scheduler until their modules move over.
-# The token comes from INTERPRES_GATEWAY_TOKEN or INTERPRES_GATEWAY_TOKEN_FILE
-# (Docker secret) only: never from translator_config.json, never logged.
-# Without a valid token the text adapter refuses to run instead of falling
-# back to Ollama directly.
-def _gateway_secret() -> str:
-    token = os.environ.get("INTERPRES_GATEWAY_TOKEN", "")
-    path = os.environ.get("INTERPRES_GATEWAY_TOKEN_FILE", "")
-    if not token and path:
-        try:
-            with open(path, encoding="utf-8") as fh:
-                token = fh.read().strip()
-        except OSError:
-            log.error("Cannot read INTERPRES_GATEWAY_TOKEN_FILE")
-    return token
-
-
-def _load_gateway() -> tuple["text_adapter.GatewayLink | None", bool]:
-    """(link, configured): configured without a link = misconfiguration."""
-    url = os.environ.get("INTERPRES_GATEWAY_URL", "").strip()
-    if not url:
-        return None, False
-    try:
-        link = text_adapter.GatewayLink(
-            url, _gateway_secret(),
-            queue_timeout=float(os.environ.get("INTERPRES_GATEWAY_QUEUE_TIMEOUT", "900")))
-    except ValueError as e:
-        # the message names the setting, never the token
-        log.error(f"Ollama Gateway disabled for text translation: {e}")
-        return None, True
-    log.info(f"Text translation uses the Ollama Gateway at {link.base_url}")
-    return link, True
-
-
-_GATEWAY, _GATEWAY_CONFIGURED = _load_gateway()
 _GATEWAY_STATES = {"waiting": "waiting", "running": "running", "stopping": "running"}
 
 
@@ -4958,6 +5006,20 @@ async def translate_file_endpoint(
         )
 
     owner = _owner(request)
+    if _DOC_ADAPTER is None and ext in _DOC_REFUSED:
+        # DocuTranslate was requested but is not usable: fail closed
+        log_stat(ip=client_ip, kind="file", filename=filename, file_ext=ext,
+                 lang_from=lang_from, lang_to=lang_to, chars=None, pages=None,
+                 duration=0, status="error", error="doc_engine_not_configured")
+
+        def refuse_doc_engine():
+            text = ("Переклад документів цього формату тимчасово недоступний: сервіс "
+                    "перекладу документів налаштовано неповністю. Зверніться до адміністратора.")
+            yield f"data: {json.dumps({'type': 'error', 'text': text}, ensure_ascii=False)}\n\n"
+            yield f"data: {json.dumps({'type': 'done'})}\n\n"
+
+        return StreamingResponse(refuse_doc_engine(), media_type="text/event-stream",
+                                 status_code=503)
     if _doc_engine_for(ext) is not None:
         return _translate_file_docutranslate(request, content, filename, ext,
                                              lang_from, lang_to, owner, client_ip)
@@ -5091,13 +5153,29 @@ _NO_STORE = {"Cache-Control": "no-store", "Pragma": "no-cache"}
 _DOC_POLL = 1.0
 
 
+_OFFICE_FORMATS = ("docx", "xlsx", "pptx")
+
+
 def _load_doc_engine():
-    if os.environ.get("INTERPRES_DOC_ENGINE", "legacy").strip().lower() != "docutranslate":
-        return None, None
+    """(adapter, gateway link, formats refused): fail closed.
+
+    If DocuTranslate is requested but cannot be used (no gateway, unreadable
+    token, bad settings, unknown INTERPRES_DOC_ENGINE value), its formats are
+    refused with an error instead of silently going to the v1 engine."""
+    engine = os.environ.get("INTERPRES_DOC_ENGINE", "").strip().lower()
+    if engine in ("", "legacy"):
+        return None, None, frozenset()
+    raw = [f.strip().lower().lstrip(".") for f in os.environ.get(
+        "INTERPRES_DOCUTRANSLATE_FORMATS", "docx").split(",") if f.strip()]
+    wanted = frozenset(raw) if raw and set(raw) <= set(_OFFICE_FORMATS) \
+        else frozenset(_OFFICE_FORMATS)
+    if engine != "docutranslate":
+        log.error("Unknown INTERPRES_DOC_ENGINE; documents refused (fail closed)")
+        return None, None, frozenset(_OFFICE_FORMATS)
     if _GATEWAY is None:
         log.error("INTERPRES_DOC_ENGINE=docutranslate needs the Ollama Gateway "
-                  "(INTERPRES_GATEWAY_URL and token); document engine disabled")
-        return None, None
+                  "(INTERPRES_GATEWAY_URL and token); documents refused (fail closed)")
+        return None, None, wanted
     from adapters.docutranslate import DocuTranslateAdapter, DocuTranslateConfig
     token = os.environ.get("INTERPRES_GATEWAY_DOC_TOKEN", "")
     path = os.environ.get("INTERPRES_GATEWAY_DOC_TOKEN_FILE", "")
@@ -5106,33 +5184,31 @@ def _load_doc_engine():
             with open(path, encoding="utf-8") as fh:
                 token = fh.read().strip()
         except OSError:
-            log.error("Cannot read INTERPRES_GATEWAY_DOC_TOKEN_FILE")
-            return None, None
+            log.error("Cannot read INTERPRES_GATEWAY_DOC_TOKEN_FILE; documents refused")
+            return None, None, wanted
     try:
         link = (text_adapter.GatewayLink(_GATEWAY.base_url, token,
                                          queue_timeout=_GATEWAY.queue_timeout)
                 if token else _GATEWAY)
-        formats = [f.strip() for f in os.environ.get(
-            "INTERPRES_DOCUTRANSLATE_FORMATS", "docx").split(",") if f.strip()]
         cfg = DocuTranslateConfig.from_mapping({
             "base_url": os.environ.get("INTERPRES_DOCUTRANSLATE_URL", "http://127.0.0.1:8010"),
             # the address DocuTranslate itself uses to reach the gateway
             "llm_base_url": os.environ.get("INTERPRES_DOCUTRANSLATE_LLM_URL")
                             or link.base_url + "/v1",
             "model": os.environ.get("INTERPRES_DOCUTRANSLATE_MODEL") or CFG["model"],
-            "formats": formats,
+            "formats": raw,
             "max_upload_bytes": int(CFG.get("max_upload_mb", 50)) * 1024 * 1024,
             "max_active_jobs": _env_int("INTERPRES_DOCUTRANSLATE_MAX_JOBS", 4, minimum=1),
             "result_ttl": float(os.environ.get("INTERPRES_DOCUTRANSLATE_RESULT_TTL", "300")),
         })
-    except ValueError as e:
-        log.error(f"DocuTranslate engine disabled: {e}")
-        return None, None
+    except (ValueError, TypeError) as e:
+        log.error(f"DocuTranslate settings invalid ({type(e).__name__}); documents refused")
+        return None, None, wanted
     log.info(f"Documents ({', '.join(cfg.formats)}) use DocuTranslate through the gateway")
-    return DocuTranslateAdapter(cfg), link
+    return DocuTranslateAdapter(cfg), link, frozenset()
 
 
-_DOC_ADAPTER, _DOC_GATEWAY = _load_doc_engine()
+_DOC_ADAPTER, _DOC_GATEWAY, _DOC_REFUSED = _load_doc_engine()
 
 
 def _doc_engine_for(ext: str):
@@ -5161,14 +5237,16 @@ def _release_doc_jobs() -> None:
 
 
 def _docx_preview(file_id: str, owner: str, data: bytes):
+    """Sanitised HTML preview within the result quotas, or None."""
     try:
         import mammoth as _mammoth
-        html_val = _mammoth.convert_to_html(io.BytesIO(data)).value
-        _results.set_preview(file_id, owner, html_val.encode("utf-8"))
-        return f"/preview/{file_id}"
+        html_val = sanitize_html(_mammoth.convert_to_html(io.BytesIO(data)).value)
     except Exception as e:
         log.warning(f"mammoth preview failed: {type(e).__name__}")
         return None
+    if not _results.set_preview(file_id, owner, html_val.encode("utf-8")):
+        return None                       # over the RAM quota: download only
+    return f"/preview/{file_id}"
 
 
 def _translate_file_docutranslate(request: Request, content: bytes, filename: str,
@@ -5251,7 +5329,12 @@ def _translate_file_docutranslate(request: Request, content: bytes, filename: st
             st_["error"] = e.code
             yield sse({"type": "error", "text": e.message})
             return
-        file_id = _results.put(owner, res.filename, res.data, res.mime)
+        try:
+            file_id = _results.put(owner, res.filename, res.data, res.mime)
+        except ResultQuotaError:
+            st_["error"] = "result_quota"
+            yield sse({"type": "error", "text": error_codes.message("result_quota")})
+            return
         st_["status"] = "success"
         yield sse({"type": "download", "url": f"/download/{file_id}",
                    "filename": res.filename, "result_id": file_id})
