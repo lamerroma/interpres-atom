@@ -158,7 +158,9 @@ class XlsxTests(unittest.TestCase):
         self.assertEqual(res.lost, 1)
 
     def test_structure_mismatch_gives_no_file(self):
-        fewer = edit_package(engine_xlsx(self.src), lambda n, t: t.replace(
+        done = engine_xlsx(ooxml_merge.prepare(self.src, "xlsx"))
+        ooxml_merge.merge(self.src, done, "xlsx")
+        fewer = edit_package(done, lambda n, t: t.replace(
             "УК Total mass, kg</ns0:t></ns0:si><ns0:si>", "УК Total mass, kg</ns0:t>")
             if n.endswith("sharedStrings.xml") else t)
         for bad in (fewer, rich_pptx(), b"not a zip"):

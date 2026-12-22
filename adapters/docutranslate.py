@@ -104,6 +104,9 @@ MSG_BAD_RESPONSE = "Сервіс перекладу документів пов�
 MSG_STRUCTURE = ("Структура перекладеного файлу не збігається з оригіналом. "
                  "Результат не видано.")
 MSG_INPUT_INVALID = "Файл пошкоджений або не є документом Office."
+MSG_FORMULAS = ("Формули цієї книги обчислюють адреси комірок (наприклад, INDIRECT) або мають "
+                "нестандартний запис, тому неможливо визначити, які тексти на них впливають. "
+                "Щоб переклад не змінив результати обчислень, документ не перекладено.")
 MSG_UNTRANSLATED = ("Мовна модель не переклала частину документа (фрагментів: {n}). "
                     "Результат не видано, щоб не підмінити переклад оригіналом. "
                     "Спробуйте пізніше.")
@@ -511,6 +514,8 @@ class DocuTranslateAdapter(DocumentAdapter):
             source = data
             try:
                 data = ooxml_merge.prepare(source, fmt)
+            except ooxml_merge.UnsafeFormulas:
+                raise UnsupportedInput(MSG_FORMULAS) from None
             except ooxml_merge.Mismatch:
                 raise UnsupportedInput(MSG_INPUT_INVALID) from None
 
