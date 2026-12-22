@@ -31,6 +31,7 @@ from adapters import (
 from adapters.docutranslate import (
     DocuTranslateAdapter,
     DocuTranslateConfig,
+    MSG_RESULT_TOO_LARGE,
     safe_output_name,
 )
 
@@ -734,6 +735,17 @@ class ResponseLimitTests(AdapterTestCase):
         self.engine.result_bytes = bomb
         with self.assertRaises(EngineRejected):
             self.adapter.result(job)
+
+    def test_result_that_needs_much_more_ram_than_the_original(self):
+        """RAM was reserved for a document like the original."""
+        job = self._finished_job()
+        dense = ooxml("docx", "<y/>" * 300_000)
+        self.assertLess(len(dense), 100_000)
+        self.engine.result_bytes = dense
+        self.cfg.max_result_bytes = len(dense)
+        with self.assertRaises(EngineRejected) as cm:
+            self.adapter.result(job)
+        self.assertEqual(cm.exception.message, MSG_RESULT_TOO_LARGE)
 
     def test_input_must_be_valid_ooxml(self):
         for data in (b"PK\x03\x04" + b"\x00" * 64, ooxml(parts=["word/document.xml"])):

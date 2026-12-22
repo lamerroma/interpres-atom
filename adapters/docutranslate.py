@@ -47,6 +47,7 @@ from typing import Any, Callable, Dict, Mapping, Optional, Tuple
 
 import requests
 
+import ooxml_limits
 from adapters import ooxml_merge
 from adapters.base import (
     AdapterError,
@@ -90,6 +91,7 @@ ALLOWED_OPTIONS = frozenset({"to_lang", "from_lang", "custom_prompt", "glossary"
 # Cap for small control responses (start, status, cancel, release, meta).
 CONTROL_MAX_BYTES = 1024 * 1024
 _READ_CHUNK = 64 * 1024
+_TREE_MARGIN = 16 * 1024 * 1024
 
 STAGE_CANCELLING = "cancelling"
 STAGE_RELEASING = "releasing"
@@ -104,6 +106,9 @@ MSG_BAD_RESPONSE = "Сервіс перекладу документів пов�
 MSG_STRUCTURE = ("Структура перекладеного файлу не збігається з оригіналом. "
                  "Результат не видано.")
 MSG_INPUT_INVALID = "Файл пошкоджений або не є документом Office."
+MSG_FORMULAS = ("Формули цієї книги обчислюють адреси комірок (наприклад, INDIRECT) або мають "
+                "нестандартний запис, тому неможливо визначити, які тексти на них впливають. "
+                "Щоб переклад не змінив результати обчислень, документ не перекладено.")
 MSG_UNTRANSLATED = ("Мовна модель не переклала частину документа (фрагментів: {n}). "
                     "Результат не видано, щоб не підмінити переклад оригіналом. "
                     "Спробуйте пізніше.")
@@ -202,6 +207,8 @@ class _Job:
     # dropped with the job or as soon as it cannot succeed any more).
     source: Optional[bytes] = field(default=None, repr=False)
     langs: Tuple[str, str] = ("", "")
+    # estimated size of the parsed original; bounds the engine's file
+    tree: int = 0
 
     def snapshot(self) -> JobStatus:
         stage = None
@@ -504,13 +511,24 @@ class DocuTranslateAdapter(DocumentAdapter):
         with self._bulk:
             return self._start(data, filename, fmt, options, payload)
 
+    def _tree(self, data: bytes) -> Optional[int]:
+        try:
+            return ooxml_limits.inspect(data, self.cfg.max_unpacked_bytes).tree
+        except (ooxml_limits.BadPackage, ooxml_limits.TooLarge):
+            return None
+
     def _start(self, data: bytes, filename: str, fmt: str,
                options: Mapping[str, Any], payload: Dict[str, Any]) -> str:
         source = None
+        tree = self._tree(data)
+        if tree is None:
+            raise UnsupportedInput(MSG_INPUT_INVALID)
         if fmt in ooxml_merge.FORMATS:
             source = data
             try:
                 data = ooxml_merge.prepare(source, fmt)
+            except ooxml_merge.UnsafeFormulas:
+                raise UnsupportedInput(MSG_FORMULAS) from None
             except ooxml_merge.Mismatch:
                 raise UnsupportedInput(MSG_INPUT_INVALID) from None
 
@@ -521,7 +539,7 @@ class DocuTranslateAdapter(DocumentAdapter):
             job_id = secrets.token_urlsafe(18)
             # Reserve the slot while the upload is in flight.
             job = _Job(job_id=job_id, task_id="", fmt=fmt,
-                       out_name="", started=self._clock())
+                       out_name="", started=self._clock(), tree=tree)
             self._jobs[job_id] = job
 
         try:
@@ -733,6 +751,10 @@ class DocuTranslateAdapter(DocumentAdapter):
             raise EngineRejected(MSG_RESULT_TOO_LARGE)
         if not is_valid_ooxml(data, job.fmt, self.cfg.max_unpacked_bytes):
             raise EngineRejected(MSG_RESULT_INVALID)
+        # the caller reserved RAM for a document like the original
+        tree = self._tree(data)
+        if tree is None or tree > 2 * job.tree + _TREE_MARGIN:
+            raise EngineRejected(MSG_RESULT_TOO_LARGE)
         warnings: Tuple[str, ...] = ()
         if job.fmt in ooxml_merge.FORMATS:
             source = job.source

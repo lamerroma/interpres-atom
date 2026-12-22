@@ -198,6 +198,10 @@ def number_warnings(found: list) -> list[str]:
     units = [t for f in found for t in f.units]
     if units:
         out.append("Перевірте одиниці вимірювання: " + _shown(units) + ".")
+    notation = [str(n) for f in found for n in f.notation]
+    if notation:
+        out.append("Числа записано як в оригіналі, але кома в них за правилами мови перекладу "
+                   "має інше значення: " + _shown(notation) + ".")
     if reordered:
         out.append(f"Перевірте порядок чисел (фрагментів: {reordered}).")
     return out

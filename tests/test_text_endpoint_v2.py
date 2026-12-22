@@ -8,9 +8,11 @@ import time
 import unittest
 from unittest.mock import patch
 
+import httpx
 from fastapi.testclient import TestClient
 
 import translate_server as server
+from tests.gateway.servers import ServerThread
 from tests.integration.fake_ollama import FakeOllama
 
 
@@ -104,59 +106,6 @@ class TextEndpointV2Tests(unittest.TestCase):
         legacy.assert_called_once()
         self.assertEqual(server._text_engine(), "v2")
 
-    def test_stop_cancels_running_translation_and_frees_ollama(self):
-        self.ollama.delay = 0.05
-        owner_client = self.client
-        owner_client.get("/limits")
-        events = []
-
-        def run():
-            with owner_client.stream("POST", "/translate", json={
-                    "text": "A long sentence to translate slowly. " * 3,
-                    "lang_from": "auto", "lang_to": "Ukrainian"}) as resp:
-                for line in resp.iter_lines():
-                    if line.startswith("data: "):
-                        events.append(json.loads(line[6:]))
-
-        t = threading.Thread(target=run)
-        t.start()
-        deadline = time.time() + 5
-        while time.time() < deadline and not any(e["type"] == "partial" for e in events):
-            time.sleep(0.02)
-        request_id = next(e["text"] for e in events if e["type"] == "id")
-        self.assertEqual(owner_client.post(f"/stop/{request_id}").status_code, 200)
-        t.join(5)
-        self.assertFalse(t.is_alive())
-        self.assertFalse(any(e["type"] == "result" for e in events))
-        self.assertEqual(events[-1]["type"], "done")
-        deadline = time.time() + 3
-        while time.time() < deadline and self.ollama.active:
-            time.sleep(0.02)
-        self.assertEqual(self.ollama.active, 0)  # generation stopped, not left running
-
-    def test_other_session_cannot_stop(self):
-        self.ollama.delay = 0.02
-        ids = []
-
-        def run():
-            with self.client.stream("POST", "/translate", json={
-                    "text": "Sentence number one. " * 3, "lang_to": "Ukrainian"}) as resp:
-                for line in resp.iter_lines():
-                    if line.startswith("data: "):
-                        e = json.loads(line[6:])
-                        if e["type"] == "id":
-                            ids.append(e["text"])
-
-        t = threading.Thread(target=run)
-        t.start()
-        deadline = time.time() + 5
-        while time.time() < deadline and not ids:
-            time.sleep(0.01)
-        other = TestClient(server.app)
-        other.get("/limits")
-        self.assertEqual(other.post(f"/stop/{ids[0]}").status_code, 404)
-        t.join(10)
-
     def test_text_is_not_logged(self):
         secret = "Confidential 4711 reactor"
         with self.assertLogs("translator", level="INFO") as logs:
@@ -164,6 +113,84 @@ class TextEndpointV2Tests(unittest.TestCase):
             with patch.dict(server.CFG, {"base_url": "http://127.0.0.1:9/v1"}):
                 self.post(secret)
         self.assertNotIn("Confidential", "\n".join(logs.output))
+
+
+class StopTests(unittest.TestCase):
+    """The Stop button over real HTTP.
+
+    ``TestClient`` runs the application to its end before it hands over the
+    first byte of a "stream", so with it /stop always came after the
+    translation (404), whatever the server did."""
+
+    def setUp(self):
+        self.ollama = FakeOllama(delay=0.05).start()
+        self.addCleanup(self.ollama.stop)
+        cfg = patch.dict(server.CFG, {"base_url": self.ollama.url + "/v1", "max_chars": 30000,
+                                      "model": "rinex20/translategemma3:12b"})
+        cfg.start()
+        self.addCleanup(cfg.stop)
+        env = patch.dict(os.environ, {"INTERPRES_TEXT_ENGINE": ""})
+        env.start()
+        self.addCleanup(env.stop)
+        self.web = ServerThread(server.app).start()
+        self.addCleanup(self.web.stop)
+        self.events = []
+
+    def browser(self):
+        client = httpx.Client(base_url=self.web.url, timeout=20, trust_env=False)
+        self.addCleanup(client.close)
+        client.get("/limits")
+        return client
+
+    def translate(self, client):
+        """Start a translation of about 5 s; returns (thread, request id)."""
+        def run():
+            with client.stream("POST", "/translate", json={
+                    "text": "A long sentence to translate slowly. " * 3,
+                    "lang_from": "auto", "lang_to": "Ukrainian"}) as resp:
+                for line in resp.iter_lines():
+                    if line.startswith("data: "):
+                        self.events.append(json.loads(line[6:]))
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        self.wait(lambda: any(e["type"] == "partial" for e in self.events) or self.ollama.active)
+        return t, next(e["text"] for e in self.events if e["type"] == "id")
+
+    def wait(self, pred, timeout=5):
+        deadline = time.time() + timeout
+        while time.time() < deadline and not pred():
+            time.sleep(0.01)
+        self.assertTrue(pred())
+
+    def test_stop_cancels_running_translation_and_frees_ollama(self):
+        client = self.browser()
+        t, request_id = self.translate(client)
+        self.assertEqual(self.ollama.active, 1)
+        self.assertEqual(client.post(f"/stop/{request_id}").status_code, 200)
+        t.join(5)
+        self.assertFalse(t.is_alive())
+        self.assertFalse(any(e["type"] in ("result", "error") for e in self.events))
+        self.assertEqual(self.events[-1]["type"], "done")
+        self.wait(lambda: self.ollama.active == 0, 3)  # generation stopped, not left running
+        self.assertEqual(len(server._active), 0)
+        self.assertEqual(client.post(f"/stop/{request_id}").status_code, 404)
+
+    def test_other_session_cannot_stop(self):
+        t, request_id = self.translate(self.browser())
+        self.assertEqual(self.browser().post(f"/stop/{request_id}").status_code, 404)
+        self.assertEqual(self.ollama.active, 1)        # still being translated
+        t.join(15)
+        self.assertTrue(any(e["type"] == "result" for e in self.events))
+
+    def test_closed_browser_stops_the_translation(self):
+        client = self.browser()
+        with client.stream("POST", "/translate", json={
+                "text": "A long sentence to translate slowly. " * 3,
+                "lang_to": "Ukrainian"}) as resp:
+            lines = resp.iter_lines()      # dropping it would close the connection
+            next(lines)
+            self.wait(lambda: self.ollama.active)
+        self.wait(lambda: self.ollama.active == 0 and len(server._active) == 0, 5)
 
 
 class TextUiStaticTests(unittest.TestCase):

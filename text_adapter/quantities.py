@@ -11,10 +11,19 @@ Rules for separators:
 * a point is decimal ("1.234" is never 1234); several points are a date,
   clause or version and are compared literally;
 * a comma is decimal unless it looks like a thousands group ("1,234").  Then
-  other numbers of the same text decide ("12.5" -> thousands, "15,7" ->
-  decimal), next the language (English -> thousands, other known languages ->
-  decimal).  If that does not settle it, the number is ambiguous and equals
-  only the same spelling, so a possible change is reported, not hidden.
+  the language decides (English -> thousands, other known languages ->
+  decimal) and, without a known language, the other numbers of the same text
+  ("12.5" -> thousands, "15,7" -> decimal).  If the two contradict each other
+  or say nothing, the number is ambiguous and never equals another value.
+
+The same spelling is not always the same number: "1,234 MPa" is 1234 in an
+English text and 1.234 in a Ukrainian one.  Documents keep the spelling of
+the source, so such numbers are listed separately (``Notation``) for the
+reader to check.
+
+A unit that disappears, appears or changes is a difference too.  Units
+written in words count ("12 мегапаскалів"), and so does the common unit of a
+range ("5-10 MPa").
 """
 
 from __future__ import annotations
@@ -44,7 +53,7 @@ _BASE_UNITS = {
     "nm": "nm нм", "um": "µm μm мкм", "mm": "mm мм", "cm": "cm см", "dm": "dm дм",
     "m": "m м", "km": "km км", "l": "l L л", "ml": "ml mL мл",
     "mg": "mg мг", "ug": "µg μg мкг", "g": "g г", "kg": "kg кг", "t": "t т",
-    "ms": "ms мс", "s": "s с", "min": "min хв", "h": "h год",
+    "ms": "ms мс", "s": "s с sec сек", "min": "min хв", "h": "h год hr hrs",
     "W": "W Вт", "kW": "kW кВт", "MW": "MW МВт", "GW": "GW ГВт",
     "Wh": "Wh Вт·год", "kWh": "kWh кВт·год", "MWh": "MWh МВт·год", "GWh": "GWh ГВт·год",
     "J": "J Дж", "kJ": "kJ кДж", "MJ": "MJ МДж",
@@ -53,7 +62,7 @@ _BASE_UNITS = {
     "N": "N Н", "kN": "kN кН", "MN": "MN МН", "ohm": "Ω Ом", "K": "K К",
     "Sv": "Sv Зв", "mSv": "mSv мЗв", "uSv": "µSv μSv мкЗв", "Gy": "Gy Гр", "mGy": "mGy мГр",
     "Bq": "Bq Бк", "kBq": "kBq кБк", "MBq": "MBq МБк", "GBq": "GBq ГБк",
-    "°C": "°C °С ℃", "°F": "°F", "%": "%", "‰": "‰", "rpm": "rpm об/хв",
+    "°C": "°C °С ℃", "°F": "°F", "°": "°", "%": "%", "‰": "‰", "rpm": "rpm об/хв",
 }
 _UNITS = {s: canon for canon, names in _BASE_UNITS.items() for s in names.split()}
 _ONE = "(?:" + "|".join(sorted(map(re.escape, _UNITS), key=len, reverse=True)) + ")"
@@ -78,6 +87,72 @@ def _canonical_unit(text: str) -> str:
                                                                        "".join(out))
 
 
+# ── units in words ──────────────────────────────────────────────────────────
+_PREFIX = {"": "", "kilo": "k", "mega": "M", "giga": "G", "hecto": "h", "milli": "m",
+           "micro": "u", "centi": "c", "deci": "d", "nano": "n",
+           "кіло": "k", "мега": "M", "гіга": "G", "гекто": "h", "мілі": "m",
+           "мікро": "u", "санти": "c", "деци": "d", "нано": "n"}
+_STEMS = {"pascal": "Pa", "watt": "W", "volt": "V", "ampere": "A", "amp": "A", "hertz": "Hz",
+          "newton": "N", "joule": "J", "sievert": "Sv", "gray": "Gy", "becquerel": "Bq",
+          "meter": "m", "metre": "m", "gram": "g", "liter": "l", "litre": "l", "second": "s",
+          "bar": "bar", "ohm": "ohm", "tonne": "t", "ton": "t", "hour": "h", "minute": "min",
+          "percent": "%", "per cent": "%", "atmosphere": "atm",
+          "паскал": "Pa", "ват": "W", "вольт": "V", "ампер": "A", "герц": "Hz",
+          "ньютон": "N", "джоул": "J", "зіверт": "Sv", "гре": "Gy", "бекерел": "Bq",
+          "метр": "m", "грам": "g", "літр": "l", "секунд": "s", "бар": "bar", "ом": "ohm",
+          "тонн": "t", "годин": "h", "хвилин": "min", "відсот": "%", "процент": "%",
+          "атмосфер": "atm"}
+
+
+def _any(words) -> str:
+    return "|".join(sorted(filter(None, words), key=len, reverse=True))
+
+
+_WORD = (rf"(?:(?P<sq{{0}}>square|квадратн\w+|кв\.)[ ]|(?P<cu{{0}}>cubic|кубічн\w+|куб\.)[ ])?"
+         rf"(?:(?P<p{{0}}>{_any(_PREFIX)})?(?P<w{{0}}>{_any(_STEMS)})[a-zа-яіїєґ]{{{{0,6}}}}"
+         r"|(?P<m{0}>м))(?![\w])")
+# "12 MPa", "12-мегапаскальний", "5-ти метрів", "20 cubic metres per hour"
+_IN_WORDS = re.compile(
+    rf"(?:{SPACE_CLASS}|-(?:ти|и|х|ма|го|й)?[ -]?)?(?:"
+    + _WORD.format(1) + r"(?:[ ](?:per|на|за|в)[ ]" + _WORD.format(2) + r")?"
+    r"|(?P<deg>degrees?|градус\w*)(?:[ ](?P<scale>C|F|Celsius|Fahrenheit|Цельсі\w+|Фаренгейт\w*)"
+    r"(?!\w))?|(?P<rpm>revolutions per minute|оберт\w* (?:за|на) хвилину))", re.IGNORECASE)
+
+
+def _unit_in_words(text: str, pos: int) -> Optional[str]:
+    m = _IN_WORDS.match(text, pos)
+    if m is None:
+        return None
+    if m["rpm"]:
+        return "rpm"
+    if m["deg"]:
+        scale = (m["scale"] or "").lower()[:1]
+        return {"c": "°C", "ц": "°C", "f": "°F", "ф": "°F"}.get(scale, "°")
+
+    def one(n: int) -> Optional[str]:
+        if not m[f"w{n}"] and not m[f"m{n}"]:
+            return None
+        power = "2" if m[f"sq{n}"] else "3" if m[f"cu{n}"] else ""
+        if m[f"m{n}"]:
+            return "m" + power if power else None      # "5 м" is a symbol, read before
+        return _PREFIX[(m[f"p{n}"] or "").lower()] + _STEMS[m[f"w{n}"].lower()] + power
+    first, second = one(1), one(2)
+    return f"{first}/{second}" if first and second else first
+
+
+# models mix look-alike letters inside one symbol ("МPa")
+_LOOKALIKE = str.maketrans("АВЕКМНОРСТХаеорсхІі", "ABEKMHOPCTXaeopcxIi")
+_FOLDED = {s.translate(_LOOKALIKE): canon for s, canon in _UNITS.items()}
+_MIXED = re.compile(rf"{SPACE_CLASS}?([^\W\d_]{{2,4}})(?!\w)")
+
+
+def _mixed_unit(text: str, pos: int) -> Optional[str]:
+    m = _MIXED.match(text, pos)
+    if m and re.search("[A-Za-z]", m[1]) and re.search("[А-Яа-яІі]", m[1]):
+        return _FOLDED.get(m[1].translate(_LOOKALIKE))
+    return None
+
+
 @dataclass(frozen=True)
 class Quantity:
     text: str                 # as written, with its sign
@@ -85,7 +160,9 @@ class Quantity:
     unit: Optional[str]       # canonical unit if it is a known one
     start: int                # the number itself in the text
     end: int
-    unit_end: int             # end of the unit (== end without a known unit)
+    unit_end: int             # end of the unit symbol (== end without one)
+    shared: Optional[str] = None   # unit of the next number in "5-10 MPa"
+    abbreviated: bool = False      # a short word follows that is not a known unit
 
 
 def comma_style(text: str, lang: str = "") -> Optional[str]:
@@ -102,12 +179,15 @@ def comma_style(text: str, lang: str = "") -> Optional[str]:
             commas = True
         elif n.count(",") > 1 and _THOUSANDS_COMMA.fullmatch(n) or n.count(".") == 1:
             points = True
-    if commas != points:
-        return DECIMAL if commas else THOUSANDS
+    seen = DECIMAL if commas else THOUSANDS if points else None
     name = (lang or "").strip().lower()
     if name in ("", "auto"):
-        return DECIMAL if re.search(r"[а-яіїєґ]", text, re.IGNORECASE) else None
-    return THOUSANDS if name in ("en", "english", "англійська") else DECIMAL
+        expected = DECIMAL if re.search(r"[а-яіїєґ]", text, re.IGNORECASE) else seen
+    else:
+        expected = THOUSANDS if name in ("en", "english", "англійська") else DECIMAL
+    if commas and points or seen and seen != expected:
+        return None
+    return expected
 
 
 def value_key(number: str, style: Optional[str] = None) -> str:
@@ -131,20 +211,37 @@ def value_key(number: str, style: Optional[str] = None) -> str:
     return n.replace(",", ".")
 
 
-def find(text: str, lang: str = "", style: Optional[str] = None) -> list[Quantity]:
-    """Numbers of ``text`` in order, each with its sign and known unit."""
-    style = style or comma_style(text, lang)
-    out = []
-    for m in NUM.finditer(text):
+_JOINT = re.compile(r"\s*(?:[-–—÷…,;/xх×*]|\.{2,3}|to|through|and|or|до|і|й|та|або)?"
+                    r"\s*(?:[-−–+±]|\+/[-−–])?\s*", re.IGNORECASE)
+_SHORT_WORD = re.compile(rf"{SPACE_CLASS}?[^\W\d_]{{1,4}}(?!\w)")
+
+
+def find(text: str, lang: str = "", style: Optional[str] = "") -> list[Quantity]:
+    """Numbers of ``text`` in order, each with its sign and known unit.
+
+    ``style`` is the result of ``comma_style`` if it is known already (None:
+    ambiguous)."""
+    style = comma_style(text, lang) if style == "" else style
+    out: list[Quantity] = []
+    matches = list(NUM.finditer(text))
+    shared = None
+    for i in range(len(matches) - 1, -1, -1):          # a range takes the unit after it
+        m = matches[i]
         sign = ""
         s = _SIGN.search(text[max(0, m.start() - 8):m.start()])
         if s:
             sign = "-" if s["w"] or s["s"] in "-−–" else "±"
         u = _UNIT.match(text, m.end())
-        out.append(Quantity(sign + m.group(0), sign + value_key(m.group(0), style),
-                            _canonical_unit(u["u"]) if u else None,
-                            m.start(), m.end(), u.end() if u else m.end()))
-    return out
+        unit = _canonical_unit(u["u"]) if u else \
+            _unit_in_words(text, m.end()) or _mixed_unit(text, m.end())
+        joined = i + 1 < len(matches) and \
+            _JOINT.fullmatch(text, m.end(), matches[i + 1].start())
+        shared = (unit or shared) if joined else unit
+        out.append(Quantity(sign + m.group(0), sign + value_key(m.group(0), style), unit,
+                            m.start(), m.end(), u.end() if u else m.end(),
+                            None if unit else shared,
+                            not unit and bool(_SHORT_WORD.match(text, m.end()))))
+    return out[::-1]
 
 
 def blank_units(text: str) -> str:
@@ -174,22 +271,73 @@ def _cancel(a: list, b: list, key) -> tuple[list, list]:
     return rest[0], rest[1]
 
 
-def difference(src: list[Quantity], out: list[Quantity]) -> tuple[list, list]:
-    """(missing, extra) as multisets of values.  The same spelling is always
-    the same number; other spellings are equal if their values are."""
-    a, b = _cancel(src, out, lambda q: _SPACES.sub(" ", q.text))
-    return _cancel(a, b, lambda q: q.key)
+@dataclass(frozen=True)
+class Notation:
+    """One spelling that means different values in the two languages."""
+    text: str
+    source: str               # values as read in the source and in the translation
+    result: str
+
+    def __str__(self) -> str:
+        return f"{self.text} ({self.source} → {self.result})"
+
+
+def _readable(key: str) -> str:
+    if not key.startswith("?"):
+        return key
+    return f"{key[1:].replace(',', '')} або {key[1:].replace(',', '.')}"
+
+
+def difference(src: list[Quantity], out: list[Quantity]) -> tuple[list, list, list]:
+    """(missing, extra, notation) as multisets of values.
+
+    Numbers with the same spelling and another value ("1,234" from English to
+    Ukrainian) are in ``notation``, not in the first two lists."""
+    a, b = _cancel(src, out, lambda q: q.key)
+    missing, extra = _cancel(a, b, _spelling)
+    read = {_spelling(q): q.key for q in b}
+    same = Counter(map(_spelling, a)) - Counter(map(_spelling, missing))
+    values = {_spelling(q): q.key for q in a}
+    notation = [Notation(t, _readable(values[t]), _readable(read[t])) for t in same.elements()]
+    return missing, extra, notation
+
+
+def _spelling(q: Quantity) -> str:
+    return _SPACES.sub(" ", q.text)
+
+
+def _same_unit(a: Optional[str], b: Optional[str]) -> bool:
+    return a == b or "°" in (a, b) and {a, b} <= {"°", "°C", "°F"}
 
 
 def changed_units(src: list[Quantity], out: list[Quantity]) -> list[str]:
-    """"12.5 MPa → 12.5 kPa": the value is there, but with another known unit.
-
-    A unit written in words or unknown here is not judged."""
+    """Numbers that are there, but whose unit was changed, lost or added:
+    "12.5 MPa → kPa", "12 MPa → без одиниці", "12 → MPa"."""
     found = []
+    keys = {q.key for q in src}
+    spelled = {_spelling(q): q.key for q in src}
+    theirs: dict[str, list[Quantity]] = {}
+    for q in out:
+        key = q.key if q.key in keys else spelled.get(_spelling(q))
+        theirs.setdefault(key, []).append(q)
     for key in dict.fromkeys(q.key for q in src):
-        want = Counter(q.unit for q in src if q.key == key and q.unit)
-        have = Counter(q.unit for q in out if q.key == key and q.unit)
-        text = next(q.text for q in src if q.key == key)
-        for u, v in zip((want - have).elements(), (have - want).elements()):
-            found.append(f"{text} {u} → {v}")
+        mine = [q for q in src if q.key == key]
+        have = theirs.get(key, [])
+        for same in (lambda a, b: _same_unit(a.unit, b.unit),
+                     lambda a, b: _same_unit(a.unit or a.shared, b.unit or b.shared)):
+            for a in list(mine):
+                b = next((b for b in have if same(a, b)), None)
+                if b is not None:
+                    mine.remove(a)
+                    have.remove(b)
+        # a changed unit first, then lost ones, then added ones
+        for a in sorted(mine, key=lambda q: not q.unit):
+            b = next((b for b in have if a.unit and b.unit), None) or \
+                next((b for b in have if bool(a.unit) != bool(b.unit)), None)
+            if b is None:
+                continue
+            have.remove(b)
+            if a.unit or not (a.abbreviated or a.shared or b.unit == "h"):
+                found.append(f"{a.text} {a.unit or ''}".rstrip()
+                             + f" → {b.unit or 'без одиниці'}")
     return found

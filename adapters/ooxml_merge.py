@@ -14,23 +14,36 @@ files, that loses things a technical document must keep:
 So the engine's file is used only as a list of translated texts.  They are
 written into the text nodes of the source package; every other byte
 (formulas, numbers, styles, merged cells, relations, media) is copied from
-the source.  If the texts of the two files do not line up, :class:`Mismatch`
-is raised and no document is given out.
+the source.
+
+Every text node of the copy that goes to the engine carries an id, and the
+translation is taken from the node with the same id.  For XLSX the address of
+every text cell must also lead to the same id in both files.  A lost,
+repeated or moved id, or a text where an empty one was sent, means that the
+translation cannot be attributed with certainty: :class:`Mismatch` is raised
+and no document is given out.
+
+Texts that formulas depend on (``adapters/xlsx_formulas.py``) stay as in the
+source.  If that cannot be decided, :class:`UnsafeFormulas` is raised before
+any model call.
 
 All work is done in RAM.  Nothing is logged here.
 """
 
 from __future__ import annotations
 
+import hashlib
 import io
 import posixpath
 import re
 import zipfile
 from dataclasses import dataclass, field
-from typing import Callable, Iterable, Optional
+from itertools import zip_longest
+from typing import Callable, Iterable, Iterator, Optional
 
 from lxml import etree
 
+from adapters import xlsx_formulas
 from postprocess import restore_numbers
 from text_adapter import checks
 
@@ -43,6 +56,8 @@ _R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 _XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
 _WORKSHEET = re.compile(r"xl/worksheets/[^/]+\.xml")
 _CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
+# id of a text node; exists only in the copy that is sent to the engine
+_ID = "iaid"
 _LETTER = re.compile(r"[^\W\d_]")
 # one word of capitals and digits: a tag, grade or part number
 _CODE = re.compile(r"(?=[^\d]*\d)[A-Z0-9][A-Z0-9./\-_:+]*")
@@ -50,6 +65,10 @@ _CODE = re.compile(r"(?=[^\d]*\d)[A-Z0-9][A-Z0-9./\-_:+]*")
 
 class Mismatch(Exception):
     """The two packages do not have the same text structure."""
+
+
+class UnsafeFormulas(Mismatch):
+    """It cannot be told which texts the formulas of the workbook read."""
 
 
 @dataclass
@@ -128,6 +147,52 @@ def _rels(zf: zipfile.ZipFile, part: str) -> dict:
             posixpath.normpath(posixpath.join(folder, target))
         out[rel.get("Id")] = (rel.get("Type", "").rsplit("/", 1)[-1], path)
     return out
+
+
+# ── ids ─────────────────────────────────────────────────────────────────────
+def _mark(groups: list[list], prefix: str) -> None:
+    """Give every text node of a cell or paragraph its id."""
+    for g, nodes in enumerate(groups):
+        for t, node in enumerate(nodes):
+            node.set(_ID, f"{prefix}.{g}.{t}")
+
+
+def _match(source: list[list], result: list[list], prefix: str) -> tuple[list, list[int]]:
+    """Nodes of ``result`` in the order of ``source``, and for each group of
+    ``result`` the number of its source group (-1: a group without text).
+
+    Whatever the order of the XML is, each group must come back whole and
+    exactly once."""
+    found: list = [None] * len(source)
+    where = []
+    for nodes in result:
+        if not nodes:
+            where.append(-1)
+            continue
+        m = re.fullmatch(rf"{re.escape(prefix)}\.(\d{{1,9}})\.0", nodes[0].get(_ID) or "")
+        g = int(m[1]) if m else len(source)
+        if g >= len(source) or found[g] is not None or len(nodes) != len(source[g]) or any(
+                n.get(_ID) != f"{prefix}.{g}.{t}" for t, n in enumerate(nodes)):
+            raise Mismatch("text ids")
+        found[g] = nodes
+        where.append(g)
+    for g, nodes in enumerate(source):
+        if found[g] is None:
+            if nodes:
+                raise Mismatch("text ids")
+            found[g] = []
+    return found, where
+
+
+def _must_be_blank(nodes: list) -> None:
+    """The engine got no text here, so it must not return one."""
+    if any((n.text or "").strip() for n in nodes):
+        raise Mismatch("unexpected text")
+
+
+def _digest(source: bytes) -> str:
+    """Ties the ids to one document."""
+    return hashlib.sha256(source).hexdigest()[:10]
 
 
 # ── texts ───────────────────────────────────────────────────────────────────
@@ -239,9 +304,11 @@ class _UsedByFormulas:
 
     def literal(self, value: str) -> None:
         value = re.sub(r"^(?:<>|<=|>=|=|<|>)", "", value)      # COUNTIF criteria
-        if not _LETTER.search(value):
-            return
-        if re.search(r"(?<!~)[*?]", value):
+        wild = re.search(r"(?<!~)[*?]", value)
+        if not _LETTER.search(value) and not (wild and value.strip("*") not in ("", "?")):
+            return                          # "?*" is any text, before and after
+        self.exact.add(_norm(value))
+        if wild:
             self.patterns.add(_norm(value))
             if len(self.patterns) > _MAX_PATTERNS:
                 raise Mismatch("too many wildcard criteria")
@@ -276,97 +343,380 @@ def _wildcard(pattern: str, text: str) -> bool:
     return all(tok == "*" for tok in tokens[p:])
 
 
-_FORMULA_TAGS = {"f", "formula", "formula1", "formula2", "calculatedColumnFormula",
-                 "totalsRowFormula", "definedName"}
-
-
-def _scan_formulas(zf: zipfile.ZipFile, name: str, used: _UsedByFormulas) -> bool:
-    """Collect what the formulas of a part use; True if it has inline strings."""
-    inline = False
-    in_list = False
+# ── workbook scan ───────────────────────────────────────────────────────────
+def _stream(zf: zipfile.ZipFile, name: str, tags: tuple, events: tuple = ("end",)) -> Iterator:
     try:
         with zf.open(name) as fh:
-            for event, el in etree.iterparse(fh, events=("start", "end"),
-                                             resolve_entities=False, no_network=True,
-                                             load_dtd=False, huge_tree=False):
-                if not isinstance(el.tag, str):
-                    continue
-                tag = etree.QName(el).localname
-                if event == "start":
-                    inline = inline or (tag == "c" and el.get("t") == "inlineStr")
-                    if tag == "dataValidation":
-                        in_list = el.get("type") == "list"
-                    continue
-                if tag in _FORMULA_TAGS:
-                    used.formula("".join(el.itertext()), is_list=in_list)
-                elif tag == "cfRule" and el.get("text"):
-                    used.literal(f"*{el.get('text')}*")
-                elif tag in ("filter", "customFilter") and el.get("val"):
-                    used.literal(el.get("val"))
-                elif tag == "dataValidation":
-                    in_list = False
-                elif tag == "row":
-                    el.clear()
-                    while el.getprevious() is not None:
-                        del el.getparent()[0]
+            yield from etree.iterparse(fh, events=events, tag=tags, resolve_entities=False,
+                                       no_network=True, load_dtd=False, huge_tree=False)
     except (etree.XMLSyntaxError, zipfile.BadZipFile, KeyError) as e:
         raise Mismatch(type(e).__name__) from None
+
+
+def _cells(zf: zipfile.ZipFile, name: str, others: tuple = ()) -> Iterator[tuple]:
+    """(row, column, element) of every cell; (0, 0, element) for ``others``.
+
+    Addresses may be omitted in the file.  They must grow, as Excel requires:
+    with a repeated address nobody can tell which cell is meant."""
+    row = col = 0
+    row_tag, cell_tag = f"{{{_S}}}row", f"{{{_S}}}c"
+    for event, el in _stream(zf, name, (row_tag, cell_tag, *others), ("start", "end")):
+        if el.tag == row_tag:
+            if event == "start":
+                number = el.get("r")
+                new = int(number) if number and number.isdigit() else row + 1
+                if new <= row:
+                    raise Mismatch("cell order")
+                row, col = new, 0
+            else:
+                el.clear()
+                while el.getprevious() is not None:
+                    del el.getparent()[0]
+        elif event == "end":
+            if el.tag != cell_tag:
+                yield 0, 0, el
+                continue
+            ref = el.get("r")
+            if ref:
+                r, new = _position(ref)
+            else:
+                r, new = row, col + 1
+            if r != row or new <= col:
+                raise Mismatch("cell order")
+            col = new
+            yield row, col, el
+
+
+def _position(ref: str) -> tuple[int, int]:
+    try:
+        return xlsx_formulas.cell_position(ref)
+    except xlsx_formulas.Unresolvable:
+        raise Mismatch("cell address") from None
+
+
+def _shared_index(cell) -> int:
+    value = cell.findtext(f"{{{_S}}}v") or ""
+    if not value.strip().isdigit():
+        raise Mismatch("string index")
+    return int(value)
+
+
+def _text_cells(zf: zipfile.ZipFile, name: str, shared: list, inline: list) -> Iterator[tuple]:
+    """(row, column, string) of every cell with a text; ``shared`` and
+    ``inline`` tell what each shared string and each inline string is."""
+    n = 0
+    for row, col, el in _cells(zf, name):
+        kind = el.get("t")
+        if kind == "s":
+            i = _shared_index(el)
+            if i >= len(shared):
+                raise Mismatch("string index")
+            yield row, col, shared[i]
+        elif kind == "inlineStr" and el.find(f"{{{_S}}}is") is not None:
+            if n >= len(inline):
+                raise Mismatch("inline strings")
+            yield row, col, inline[n]
+            n += 1
+
+
+@dataclass
+class _Scan:
+    used: _UsedByFormulas
+    tables: list                   # table parts
+    strings: list                  # parts with cell strings
+    sheets: dict                   # worksheet part -> sheet name
+
+
+def _sheet_names(zf: zipfile.ZipFile, workbook) -> list[tuple[str, str]]:
+    """(name, part) in tab order; sheets nobody lists get their part name."""
+    rels = _rels(zf, "xl/workbook.xml")
+    out = [(el.get("name", ""), rels.get(el.get(f"{{{_R}}}id"), ("", ""))[1])
+           for el in workbook.iter(f"{{{_S}}}sheet")]
+    known = {part for _, part in out}
+    return out + [(n, n) for n in zf.namelist()
+                  if _WORKSHEET.fullmatch(n) and n not in known]
+
+
+def _scan_workbook(zf: zipfile.ZipFile) -> _Scan:
+    """Find the texts that formulas, lists, rules and filters depend on."""
+    try:
+        return _scan(zf)
+    except xlsx_formulas.Unresolvable as e:
+        raise UnsafeFormulas(str(e)) from None
+
+
+def _scan(zf: zipfile.ZipFile) -> _Scan:
+    names, used = zf.namelist(), _UsedByFormulas()
+    workbook = _parse(zf, "xl/workbook.xml")
+    sheets = _sheet_names(zf, workbook)
+    book = xlsx_formulas.Workbook([n for n, _ in sheets], _norm)
+    for el in workbook.iter(f"{{{_S}}}definedName"):
+        text, scope = "".join(el.itertext()), el.get("localSheetId")
+        used.formula(text)
+        if scope is None or scope.isdigit() and int(scope) < len(sheets):
+            sheet = sheets[int(scope)][0].casefold() if scope else ""
+            book.names[sheet, el.get("name", "").casefold()] = text
+
+    tables = [n for n in names if n.startswith("xl/tables/") and n.endswith(".xml")]
+    worksheets = {part: name for name, part in sheets if _WORKSHEET.fullmatch(part)
+                  and part in names}
+    owner = {p: sheet for part, sheet in worksheets.items()
+             for kind, p in _rels(zf, part).values() if kind == "table"}
+    for n in tables:
+        root = _parse(zf, n)
+        for el in root.iter(f"{{{_S}}}calculatedColumnFormula", f"{{{_S}}}totalsRowFormula"):
+            used.formula("".join(el.itertext()))
+        if n in owner:
+            table = xlsx_formulas.Table(
+                owner[n].casefold(), xlsx_formulas.parse_box(root.get("ref", "")),
+                tuple(_norm(c.get("name") or "") for c in root.iter(f"{{{_S}}}tableColumn")))
+            for name in (root.get("name"), root.get("displayName")):
+                if name:
+                    book.tables[name.casefold()] = table
+        _scan_filters(root, used)
+
+    tracker = xlsx_formulas.Tracker(book)
+    strings = [n for n in names if n == "xl/sharedStrings.xml"]
+    strings += [part for part, sheet in worksheets.items()
+                if _scan_sheet(zf, part, sheet, used, tracker)]
+    for n in names:
+        if re.fullmatch(r"xl/pivotCache/pivotCacheDefinition\d*\.xml", n):
+            for el in _parse(zf, n).iter(f"{{{_S}}}worksheetSource"):
+                _pivot_source(el, book, tracker)
+    _keep_protected(zf, tracker.finish(), worksheets, strings, used)
+    return _Scan(used, tables, strings, worksheets)
+
+
+def _pivot_source(el, book, tracker) -> None:
+    """A refreshed pivot table finds its items and filters by their text."""
+    target = el.get("name") or el.get("ref") or ""
+    sheet = el.get("sheet") or ""
+    if el.get(f"{{{_R}}}id") or not target:
+        return                                              # another workbook
+    prefix = "'" + sheet.replace("'", "''") + "'!" if sheet else ""
+    for _, ref in book.dependencies(prefix + target, sheet):
+        tracker.protect(ref.sheet, (ref.r1, ref.c1, ref.r2, ref.c2))
+
+
+def _scan_filters(root, used: _UsedByFormulas) -> None:
+    for el in root.iter("{*}filter", "{*}customFilter"):
+        if el.get("val"):
+            used.literal(el.get("val"))
+
+
+_RULES = tuple("{*}" + t for t in ("conditionalFormatting", "dataValidation", "autoFilter"))
+
+
+def _scan_sheet(zf: zipfile.ZipFile, part: str, sheet: str, used: _UsedByFormulas,
+                tracker: "xlsx_formulas.Tracker") -> bool:
+    """Collect what the formulas of a sheet use; True if it has inline strings."""
+    inline = False
+    masters: dict[str, list] = {}                # shared formulas: (cell, text)
+    followers: dict[str, list] = {}
+    f_tag = f"{{{_S}}}f"
+    for row, col, el in _cells(zf, part, _RULES):
+        if not row:
+            kind = etree.QName(el).localname
+            if kind == "autoFilter":
+                _scan_filters(el, used)
+            elif kind == "dataValidation":
+                _scan_validation(el, sheet, used, tracker)
+            else:
+                _scan_conditions(el, sheet, used, tracker)
+            continue
+        inline = inline or el.get("t") == "inlineStr"
+        f = el.find(f_tag)
+        if f is None:
+            continue
+        text, kind, box = f.text or "", f.get("t"), f.get("ref")
+        used.formula(text)
+        if kind == "shared":
+            key = f.get("si") or ""
+            followers.setdefault(key, []).append((row, col))
+            if text:
+                masters.setdefault(key, []).append(((row, col), text))
+        elif kind == "dataTable":
+            for attr in ("r1", "r2"):
+                if f.get(attr):
+                    tracker.protect(sheet, xlsx_formulas.parse_box(f.get(attr)))
+        elif text and kind == "array" and box:
+            tracker.array(sheet, xlsx_formulas.parse_box(box), text)
+        elif text:
+            tracker.cell(sheet, row, col, text)
+    for key, cells in followers.items():
+        if key not in masters:
+            raise xlsx_formulas.Unresolvable("shared formula without a text")
+        for origin, text in masters[key]:
+            tracker.fill(sheet, origin, cells, text)
     return inline
 
 
-def _scan_workbook(zf: zipfile.ZipFile) -> tuple[_UsedByFormulas, list, list]:
-    """(texts used by formulas, table parts, parts with cell strings)."""
-    names, used = zf.namelist(), _UsedByFormulas()
-    tables = [n for n in names if n.startswith("xl/tables/") and n.endswith(".xml")]
-    for n in ["xl/workbook.xml", *tables]:
-        _scan_formulas(zf, n, used)
-    strings = [n for n in names if n == "xl/sharedStrings.xml"]
-    strings += [n for n in names if _WORKSHEET.fullmatch(n) and _scan_formulas(zf, n, used)]
-    return used, tables, strings
+def _areas(el) -> list[tuple]:
+    text = el.get("sqref") or " ".join("".join(c.itertext()) for c in el
+                                       if isinstance(c.tag, str)
+                                       and etree.QName(c).localname == "sqref")
+    return [xlsx_formulas.parse_box(x) for x in text.split()]
+
+
+def _formulas(el) -> list[str]:
+    """Formula texts inside a rule; in extensions they are one level deeper."""
+    return ["".join(x.itertext()) for x in el.iter("{*}formula", "{*}formula1", "{*}formula2",
+                                                   "{http://schemas.microsoft.com/office/excel"
+                                                   "/2006/main}f")
+            if not (etree.QName(x).localname != "f" and len(x))]
+
+
+def _scan_validation(el, sheet: str, used: _UsedByFormulas, tracker) -> None:
+    boxes = _areas(el)
+    for text in _formulas(el):
+        used.formula(text, is_list=el.get("type") == "list")
+        if boxes and text:
+            tracker.condition(sheet, boxes, text, strict=False)
+
+
+_TEXT_RULES = {"containsText": "*{}*", "notContainsText": "*{}*", "beginsWith": "{}*",
+               "endsWith": "*{}"}
+_NO_TEXT_RULES = {"containsBlanks", "notContainsBlanks", "containsErrors", "notContainsErrors"}
+
+
+def _scan_conditions(el, sheet: str, used: _UsedByFormulas, tracker) -> None:
+    boxes = _areas(el)
+    if not boxes:
+        return
+    for rule in el.iter("{*}cfRule"):
+        kind, texts = rule.get("type"), _formulas(rule)
+        for text in texts:
+            used.formula(text)
+        if kind in _TEXT_RULES and rule.get("text"):
+            used.literal(_TEXT_RULES[kind].format(rule.get("text")))
+            continue
+        if kind in _NO_TEXT_RULES:
+            continue
+        whole = kind in ("duplicateValues", "uniqueValues") or kind in _TEXT_RULES
+        if kind == "cellIs":
+            literal = {tracker.book.literal_kind(t) for t in texts}
+            if literal == {"num"} or literal == {"text"} and \
+                    rule.get("operator") in ("equal", "notEqual"):
+                continue                         # compared with a kept literal
+            whole = True
+        if whole:
+            for box in boxes:
+                tracker.protect(sheet, box)
+        for text in filter(None, texts):
+            tracker.condition(sheet, boxes, text)
+
+
+def _keep_protected(zf, regions: dict, worksheets: dict, strings: list,
+                    used: _UsedByFormulas) -> None:
+    """The text of a protected cell is kept wherever it occurs, so that equal
+    texts stay equal."""
+    if not any(True for _ in regions):
+        return
+    shared: list[str] = []
+    if "xl/sharedStrings.xml" in strings:
+        shared = ["".join(_texts(g)) for g in _string_groups(_parse(zf, "xl/sharedStrings.xml"))]
+    for part, sheet in worksheets.items():
+        region = regions.get(sheet.casefold())
+        if region is None:
+            continue
+        inline = ["".join(_texts(g)) for g in _string_groups(_parse(zf, part))] \
+            if part in strings else []
+        for row, col, text in _text_cells(zf, part, shared, inline):
+            if (row, col) in region and not _fixed(text):
+                used.exact.add(_norm(text))
+
+
+def _blank(nodes: list) -> None:
+    for node in nodes:
+        node.text = ""
+
+
+def _xlsx_drawings(names: list[str]) -> list[str]:
+    return [n for n in names
+            if n.startswith("xl/drawings/") and n.endswith(".xml") and n.count("/") == 2]
 
 
 def _prepare_xlsx(source: bytes) -> bytes:
-    """The copy sent to the engine, without the texts that must not change.
+    """The copy sent to the engine: with ids, and without the texts that must
+    not change.
 
     That saves model calls, and the engine treats a chunk that comes back
     unchanged (a list of tags or numbers) as a failed translation.  The copy
     is never given out."""
-    parts = {}
+    parts, digest = {}, _digest(source)
     with _open(source) as zf:
-        used, tables, with_strings = _scan_workbook(zf)
-        for name in with_strings:
-            root = parts[name] = _parse(zf, name)
-            for nodes in _string_groups(root):
+        scan = _scan_workbook(zf)
+        for number, name in enumerate(scan.strings):
+            root = _parse(zf, name)
+            groups = _string_groups(root)
+            _mark(groups, f"{digest}.{number}")
+            for nodes in groups:
                 whole = "".join(_texts(nodes))
-                if _fixed(whole) or whole in used:
-                    for node in nodes:
-                        node.text = ""
-        for name in tables:
-            root = parts[name] = _parse(zf, name)
+                if _fixed(whole) or whole in scan.used:
+                    _blank(nodes)
+            parts[name] = _dump(root)
+        for name in scan.tables:
+            root = _parse(zf, name)
             for col in root.iter(f"{{{_S}}}tableColumn"):
                 col.set("name", "")             # renamed after the header cells
-        return _rewrite(zf, {n: _dump(r) for n, r in parts.items()})
+            parts[name] = _dump(root)
+        for number, name in enumerate(_xlsx_drawings(zf.namelist())):
+            root = _parse(zf, name)
+            _prepare_drawing(root, f"{digest}.d{number}")
+            parts[name] = _dump(root)
+        return _rewrite(zf, parts)
+
+
+def _same_cells(a: zipfile.ZipFile, b: zipfile.ZipFile, worksheets: Iterable[str],
+                groups: dict, where: dict) -> None:
+    """Every cell must show the string that has the ids of its source string.
+
+    Order and indexes of the shared strings may differ, the text at a cell
+    address may not."""
+    shared = "xl/sharedStrings.xml"
+
+    def numbers(part: str) -> list[tuple]:
+        return [(part, i if g else -1) for i, g in enumerate(groups.get(part, ()))]
+
+    for name in worksheets:
+        mine = _text_cells(a, name, numbers(shared), numbers(name))
+        theirs = _text_cells(b, name, [(shared, i) for i in where.get(shared, ())],
+                             [(name, i) for i in where.get(name, ())])
+        if any(x != y for x, y in zip_longest(mine, theirs)):
+            raise Mismatch("cells")
 
 
 def _merge_xlsx(source: bytes, result: bytes, report: _Report) -> bytes:
+    digest = _digest(source)
     with _open(source) as a, _open(result) as b:
         names = a.namelist()
         if sorted(names) != sorted(b.namelist()):
             raise Mismatch("parts")
-        used, tables, with_strings = _scan_workbook(a)
+        scan = _scan_workbook(a)
+        used = scan.used
         roots, cells = {}, []                    # cells: (nodes, source, new, lost)
-        for n in with_strings:
+        groups, where = {}, {}
+        for number, n in enumerate(scan.strings):
             roots[n] = _parse(a, n)
-            src, out = _string_groups(roots[n]), _string_groups(_parse(b, n))
-            if [len(g) for g in src] != [len(g) for g in out]:
-                raise Mismatch("strings")
-            for nodes, translated in zip(src, out):
+            groups[n] = _string_groups(roots[n])
+            found, where[n] = _match(groups[n], _string_groups(_parse(b, n)),
+                                     f"{digest}.{number}")
+            for nodes, translated in zip(groups[n], found):
                 old = _texts(nodes)
-                new, lost = (old, 0) if _fixed("".join(old)) else \
-                    _merge_texts(old, _texts(translated))
+                whole = "".join(old)
+                if _fixed(whole) or whole in used:
+                    _must_be_blank(translated)
+                    new, lost = old, 0
+                else:
+                    new, lost = _merge_texts(old, _texts(translated))
                 cells.append((nodes, old, new, lost))
+        _same_cells(a, b, scan.sheets, groups, where)
 
-        table_roots = {n: _parse(a, n) for n in tables}
+        # a translation must not start to match a literal of a formula
+        used.exact |= {_norm("".join(old)) for _, old, new, _ in cells
+                       if old != new and "".join(new) in used}
+
+        table_roots = {n: _parse(a, n) for n in scan.tables}
         final = _settle_table_names(table_roots.values(), cells, used)
 
         for nodes, old, new, lost in cells:
@@ -390,11 +740,10 @@ def _merge_xlsx(source: bytes, result: bytes, report: _Report) -> bytes:
             if changed:
                 parts[n] = _dump(root)
 
-        for n in names:
-            if n.startswith("xl/drawings/") and n.endswith(".xml") and n.count("/") == 2:
-                new = _merge_drawing(_parse(a, n), _parse(b, n), report)
-                if new is not None:
-                    parts[n] = new
+        for number, n in enumerate(_xlsx_drawings(names)):
+            new = _merge_drawing(_parse(a, n), _parse(b, n), f"{digest}.d{number}", report)
+            if new is not None:
+                parts[n] = new
         return _rewrite(a, parts)
 
 
@@ -436,16 +785,24 @@ def _settle_table_names(tables, cells, used: _UsedByFormulas) -> dict:
         used.exact |= bad
 
 
-def _merge_drawing(src, out, report: _Report) -> Optional[bytes]:
+def _prepare_drawing(root, prefix: str) -> None:
+    groups = _paragraphs(root)
+    _mark(groups, prefix)
+    for nodes in groups:
+        if _fixed("".join(_texts(nodes))):
+            _blank(nodes)
+
+
+def _merge_drawing(src, out, prefix: str, report: _Report) -> Optional[bytes]:
     """DrawingML part (slide, notes, XLSX text boxes); None if unchanged."""
-    a, b = _paragraphs(src), _paragraphs(out)
-    if [len(p) for p in a] != [len(p) for p in b]:
-        raise Mismatch("paragraphs")
+    groups = _paragraphs(src)
+    found, _ = _match(groups, _paragraphs(out), prefix)
     changed = False
-    for nodes, translated in zip(a, b):
+    for nodes, translated in zip(groups, found):
         old = _texts(nodes)
         whole = "".join(old)
         if _fixed(whole):
+            _must_be_blank(translated)
             continue
         new, lost = _merge_texts(old, _texts(translated), _joined(nodes))
         report.text(whole, "".join(new), lost)
@@ -519,9 +876,11 @@ def _prepare_pptx(source: bytes) -> bytes:
     (``baseline``) per distinct look.  The engine joins neighbouring runs with
     the same marker into one segment and keeps the others apart, which it does
     not do for bold, italic and underline.  The copy is never given out."""
-    parts = {}
+    parts, digest = {}, _digest(source)
     with _open(source) as zf:
-        for name in dict.fromkeys(filter(None, _slide_parts(zf))):
+        for number, name in enumerate(_slide_parts(zf)):
+            if not name or name in parts:
+                continue
             root = _parse(zf, name)
             looks: dict[bytes, int] = {b"": 0}
             for run in root.iter(f"{{{_A}}}r"):
@@ -530,10 +889,7 @@ def _prepare_pptx(source: bytes) -> bytes:
                 if props is not None:
                     run.remove(props)
                 run.insert(0, etree.Element(f"{{{_A}}}rPr", baseline=str(code)))
-            for nodes in _paragraphs(root):
-                if _fixed("".join(_texts(nodes))):
-                    for node in nodes:
-                        node.text = ""
+            _prepare_drawing(root, f"{digest}.{number}")
             parts[name] = _dump(root)
         return _rewrite(zf, parts)
 
@@ -543,10 +899,12 @@ def _merge_pptx(source: bytes, result: bytes, report: _Report) -> bytes:
         src, out = _slide_parts(a), _slide_parts(b)
         if [bool(x) for x in src] != [bool(x) for x in out]:
             raise Mismatch("slides")
-        parts = {}
-        for mine, theirs in zip(src, out):
-            if mine and mine not in parts:
-                new = _merge_drawing(_parse(a, mine), _parse(b, theirs), report)
+        parts, digest = {}, _digest(source)
+        for number, (mine, theirs) in enumerate(zip(src, out)):
+            if mine and mine not in src[:number]:
+                # the ids name the place of the slide: a swapped slide fails
+                new = _merge_drawing(_parse(a, mine), _parse(b, theirs),
+                                     f"{digest}.{number}", report)
                 if new is not None:
                     parts[mine] = new
         return _rewrite(a, parts)
@@ -555,7 +913,8 @@ def _merge_pptx(source: bytes, result: bytes, report: _Report) -> bytes:
 # ── public API ──────────────────────────────────────────────────────────────
 def prepare(source: bytes, fmt: str) -> bytes:
     """The package to send to the engine.  Raises :class:`Mismatch` if the
-    source cannot be read, so a bad file fails before any model call."""
+    source cannot be read (:class:`UnsafeFormulas` if its formulas cannot be
+    followed), so a bad file fails before any model call."""
     return {"xlsx": _prepare_xlsx, "pptx": _prepare_pptx}[fmt](source)
 
 

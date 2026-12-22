@@ -35,15 +35,19 @@ docker compose up -d
 docker compose exec ollama-gateway python -c "import urllib.request as u;r=u.Request('http://127.0.0.1:11435/gateway/v1/status',headers={'Authorization':'Bearer '+open('/run/secrets/gateway_monitor_token').read().strip()});print(u.urlopen(r).read().decode())"
 ```
 
+## Лабораторне приймання
+
+Повний шлях «веб → DocuTranslate → шлюз → Ollama» перевіряється за [`docs/v2/LAB_BETA1.md`](../../docs/v2/LAB_BETA1.md). `compose.lab.yaml` лише на час перевірки відкриває стан шлюзу на `127.0.0.1` цього хоста.
+
 ## XLSX і PPTX
 
-Типово через DocuTranslate іде лише DOCX. Після лабораторного приймання (`docs/v2/adapters/DOCUTRANSLATE.md`, «XLSX і PPTX»):
+Типово через DocuTranslate іде лише DOCX. Після лабораторного приймання (`docs/v2/LAB_BETA1.md`):
 
 ```bash
 INTERPRES_DOCUTRANSLATE_FORMATS=docx,xlsx,pptx docker compose up -d interpres-atom
 ```
 
-Спершу оновіть шлюз (`docker compose build && docker compose up -d`): перевірка адреси моделі потребує шлюзу 0.2.0, якщо `INTERPRES_DOCUTRANSLATE_LLM_URL` відрізняється від `INTERPRES_GATEWAY_URL`.
+Спершу оновіть шлюз (`docker compose build && docker compose up -d`): Interpres-Atom працює лише зі шлюзом 0.2.0 або новішим, бо перед роботою перевіряє його справжність. Зі старим шлюзом тексти й документи відхиляються.
 
 ## Відкат
 

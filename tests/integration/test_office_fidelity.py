@@ -73,6 +73,24 @@ def test_xlsx_formulas_give_the_same_results(ia, tmp_path):  # noqa: F811
     assert values[0]["Summary!D1"] == pytest.approx(60.0123)   # SUM(Limits[Value])
 
 
+def test_text_read_by_a_formula(ia):  # noqa: F811
+    """PR #17 audit: LEFT(A1,1)="A" was TRUE before and FALSE after."""
+    from tests.test_xlsx_formulas import workbook
+    out, log = translate(ia, workbook({"C1": '=LEFT(A1,1)="A"'}), "status.xlsx")
+    texts = xlsx_texts(out)
+    assert texts["Data!A1"] == "Accepted"
+    assert texts["Data!A2"] == "[UK] Gate valve"
+    assert any("формули" in t for t in log)
+
+
+def test_unresolvable_formula_is_refused_before_the_model(ia, ollama):  # noqa: F811
+    from tests.test_xlsx_formulas import workbook
+    run = Stream(session(ia), doc=workbook({"C1": '=LEN(INDIRECT("A"&D1))'}),
+                 name="a.xlsx").join()
+    assert "INDIRECT" in run.of("error")[0]["text"] and not run.of("download")
+    assert ollama.doc_prompts == []
+
+
 def test_pptx(ia, ollama, docutranslate):  # noqa: F811
     src = rich_pptx()
     out, _ = translate(ia, src, "report.pptx")
