@@ -1,0 +1,7 @@
+# Laboratory acceptance only (docs/v2/LAB_BETA1.md): the gateway's status is
+# reachable from this host, not from the network.  Every request still needs a
+# token.  Remove after the check: docker compose up -d
+services:
+  ollama-gateway:
+    ports:
+      - "127.0.0.1:11435:11435"

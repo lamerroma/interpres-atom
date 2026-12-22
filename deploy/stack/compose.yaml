@@ -66,6 +66,7 @@ services:
       # RAM: all uploads being received or translated, and finished results.
       # Together with the short peaks of encoding they must fit mem_limit.
       INTERPRES_INPUT_MAX_MB: ${INTERPRES_INPUT_MAX_MB:-200}
+      INTERPRES_PARSE_MAX_MB: ${INTERPRES_PARSE_MAX_MB:-640}
       INTERPRES_RESULT_MAX_MB: ${INTERPRES_RESULT_MAX_MB:-640}
       # documents through DocuTranslate (rollback: INTERPRES_DOC_ENGINE=legacy)
       INTERPRES_DOC_ENGINE: ${INTERPRES_DOC_ENGINE:-docutranslate}
