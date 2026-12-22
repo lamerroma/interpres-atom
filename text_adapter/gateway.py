@@ -12,7 +12,10 @@ credentials and talks to the gateway's job API:
 * ``cancel(job)`` -> ``DELETE /gateway/v1/jobs/{job}``: stops the job's
   queued and running calls and makes the gateway refuse late retries (409);
 * ``job_state(job)`` -> ``GET /gateway/v1/jobs/{job}`` for the queue
-  position shown to the user.
+  position shown to the user;
+* ``verified()`` -> the address of this link really is a gateway that knows
+  our token.  It is asked before the token or a text is sent there, so an
+  address that leads to Ollama itself or to another service gets neither.
 
 The token is read by the caller from the environment or a secret file; it
 is never written to disk, logged or shown (``repr`` hides it).  Transport is
@@ -27,6 +30,7 @@ import http.client
 import json
 import logging
 import secrets
+import time
 from typing import Optional
 from urllib.parse import quote, urlsplit
 
@@ -39,6 +43,8 @@ log = logging.getLogger("translator.text_adapter")
 
 KIND_TEXT = "text"
 _MAX_BODY = 64 * 1024
+# how long a confirmed address is trusted before it is asked again
+_VERIFIED_SECONDS = 30.0
 
 
 def openai_base(url: str) -> str:
@@ -67,6 +73,7 @@ class GatewayLink:
         self._salt = salt or secrets.token_hex(16)
         self.timeout = float(timeout)
         self.queue_timeout = float(queue_timeout)
+        self._verified_until = 0.0
 
     def __repr__(self) -> str:
         return f"GatewayLink({self.base_url!r})"
@@ -105,37 +112,68 @@ class GatewayLink:
         """True if ``llm_url`` (OpenAI-style, ending in ``/v1``) is an address
         of this same gateway process.
 
-        The plain address of this link needs no request.  Any other address
-        must prove it: both addresses are asked for the gateway instance.  The
-        token is not sent, so asking Ollama or a stranger by mistake reveals
-        nothing.  Fails closed: no answer or a wrong one is False."""
+        Nothing is taken on trust, not even the plain address of this link:
+        it could be Ollama itself after a wrong setting.  Each address is
+        asked for the gateway instance.  The token is not sent, so asking a
+        stranger by mistake reveals nothing.  Fails closed: no answer or a
+        wrong one is False."""
         try:
             base = openai_base(llm_url)
         except ValueError:
             return False
-        if base == self.base_url:
-            return True
-        there = self._instance(base)
-        return there is not None and there == self._instance(self.base_url)
+        here = self._instance(self.base_url)
+        if here is None:
+            return False
+        return base == self.base_url or self._instance(base) == here
+
+    def verified(self) -> bool:
+        """True if the address of this link has shown that it is a gateway
+        with our token.  Asked again every half a minute; a failure is not
+        remembered, so a restarted gateway is accepted at once."""
+        return self.problem() is None
+
+    def problem(self) -> Optional[str]:
+        """None if verified, else "unreachable" or "identity"."""
+        if time.monotonic() < self._verified_until:
+            return None
+        status, instance = self._ask(self.base_url)
+        if status is None:
+            return "unreachable"
+        if instance is None:
+            log.error("The gateway address did not confirm its identity; nothing was sent. "
+                      "Check INTERPRES_GATEWAY_URL, the token and the gateway version (0.2.0+)")
+            return "identity"
+        self._verified_until = time.monotonic() + _VERIFIED_SECONDS
+        return None
 
     def _instance(self, base: str) -> Optional[str]:
+        return self._ask(base)[1]
+
+    def _ask(self, base: str) -> tuple[Optional[int], Optional[str]]:
+        """(HTTP status or None, gateway instance if it proved to know the
+        token)."""
         nonce = secrets.token_hex(16)
-        data = self._request("GET", base, IDENTITY_PATH,
-                             identity_request(self._token, nonce), "identity check")
+        status, data = self._request("GET", base, IDENTITY_PATH,
+                                     identity_request(self._token, nonce), "identity check")
         if not isinstance(data, dict):
-            return None
+            return status, None
         instance, proof = data.get("instance"), data.get("proof")
         if not isinstance(instance, str) or not isinstance(proof, str):
-            return None
+            return status, None
         want = identity_answer(self._token, nonce, instance)
-        return instance if hmac.compare_digest(want.encode(), proof.encode()) else None
+        return status, instance if hmac.compare_digest(want.encode(), proof.encode()) else None
 
     def _call(self, method: str, job: str):
+        if not self.verified():
+            return None
         return self._request(method, self.base_url,
                              f"/gateway/v1/jobs/{quote(job_tag(job), safe='')}",
-                             gateway_headers(self._token), "job API")
+                             gateway_headers(self._token), "job API")[1]
 
-    def _request(self, method: str, base: str, path: str, headers: dict, what: str):
+    def _request(self, method: str, base: str, path: str, headers: dict,
+                 what: str) -> tuple:
+        """(HTTP status, JSON); (None, None) without an answer."""
+        status = None
         url = urlsplit(base)
         cls = (http.client.HTTPSConnection if url.scheme == "https"
                else http.client.HTTPConnection)
@@ -143,13 +181,14 @@ class GatewayLink:
         try:
             conn.request(method, url.path + path, headers={**headers, "Connection": "close"})
             resp = conn.getresponse()
+            status = resp.status
             body = resp.read(_MAX_BODY + 1)
             if resp.status != 200 or len(body) > _MAX_BODY:
                 log.warning("Gateway %s %s answered HTTP %s", what, method, resp.status)
-                return None
-            return json.loads(body)
+                return status, None
+            return status, json.loads(body)
         except (OSError, http.client.HTTPException, ValueError) as e:
             log.warning("Gateway %s %s failed: %s", what, method, type(e).__name__)
-            return None
+            return status, None
         finally:
             conn.close()

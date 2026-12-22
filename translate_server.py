@@ -55,6 +55,7 @@ if _missing_opt:
     )
 
 import requests as req_lib
+from starlette.concurrency import run_in_threadpool
 from fastapi import FastAPI, UploadFile, File, Form, Request
 from fastapi.responses import HTMLResponse, StreamingResponse, JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
@@ -71,7 +72,9 @@ from session_store import (
 import glossary as glossary_mod
 import postprocess
 import request_limits
-from ollama_gateway.budget import MemoryBudget
+import ooxml_limits
+from job_stream import JobStream
+from ollama_gateway.budget import BudgetExceeded, MemoryBudget
 import error_codes
 from html_sanitize import PREVIEW_CSP, sanitize_html
 from llm_scheduler import KIND_FILE, KIND_TEXT, LLMScheduler, SchedulerStopped
@@ -658,6 +661,14 @@ _GATEWAY_HTTP = req_lib.Session()
 _GATEWAY_HTTP.trust_env = False      # the token never goes through an env proxy
 
 
+def _check_gateway() -> None:
+    """Raise unless the configured address is our gateway (fail closed)."""
+    if _GATEWAY is None:
+        raise req_lib.exceptions.ConnectionError("gateway not configured")
+    if not _GATEWAY.verified():
+        raise req_lib.exceptions.ConnectionError("gateway identity not confirmed")
+
+
 def _llm_post(path: str, job, *, payload: dict, stream: bool = False,
               openai: bool = False):
     """POST to the model server for a v1 engine.
@@ -668,8 +679,7 @@ def _llm_post(path: str, job, *, payload: dict, stream: bool = False,
     request's stop event) and waits in the gateway queue; a misconfigured
     gateway fails closed instead of calling Ollama directly."""
     if _GATEWAY_CONFIGURED:
-        if _GATEWAY is None:
-            raise req_lib.exceptions.ConnectionError("gateway not configured")
+        _check_gateway()
         url = _GATEWAY.base_url + ("/v1" + path if openai else path)
         headers = _GATEWAY.credentials(
             getattr(job, "owner", None), getattr(job, "request_id", None) or "v1",
@@ -692,8 +702,7 @@ def _llm_get_tags(timeout: float, path: str = "/api/tags"):
     """GET an info endpoint of the model server (``/api/tags``, ``/api/ps``),
     through the gateway if configured."""
     if _GATEWAY_CONFIGURED:
-        if _GATEWAY is None:
-            raise req_lib.exceptions.ConnectionError("gateway not configured")
+        _check_gateway()
         return _GATEWAY_HTTP.get(_GATEWAY.base_url + path, timeout=timeout,
                                  headers=_GATEWAY.credentials(None, "health"),
                                  allow_redirects=False)
@@ -759,6 +768,12 @@ INPUT_MAX_MB = _env_int("INTERPRES_INPUT_MAX_MB", 256, 1)
 UPLOAD_TIMEOUT = _env_int("INTERPRES_UPLOAD_TIMEOUT", 300, 1)
 _FORM_OVERHEAD = 256 * 1024                    # multipart headers and form fields
 _input_budget = MemoryBudget(INPUT_MAX_MB * _MIB + _FORM_OVERHEAD, max_requests=200)
+# An Office file grows many times when it is unpacked and parsed: a 10 KB file
+# can need hundreds of MB.  That memory is reserved separately, by an estimate
+# made before any engine opens the file (ooxml_limits).
+PARSE_MAX_MB = _env_int("INTERPRES_PARSE_MAX_MB", 768, 16)
+_MAX_UNPACKED = 512 * _MIB                     # sum of the parts of one file
+_parse_budget = MemoryBudget(PARSE_MAX_MB * _MIB, max_requests=200)
 _UPLOAD_PATHS = frozenset({"/translate-file", "/admin/glossary"})
 
 
@@ -4329,6 +4344,7 @@ def admin_status():
         "active_jobs": len(_active),
         "stored_results": len(_results),
         "input_memory": _input_budget.snapshot(),
+        "parse_memory": _parse_budget.snapshot(),
         "queued_jobs": _llm.stats()["waiting"],
         "llm_slots": _llm.stats(),
         "jobs_by_kind": _active.count_by_kind(),
@@ -4695,6 +4711,11 @@ def _translate_v2(req: "TranslateRequest", request: Request):
             # events from the adapter's heartbeat.
 
             try:
+                problem = _GATEWAY.problem() if _GATEWAY is not None else None
+                if problem:
+                    raise text_adapter.EngineUnavailable(
+                        "Шлюз мовної моделі не підтвердив свою справжність, текст не надіслано. "
+                        "Зверніться до адміністратора." if problem == "identity" else None)
                 events = translator.translate(req.text, req.lang_from,
                                               req.lang_to, stop_event)
                 with closing(events):
@@ -4739,8 +4760,7 @@ def _translate_v2(req: "TranslateRequest", request: Request):
                 status=final_status, error=final_error,
             )
 
-    return StreamingResponse(generate(), media_type="text/event-stream",
-                             headers={"Cache-Control": "no-store"})
+    return JobStream(generate(), headers={"Cache-Control": "no-store"})
 
 
 @app.post("/translate")
@@ -4851,7 +4871,7 @@ def translate(req: TranslateRequest, request: Request):
                 error=final_error,
             )
 
-    return StreamingResponse(generate(), media_type="text/event-stream")
+    return JobStream(generate())
 
 
 @app.post("/translate-html")
@@ -4975,7 +4995,7 @@ def translate_html(req: TranslateHtmlRequest, request: Request):
                 status=final_status, error=final_error,
             )
 
-    return StreamingResponse(generate(), media_type="text/event-stream")
+    return JobStream(generate())
 
 
 async def _read_upload_limited(file: UploadFile, max_bytes: int) -> bytes | None:
@@ -5036,9 +5056,58 @@ async def translate_file_endpoint(
 
         return StreamingResponse(refuse_doc_engine(), media_type="text/event-stream",
                                  status_code=503)
-    if _doc_engine_for(ext) is not None:
-        return _translate_file_docutranslate(request, content, filename, ext,
-                                             lang_from, lang_to, owner, client_ip)
+    parse_lease, refusal = await _reserve_parsing(content, ext)
+    if refusal is not None:
+        status, code, text = refusal
+        log_stat(ip=client_ip, kind="file", filename=filename, file_ext=ext,
+                 lang_from=lang_from, lang_to=lang_to, chars=None, pages=None,
+                 duration=0, status="error", error=code)
+        return _refuse_file(status, text)
+    try:
+        if _doc_engine_for(ext) is not None:
+            response = _translate_file_docutranslate(request, content, filename, ext, lang_from,
+                                                     lang_to, owner, client_ip, parse_lease)
+        else:
+            response = _translate_file_builtin(request, content, filename, base, ext, lang_from,
+                                               lang_to, owner, client_ip, parse_lease)
+    except BaseException:
+        parse_lease.release()
+        raise
+    if not isinstance(response, JobStream):      # refused: too many jobs
+        parse_lease.release()
+    return response
+
+
+def _refuse_file(status: int, text: str) -> StreamingResponse:
+    body = (f"data: {json.dumps({'type': 'error', 'text': text}, ensure_ascii=False)}\n\n"
+            f"data: {json.dumps({'type': 'done'})}\n\n")
+    return StreamingResponse(iter([body]), media_type="text/event-stream", status_code=status,
+                             headers={"Retry-After": "60"} if status == 503 else None)
+
+
+async def _reserve_parsing(content: bytes, ext: str):
+    """(lease, None), or (None, (HTTP status, code, message)) if the unpacked
+    document does not fit into the memory for parsing."""
+    try:
+        if ext not in _OFFICE_FORMATS:
+            return _parse_budget.acquire(), None
+        package = await run_in_threadpool(ooxml_limits.inspect, content, _MAX_UNPACKED)
+        need = ooxml_limits.working_memory(package, ext, _doc_engine_for(ext) is not None)
+        if need > _parse_budget.max_bytes:
+            raise ooxml_limits.TooLarge("parsed size")
+        return _parse_budget.acquire(need), None
+    except ooxml_limits.BadPackage:
+        return None, (200, "file_unreadable", error_codes.message("file_unreadable"))
+    except ooxml_limits.TooLarge:
+        return None, (413, "file_too_large", "Після розпакування документ завеликий для "
+                      "перекладу. Розділіть його на частини.")
+    except BudgetExceeded:
+        return None, (503, "server_busy", request_limits.MSG_BUSY)
+
+
+def _translate_file_builtin(request: Request, content: bytes, filename: str, base: str,
+                            ext: str, lang_from: str, lang_to: str, owner: str, client_ip,
+                            parse_lease):
     request_id, stop_event, rejected = _start_job(request, KIND_FILE)
     if rejected:
         return rejected
@@ -5150,7 +5219,7 @@ async def translate_file_endpoint(
                 error=final_error,
             )
 
-    return StreamingResponse(generate(), media_type="text/event-stream")
+    return JobStream(generate(), on_close=parse_lease.release, heavy=True)
 
 
 _NO_STORE = {"Cache-Control": "no-store", "Pragma": "no-cache"}
@@ -5273,7 +5342,7 @@ def _docx_preview(file_id: str, owner: str, data: bytes):
 
 def _translate_file_docutranslate(request: Request, content: bytes, filename: str,
                                   ext: str, lang_from: str, lang_to: str,
-                                  owner: str, client_ip):
+                                  owner: str, client_ip, parse_lease):
     from adapters.base import AdapterError, JobState
 
     adapter, link = _DOC_ADAPTER, _DOC_GATEWAY
@@ -5395,8 +5464,8 @@ def _translate_file_docutranslate(request: Request, content: bytes, filename: st
                      duration=round(time.time() - started, 2),
                      status=state["status"], error=state["error"])
 
-    return StreamingResponse(generate(), media_type="text/event-stream",
-                             headers={"Cache-Control": "no-store"})
+    return JobStream(generate(), on_close=parse_lease.release, heavy=True,
+                     headers={"Cache-Control": "no-store"})
 
 
 @app.get("/download/{file_id}")

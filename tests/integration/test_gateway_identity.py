@@ -19,6 +19,7 @@ from fastapi.testclient import TestClient
 
 import text_adapter
 import translate_server as server
+from adapters.docutranslate import DocuTranslateAdapter, DocuTranslateConfig
 from ollama_gateway.app import create_app
 from ollama_gateway.client import IDENTITY_PATH, identity_request
 from ollama_gateway.config import Client, Settings
@@ -163,6 +164,79 @@ def test_hand_set_ollama_address_stops_the_document(gateway, ollama):
     assert "адміністратора" in error and "127.0.0.1" not in error
     assert not [e for e in events if e["type"] == "download"]
     assert dt.seen == [] and ollama.doc_prompts == []
+
+
+# ── the main address (INTERPRES_GATEWAY_URL) ────────────────────────────────
+def test_main_address_must_prove_itself(ollama, gateway):
+    """PR #17 audit: the address of the link itself was taken on trust."""
+    assert text_adapter.GatewayLink(gateway.url, DT).verified()
+    for url, problem in ((ollama.url, "identity"),
+                         (f"http://127.0.0.1:{free_port()}", "unreachable")):
+        link = text_adapter.GatewayLink(url, DT)
+        assert not link.leads_here(url + "/v1") and link.problem() == problem
+    wrong_token = text_adapter.GatewayLink(gateway.url, "y" * 24)
+    assert wrong_token.problem() == "identity"
+    assert not wrong_token.leads_here(gateway.url + "/v1")
+
+
+def test_job_api_of_a_stranger_never_sees_the_token():
+    fake = Recorder()
+    try:
+        link = text_adapter.GatewayLink(fake.url, DT)
+        assert link.cancel("job") is None and link.job_state("job") is None
+        assert {p for p, _ in fake.seen} == {IDENTITY_PATH} and DT not in json.dumps(fake.seen)
+    finally:
+        fake.close()
+
+
+def test_confirmation_is_repeated(gateway):
+    link = text_adapter.GatewayLink(gateway.url, DT)
+    calls = []
+    ask = link._ask
+    with patch.object(link, "_ask", side_effect=lambda base: calls.append(base) or ask(base)):
+        assert link.verified() and link.verified()
+        assert len(calls) == 1                         # not before every model call
+        link._verified_until = 0
+        link.base_url = "http://127.0.0.1:1"           # it is gone meanwhile
+        assert not link.verified() and not link.verified()
+        assert len(calls) == 3                         # a failure is not remembered
+
+
+@pytest.mark.parametrize("kind", ["text", "legacy text", "txt file", "docx"])
+def test_main_address_of_ollama_stops_every_kind_of_work(ollama, kind):
+    """INTERPRES_GATEWAY_URL set to Ollama itself: Ollama has no tokens and
+    would simply answer, past the shared queue."""
+    ollama.prompts.clear()
+    ollama.doc_prompts.clear()
+    spy = Recorder()
+    link = text_adapter.GatewayLink(ollama.url, IA)
+    adapter = DocuTranslateAdapter(
+        DocuTranslateConfig.from_mapping({"base_url": spy.url, "llm_base_url": ollama.url + "/v1"}),
+        llm_check=lambda: link.leads_here(ollama.url + "/v1"))
+    env = {"INTERPRES_TEXT_ENGINE": "legacy" if kind == "legacy text" else ""}
+    try:
+        with patch.object(server, "_GATEWAY", link), patch.dict("os.environ", env), \
+                patch.dict(server.CFG, {"retry": 0, "llm_timeout": 5}), \
+                patch.object(server, "_GATEWAY_CONFIGURED", True), \
+                patch.object(server, "_DOC_ADAPTER", adapter), \
+                patch.object(server, "_DOC_GATEWAY", link):
+            client = TestClient(server.app)
+            client.get("/limits")
+            if kind in ("text", "legacy text"):
+                resp = client.post("/translate", json={"text": "Close the valve.",
+                                                       "lang_to": "Ukrainian"})
+            else:
+                name, data = ("a.txt", b"Close the valve.") if kind == "txt file" \
+                    else ("a.docx", short_docx())
+                resp = client.post("/translate-file", data={"lang_to": "Ukrainian"},
+                                   files={"file": (name, data)})
+            assert client.get("/health?deep=1").status_code == 503
+    finally:
+        spy.close()
+    events = [json.loads(x[6:]) for x in resp.text.splitlines() if x.startswith("data: ")]
+    assert [e for e in events if e["type"] == "error"], events
+    assert not [e for e in events if e["type"] in ("result", "download")]
+    assert ollama.prompts == [] and ollama.doc_prompts == [] and spy.seen == []
 
 
 def test_server_settings(gateway):
