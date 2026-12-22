@@ -14,6 +14,7 @@ import uuid
 import zipfile
 
 import requests
+from lxml import etree
 from urllib3.exceptions import NewConnectionError, ProtocolError
 
 from adapters import (
@@ -39,17 +40,34 @@ MAIN = {"docx": "word/document.xml", "xlsx": "xl/workbook.xml",
         "pptx": "ppt/presentation.xml"}
 
 
+WORD = ('<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        "<w:body><w:p><w:r><w:t>{}</w:t></w:r></w:p></w:body></w:document>")
+
+
 def ooxml(fmt="docx", text="synthetic", parts=None):
     """Minimal OOXML-shaped ZIP (structure only, enough for the adapter)."""
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         for name in parts if parts is not None else ["[Content_Types].xml", MAIN[fmt]]:
-            zf.writestr(name, f"<x>{text}</x>")
+            zf.writestr(name, WORD.format(text) if name == MAIN["docx"] else f"<x>{text}</x>")
     return buf.getvalue()
 
 
+def translated(data):
+    """What the engine makes of an uploaded copy."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(data)) as src, zipfile.ZipFile(buf, "w") as dst:
+        for item in src.infolist():
+            dst.writestr(item, src.read(item).replace(b"source", b"translated"))
+    return buf.getvalue()
+
+
+def text_of(data):
+    with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        return "".join(etree.fromstring(zf.read(MAIN["docx"])).itertext())
+
+
 DOCX = ooxml("docx", "source")
-RESULT = ooxml("docx", "translated")
 BASE = "http://dt.test:8010"
 
 
@@ -107,7 +125,7 @@ class FakeDocuTranslate:
         self.uploads = []
         # endpoint name -> list of exceptions or FakeResponse to emit first
         self.faults = {}
-        self.result_bytes = RESULT
+        self.result_bytes = None         # None: the uploaded copy, translated
         self.responses = []
         self.slow_cancel = False
 
@@ -147,7 +165,7 @@ class FakeDocuTranslate:
         self.tasks[task_id] = {
             "is_processing": True, "cancelled": False, "error_flag": False,
             "download_ready": False, "progress_percent": 0,
-            "fmt": payload["workflow_type"],
+            "fmt": payload["workflow_type"], "content": content,
         }
         return FakeResponse(200, {"task_started": True, "task_id": task_id,
                                   "message": "started"})
@@ -188,7 +206,8 @@ class FakeDocuTranslate:
             return FakeResponse(404, {"detail": "missing"})
         return FakeResponse(200, {
             "file_type": rest[1], "filename": "document.docx",
-            "content": base64.b64encode(self.result_bytes).decode(),
+            "content": base64.b64encode(
+                self.result_bytes or translated(t["content"])).decode(),
         })
 
     def _post_cancel(self, rest):
@@ -272,7 +291,7 @@ class LifecycleTests(AdapterTestCase):
         self.assertTrue(st.result_ready)
 
         res = self.adapter.result(job)
-        self.assertEqual(res.data, RESULT)
+        self.assertEqual(text_of(res.data), "translated")
         self.assertEqual(res.filename, "Звіт реактора_uk.docx")
         self.assertTrue(res.mime.endswith("wordprocessingml.document"))
 
@@ -698,7 +717,7 @@ class ResponseLimitTests(AdapterTestCase):
 
     def test_decoded_result_over_limit_rejected(self):
         job = self._finished_job()
-        self.cfg.max_result_bytes = len(RESULT) - 1
+        self.cfg.max_result_bytes = 100
         with self.assertRaises(EngineRejected):
             self.adapter.result(job)
 
@@ -880,7 +899,7 @@ class CompletionVerificationTests(AdapterTestCase):
     def test_clean_statistics_succeed(self):
         job, st = self.finish_with(GOOD_STATS)
         self.assertEqual(st.state, JobState.SUCCEEDED)
-        self.assertEqual(self.adapter.result(job).data, RESULT)
+        self.assertEqual(text_of(self.adapter.result(job).data), "translated")
 
     def test_no_text_document_succeeds(self):
         empty = {"glossary": None,

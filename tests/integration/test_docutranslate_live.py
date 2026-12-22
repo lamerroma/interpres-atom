@@ -30,7 +30,7 @@ import requests
 from adapters import EngineRejected, JobState, UnsupportedInput
 from adapters.docutranslate import DocuTranslateAdapter, DocuTranslateConfig
 from text_adapter.checks import compare
-from tests.integration.office_checks import check_pptx, check_xlsx
+from tests.integration.office_checks import check_docx, check_pptx, check_xlsx
 from tests.integration.synthetic_office import rich_pptx, rich_xlsx
 from tests.integration.synthetic_docs import NUMBERS, long_docx, short_docx, structure
 
@@ -111,10 +111,11 @@ class DocuTranslateLiveTests(unittest.TestCase):
         a, b = structure(src), structure(out)
         self.assertEqual(a["tables"], b["tables"])
         self.assertEqual(a["cells"], b["cells"])
-        self.assertGreaterEqual(b["paragraphs"], a["paragraphs"] * 0.9)
+        self.assertEqual(a["paragraphs"], b["paragraphs"])
         if FAKE_LLM:
             self.assertIn("[UK]", b["text"])
             self.assertEqual([n for n in NUMBERS if n in a["text"] and n not in b["text"]], [])
+            check_docx(src, out)
             return
         # values, not spellings: "12,5 МПа" is "12.5 MPa"
         issues = compare(a["text"], b["text"], "English", "Ukrainian")
@@ -187,8 +188,8 @@ class DocuTranslateLiveTests(unittest.TestCase):
         bad = buf.getvalue()
         try:
             job = self.adapter.start(bad, "broken.docx")
-        except EngineRejected:
-            return  # rejected at upload: also acceptable
+        except (EngineRejected, UnsupportedInput):
+            return  # rejected before or at upload: also acceptable
         task_id = self._engine_task_ids()[job]
         st = self._wait(job, timeout=120)
         self.assertEqual(st.state, JobState.FAILED)

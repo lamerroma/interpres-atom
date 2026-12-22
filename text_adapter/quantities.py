@@ -2,7 +2,8 @@
 
 Two spellings of one value are equal ("1 234" = "1234", "12.5" = "12,5",
 "12.5 MPa" = "12,5 МПа"); everything that changes the value, its sign, its
-precision or its unit is a difference.  Nothing here rewrites a document.
+precision or its unit is a difference.  ``restore_spelling`` writes equal
+values as in the source, all other functions only compare.
 
 Rules for separators:
 
@@ -242,6 +243,49 @@ def find(text: str, lang: str = "", style: Optional[str] = "") -> list[Quantity]
                             None if unit else shared,
                             not unit and bool(_SHORT_WORD.match(text, m.end()))))
     return out[::-1]
+
+
+# the end of a word or code that the number belongs to: "V." in "V.2.6", "W-"
+_IN_CODE = re.compile(r"(?:[^\W\d_][\w.\-/:]*[.\-/:]|[\w.,/])$")
+
+
+def _by_value(text: str, lang: str) -> dict[str, list]:
+    """Matches of the numbers of ``text`` by value, without those in codes."""
+    style, out = comma_style(text, lang), {}
+    for m in NUM.finditer(text):
+        key = value_key(m.group(0), style)
+        if key[0] not in "=?" and not _IN_CODE.search(text[max(0, m.start() - 40):m.start()]):
+            out.setdefault(key, []).append(m)
+    return out
+
+
+def restore_spelling(src: str, out: str, lang_from: str = "", lang_to: str = "") -> str:
+    """Write the numbers of ``out`` as ``src`` writes the same values.
+
+    Only the spelling can change, never a value: ambiguous numbers and parts
+    of codes are left alone.  A value that ``src`` spells in several ways is
+    restored in order, if it occurs as often in ``out``."""
+    theirs = _by_value(src, lang_from)
+    edits = []
+    for key, found in _by_value(out, lang_to).items() if theirs else ():
+        forms = [m.group(0) for m in theirs.get(key, ())]
+        if len(set(forms)) == 1:
+            forms = forms[:1] * len(found)
+        if len(forms) == len(found):
+            edits += [(m.start(), m.end(), f) for m, f in zip(found, forms)]
+    for start, end, form in sorted(edits, reverse=True):
+        out = out[:start] + form + out[end:]
+    return out
+
+
+def changed_unit_name(src: str, out: str) -> Optional[str]:
+    """"mm → м" if ``src`` is only a unit, as in a column "Unit", and ``out``
+    is only another one.  Single letters and "min" may mean something else."""
+    name, new = src.strip(), out.strip()
+    a, b = _UNIT.fullmatch(name), _UNIT.fullmatch(new)
+    if a is None or b is None or len(name) < 2 or name in ("min", "хв"):
+        return None
+    return None if _canonical_unit(a["u"]) == _canonical_unit(b["u"]) else f"{name} → {new}"
 
 
 def blank_units(text: str) -> str:

@@ -1,4 +1,7 @@
-"""Put translated texts back into the *source* XLSX/PPTX package.
+"""Put translated texts back into the *source* package.
+
+This module does XLSX and PPTX and has the common parts; DOCX is in
+``adapters/docx_merge.py``.
 
 DocuTranslate rewrites whole XML parts.  Checked on 1.7.11 with synthetic
 files, that loses things a technical document must keep:
@@ -45,9 +48,9 @@ from lxml import etree
 
 from adapters import xlsx_formulas
 from postprocess import restore_numbers
-from text_adapter import checks
+from text_adapter import checks, quantities
 
-FORMATS = ("xlsx", "pptx")
+FORMATS = ("docx", "xlsx", "pptx")
 
 _S = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 _A = "http://schemas.openxmlformats.org/drawingml/2006/main"
@@ -61,6 +64,10 @@ _ID = "iaid"
 _LETTER = re.compile(r"[^\W\d_]")
 # one word of capitals and digits: a tag, grade or part number
 _CODE = re.compile(r"(?=[^\d]*\d)[A-Z0-9][A-Z0-9./\-_:+]*")
+
+
+# the number check takes long on more text; no Excel cell is longer
+MAX_COMPARED = 32_767
 
 
 class Mismatch(Exception):
@@ -78,6 +85,7 @@ class Merged:
     changed: int = 0              # of them, different from the source
     kept_for_formulas: int = 0    # left as in the source: formulas use them
     lost: int = 0                 # empty in the engine's file, source kept
+    unchecked: int = 0            # too long for the number check
     issues: list = field(default_factory=list, repr=False)   # checks.Issues
 
     @property
@@ -92,6 +100,9 @@ class Merged:
             out.append(f"Не перекладено (залишено оригінал), фрагментів: {self.lost}.")
         if self.segments and not self.changed:
             out.append("Жоден текст документа не змінився: перевірте мову перекладу.")
+        if self.unchecked:
+            out.append("Числа не перевірено, бо абзац надто довгий, абзаців: "
+                       f"{self.unchecked}.")
         return tuple(out + number_warnings(self.issues))
 
 
@@ -210,7 +221,8 @@ def _set_cell_text(node, text: str) -> None:
 
 
 def _merge_texts(src: list[str], out: list[str],
-                 joined: Optional[list[bool]] = None) -> tuple[list[str], int]:
+                 joined: Optional[list[bool]] = None,
+                 langs: tuple = ("", "")) -> tuple[list[str], int]:
     """New texts of one paragraph or cell and how many segments were lost.
 
     ``src`` and ``out`` are the texts of its runs; ``joined[i]`` means that
@@ -232,7 +244,8 @@ def _merge_texts(src: list[str], out: list[str],
             elif out[i] != segment:
                 lead = segment[:len(segment) - len(segment.lstrip())]
                 tail = segment[len(segment.rstrip()):]
-                new[i] = lead + restore_numbers(whole, out[i].strip()) + tail
+                text = restore_numbers(whole, out[i].strip())
+                new[i] = lead + quantities.restore_spelling(whole, text, *langs) + tail
                 new[i + 1:end] = [""] * (end - i - 1)
         i = end
     return new, lost
@@ -249,7 +262,13 @@ class _Report:
         self.m.segments += 1
         self.m.changed += src != new
         self.m.lost += lost
+        if len(src) > MAX_COMPARED:
+            self.m.unchecked += 1
+            return
         issue = checks.compare(src, new, *self.langs)
+        unit = quantities.changed_unit_name(src, new)     # "mm" alone in a cell
+        if unit:
+            issue.units.append(unit)
         if issue:
             self.m.issues.append(issue)
 
@@ -708,7 +727,7 @@ def _merge_xlsx(source: bytes, result: bytes, report: _Report) -> bytes:
                     _must_be_blank(translated)
                     new, lost = old, 0
                 else:
-                    new, lost = _merge_texts(old, _texts(translated))
+                    new, lost = _merge_texts(old, _texts(translated), langs=report.langs)
                 cells.append((nodes, old, new, lost))
         _same_cells(a, b, scan.sheets, groups, where)
 
@@ -804,7 +823,7 @@ def _merge_drawing(src, out, prefix: str, report: _Report) -> Optional[bytes]:
         if _fixed(whole):
             _must_be_blank(translated)
             continue
-        new, lost = _merge_texts(old, _texts(translated), _joined(nodes))
+        new, lost = _merge_texts(old, _texts(translated), _joined(nodes), report.langs)
         report.text(whole, "".join(new), lost)
         for node, other, before, after in zip(nodes, translated, old, new):
             if before != after:
@@ -915,13 +934,17 @@ def prepare(source: bytes, fmt: str) -> bytes:
     """The package to send to the engine.  Raises :class:`Mismatch` if the
     source cannot be read (:class:`UnsafeFormulas` if its formulas cannot be
     followed), so a bad file fails before any model call."""
-    return {"xlsx": _prepare_xlsx, "pptx": _prepare_pptx}[fmt](source)
+    from adapters import docx_merge
+    return {"docx": docx_merge.prepare, "xlsx": _prepare_xlsx,
+            "pptx": _prepare_pptx}[fmt](source)
 
 
 def merge(source: bytes, result: bytes, fmt: str,
           lang_from: str = "", lang_to: str = "") -> Merged:
     """The source package with the texts of ``result``."""
-    engine: Callable = {"xlsx": _merge_xlsx, "pptx": _merge_pptx}[fmt]
+    from adapters import docx_merge
+    engine: Callable = {"docx": docx_merge.merge, "xlsx": _merge_xlsx,
+                        "pptx": _merge_pptx}[fmt]
     report = _Report(lang_from, lang_to)
     report.m.data = engine(source, result, report)
     return report.m

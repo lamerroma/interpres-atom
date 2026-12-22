@@ -279,12 +279,13 @@ def test_cancel_queued_document(ia, gateway, ollama):
 
 
 def test_disconnect_cancels_document(ia, gateway, ollama, docutranslate):
-    # slow enough that the document cannot finish before the server notices
+    # slow and long enough (about 8 model calls) that the document cannot
+    # finish before the server notices
     ollama.doc_delay = 3.0
     client = session(ia)
     request_id = None
     with client.stream("POST", "/translate-file",
-                       files={"file": ("x.docx", long_docx(30), DOCX)},
+                       files={"file": ("x.docx", long_docx(120), DOCX)},
                        data={"lang_to": "Ukrainian"}) as resp:
         for line in resp.iter_lines():
             if line.startswith("data: "):
@@ -296,6 +297,7 @@ def test_disconnect_cancels_document(ia, gateway, ollama, docutranslate):
     assert wait_until(lambda: gw_job(gateway, DT, request_id)["state"] == "cancelled", 15)
     assert wait_until(lambda: ia.adapter.active_jobs() == 0, 15)
     assert wait_until(lambda: not leftovers(docutranslate), 15)
+    assert len(ollama.doc_prompts) <= 4, "the rest of the document was still translated"
 
 
 def test_foreign_job_id(ia, ollama):

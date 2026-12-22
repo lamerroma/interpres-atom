@@ -26,7 +26,12 @@ docker compose ps          # три сервіси healthy
 
 ## 2. Повний стек
 
-На хості стека, у клоні репозиторію з `pip install -r requirements.txt pytest`:
+На хості стека, у клоні репозиторію в окремому віртуальному середовищі. `httpx` потрібен лише тестам, тому в `requirements.txt` його немає:
+
+```bash
+python3 -m venv .venv-lab && . .venv-lab/bin/activate
+pip install -r requirements.txt pytest httpx
+```
 
 ```bash
 export INTERPRES_IT_WEB_URL=http://127.0.0.1:7862
@@ -40,7 +45,7 @@ python -m pytest -v -s tests/integration/test_full_stack.py
 | Тест | Що доводить |
 |---|---|
 | `test_text` | текст перекладено, лічильник викликів шлюзу зріс |
-| `test_document[docx/xlsx/pptx]` | документ перекладено через шлюз; структура, формули, числа, зображення й оформлення як в оригіналі |
+| `test_document[docx/xlsx/pptx]` | документ перекладено через шлюз; структура, формули, числа, зображення й оформлення як в оригіналі. DOCX: кожне число написане точно як в оригіналі (`1 234`, `0.35`, `12.5`), одиниця може бути перекладена (`12.5 МПа`), але не змінена; без тексту XML дорівнює оригіналу |
 | `test_everything_at_once_in_one_queue` | три документи і три тексти різних користувачів ідуть однією чергою, кожен отримує свій результат |
 | `test_stop_frees_the_queue` | «Стоп» звільняє чергу і GPU |
 
@@ -69,7 +74,7 @@ INTERPRES_IT_GATEWAY_DOWN=1 python -m pytest -v tests/integration/test_full_stac
 На копії середовища, не на робочому сервері (стек піднімається сам, з фейковою моделлю):
 
 ```bash
-python3 tools/ram_load_check.py --rounds 3
+python3 tools/ram_load_check.py --rounds 3      # потрібен httpx, див. розділ 2
 ```
 
 Під час розділу 2 стежте за `docker stats` (ліміт `interpres-atom` — 2 ГБ) і `input_memory` / `parse_memory` в `/admin/status`: після завершення обидва мають повернутися до 0.
