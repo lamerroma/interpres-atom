@@ -1,5 +1,5 @@
 # Ollama Gateway — independent container.  Build from the repository root:
-#   docker build -f ollama_gateway/Dockerfile -t interpres/ollama-gateway:0.1.0 .
+#   docker build -f ollama_gateway/Dockerfile -t interpres/ollama-gateway:0.2.0 .
 # Runs as non-root, read-only root FS (see deploy/ollama-gateway/compose.yaml).
 FROM python:3.13-slim
 

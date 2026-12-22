@@ -17,6 +17,7 @@ import requests
 from urllib3.exceptions import NewConnectionError, ProtocolError
 
 from adapters import (
+    EngineNotConfigured,
     EngineRejected,
     EngineTimeout,
     EngineUnavailable,
@@ -520,15 +521,29 @@ class ValidationTests(AdapterTestCase):
             self.adapter.result(job)
 
     def test_config_validation(self):
-        with self.assertRaises(ValueError):
-            DocuTranslateConfig.from_mapping({"base_url": "ftp://x"})
-        with self.assertRaises(ValueError):
-            DocuTranslateConfig.from_mapping({"formats": ["pdf"]})
-        with self.assertRaises(ValueError):
-            DocuTranslateConfig.from_mapping({"unknown_key": 1})
-        cfg = DocuTranslateConfig.from_mapping({"formats": [".DOCX"], "concurrent": 2})
+        gw = {"llm_base_url": "http://gw.test/v1"}
+        for bad in ({"base_url": "ftp://x"}, {"formats": ["pdf"]}, {"unknown_key": 1}):
+            with self.assertRaises(ValueError):
+                DocuTranslateConfig.from_mapping({**gw, **bad})
+        cfg = DocuTranslateConfig.from_mapping({**gw, "formats": [".DOCX"], "concurrent": 2})
         self.assertEqual(cfg.formats, ("docx",))
         self.assertNotIn("llm_api_key='", repr(DocuTranslateConfig(llm_api_key="s3cret")))
+
+    def test_llm_address_has_no_default(self):
+        """A default (Ollama on localhost) would be a way around the gateway."""
+        with self.assertRaises(ValueError):
+            DocuTranslateConfig.from_mapping({"base_url": BASE})
+
+    def test_nothing_is_sent_if_the_llm_address_is_not_approved(self):
+        answers = [False, True]
+        adapter = DocuTranslateAdapter(self.cfg, session=self.engine,
+                                       llm_check=lambda: answers.pop(0))
+        with self.assertRaises(EngineNotConfigured):
+            adapter.start(DOCX, "a.docx")
+        self.assertEqual(self.engine.calls, [])
+        self.assertEqual(adapter.active_jobs(), 0)
+        adapter.start(DOCX, "a.docx")                 # asked again for every job
+        self.assertEqual(answers, [])
 
 
 class RetryTests(AdapterTestCase):
@@ -784,6 +799,7 @@ class RedirectTests(AdapterTestCase):
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         try:
             cfg = DocuTranslateConfig(base_url=f"http://127.0.0.1:{port}",
+                                      llm_base_url="http://gw.test/v1",
                                       llm_api_key="s3cret", retries=0)
             adapter = DocuTranslateAdapter(cfg)
             with self.assertRaises(EngineRejected):

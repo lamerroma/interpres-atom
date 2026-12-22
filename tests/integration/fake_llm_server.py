@@ -16,12 +16,14 @@ import re
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+# 1.7.6 puts the segments into <input> and an example block after them
+_INPUT = re.compile(r"<input>\s*```json\s*\n(.*)\n```\s*</input>", re.DOTALL)
 _BLOCK = re.compile(r"```json\s*\n(.*?)\n```", re.DOTALL)
 DELAY = 0.0
 
 
 def fake_translate(prompt: str) -> str:
-    blocks = _BLOCK.findall(prompt)
+    blocks = _INPUT.findall(prompt) or _BLOCK.findall(prompt)
     for raw in reversed(blocks):
         try:
             data = json.loads(raw)

@@ -16,7 +16,7 @@ from text_adapter.errors import (
     TextAdapterError,
     TranslationFailed,
 )
-from text_adapter.gateway import GatewayLink
+from text_adapter.gateway import GatewayLink, openai_base
 from text_adapter.ollama import OllamaChatClient
 
 __all__ = [
@@ -33,4 +33,5 @@ __all__ = [
     "TextTranslator",
     "TranslationFailed",
     "TranslatorSettings",
+    "openai_base",
 ]

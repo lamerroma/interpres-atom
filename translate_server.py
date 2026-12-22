@@ -71,6 +71,7 @@ from session_store import (
 import glossary as glossary_mod
 import postprocess
 import request_limits
+from ollama_gateway.budget import MemoryBudget
 import error_codes
 from html_sanitize import PREVIEW_CSP, sanitize_html
 from llm_scheduler import KIND_FILE, KIND_TEXT, LLMScheduler, SchedulerStopped
@@ -109,7 +110,7 @@ ANNOUNCEMENT = AnnouncementStore(ANNOUNCEMENT_FILE)
 
 HOST = os.environ.get("INTERPRES_HOST", "0.0.0.0")
 PORT = int(os.environ.get("INTERPRES_PORT", "7860"))
-APP_VERSION = "1.23.1"
+APP_VERSION = "2.0.0-beta.1"
 
 LANG_NAMES_UK = {
     "Arabic":     "Арабська",
@@ -752,6 +753,20 @@ _MIB = 1024 * 1024
 RESULT_MAX_MB = _env_int("INTERPRES_RESULT_MAX_MB", 1024, 1)
 RESULT_MAX_MB_PER_USER = _env_int("INTERPRES_RESULT_MAX_MB_PER_USER", 200, 1)
 RESULT_MAX_PER_USER = _env_int("INTERPRES_RESULT_MAX_PER_USER", 10, 1)
+# One quota for all document uploads that are being received or translated
+# (request_limits); a stalled upload is dropped after INTERPRES_UPLOAD_TIMEOUT.
+INPUT_MAX_MB = _env_int("INTERPRES_INPUT_MAX_MB", 256, 1)
+UPLOAD_TIMEOUT = _env_int("INTERPRES_UPLOAD_TIMEOUT", 300, 1)
+_FORM_OVERHEAD = 256 * 1024                    # multipart headers and form fields
+_input_budget = MemoryBudget(INPUT_MAX_MB * _MIB + _FORM_OVERHEAD, max_requests=200)
+_UPLOAD_PATHS = frozenset({"/translate-file", "/admin/glossary"})
+
+
+def _max_upload_mb() -> int:
+    """The admin's file limit, never above the quota for all uploads."""
+    return min(int(CFG.get("max_upload_mb", 50)), INPUT_MAX_MB)
+
+
 _results = ResultStore(ttl_seconds=RESULT_TTL,
                        max_total_bytes=RESULT_MAX_MB * _MIB,
                        max_owner_bytes=RESULT_MAX_MB_PER_USER * _MIB,
@@ -4313,6 +4328,7 @@ def admin_status():
         "gpu": gpu,
         "active_jobs": len(_active),
         "stored_results": len(_results),
+        "input_memory": _input_budget.snapshot(),
         "queued_jobs": _llm.stats()["waiting"],
         "llm_slots": _llm.stats(),
         "jobs_by_kind": _active.count_by_kind(),
@@ -4467,7 +4483,7 @@ def get_limits():
     return JSONResponse({
         "max_chars":     CFG.get("max_chars",     30000),
         "max_pdf_pages": CFG.get("max_pdf_pages", 10),
-        "max_upload_mb": CFG.get("max_upload_mb", 50),
+        "max_upload_mb": _max_upload_mb(),
     })
 
 
@@ -4978,7 +4994,7 @@ async def translate_file_endpoint(
     ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else "txt"
     base = filename.rsplit(".", 1)[0] if "." in filename else filename
     client_ip = request.client.host if request.client else None
-    max_upload_mb = int(CFG.get("max_upload_mb", 50))
+    max_upload_mb = _max_upload_mb()
     try:
         content = await _read_upload_limited(
             file,
@@ -5201,11 +5217,17 @@ def _load_doc_engine():
             "max_active_jobs": _env_int("INTERPRES_DOCUTRANSLATE_MAX_JOBS", 4, minimum=1),
             "result_ttl": float(os.environ.get("INTERPRES_DOCUTRANSLATE_RESULT_TTL", "300")),
         })
+        text_adapter.openai_base(cfg.llm_base_url)      # must look like .../v1
     except (ValueError, TypeError) as e:
         log.error(f"DocuTranslate settings invalid ({type(e).__name__}); documents refused")
         return None, None, wanted
     log.info(f"Documents ({', '.join(cfg.formats)}) use DocuTranslate through the gateway")
-    return DocuTranslateAdapter(cfg), link, frozenset()
+    # The LLM address may be set by hand (DocuTranslate on another LXC/VM can
+    # know the gateway under another name).  Before every job it must prove to
+    # be this gateway, so a mistyped address (Ollama itself, another gateway)
+    # cannot bypass the shared queue.
+    adapter = DocuTranslateAdapter(cfg, llm_check=lambda: link.leads_here(cfg.llm_base_url))
+    return adapter, link, frozenset()
 
 
 _DOC_ADAPTER, _DOC_GATEWAY, _DOC_REFUSED = _load_doc_engine()
@@ -5272,7 +5294,7 @@ def _translate_file_docutranslate(request: Request, content: bytes, filename: st
         yield sse({"type": "progress", "text": "Надсилаю документ на переклад", "pct": 0})
         try:
             st_["job_id"] = adapter.start(
-                st_["content"], filename, {"to_lang": lang_to},
+                st_["content"], filename, {"to_lang": lang_to, "from_lang": lang_from},
                 llm_api_key=link.api_key(owner, request_id, KIND_FILE))
         except AdapterError as e:
             st_["error"] = e.code
@@ -5338,6 +5360,8 @@ def _translate_file_docutranslate(request: Request, content: bytes, filename: st
         st_["status"] = "success"
         yield sse({"type": "download", "url": f"/download/{file_id}",
                    "filename": res.filename, "result_id": file_id})
+        for text in res.warnings:              # shown to the owner, not logged
+            yield sse({"type": "log", "text": text})
         if ext == "docx":
             url = _docx_preview(file_id, owner, res.data)
             if url:
@@ -5476,8 +5500,8 @@ _MB = 1024 * 1024
 def _body_limit_for(path: str):
     """(max body bytes, answer as SSE, message) for a request path."""
     if path == "/translate-file":
-        mb = int(CFG.get("max_upload_mb", 50))
-        return mb * _MB + 256 * 1024, True, f"Файл завеликий: максимальний розмір {mb} MB"
+        mb = _max_upload_mb()
+        return mb * _MB + _FORM_OVERHEAD, True, f"Файл завеликий: максимальний розмір {mb} MB"
     if path == "/admin/glossary":
         return 5 * _MB + 64 * 1024, False, "Файл глосарію завеликий (максимум 5 MB)"
     limit = max(2 * _MB, int(CFG.get("max_chars", 30000)) * 6 + 64 * 1024)
@@ -5486,7 +5510,9 @@ def _body_limit_for(path: str):
 
 
 # Outermost middleware: reject oversized bodies before anything parses them.
-app.add_middleware(request_limits.BodySizeLimitMiddleware, limit_for=_body_limit_for)
+app.add_middleware(request_limits.BodySizeLimitMiddleware, limit_for=_body_limit_for,
+                   budget=_input_budget, counted=_UPLOAD_PATHS.__contains__,
+                   body_timeout=UPLOAD_TIMEOUT)
 
 
 if __name__ == "__main__":

@@ -29,6 +29,9 @@ import requests
 
 from adapters import EngineRejected, JobState, UnsupportedInput
 from adapters.docutranslate import DocuTranslateAdapter, DocuTranslateConfig
+from text_adapter.checks import compare
+from tests.integration.office_checks import check_pptx, check_xlsx
+from tests.integration.synthetic_office import rich_pptx, rich_xlsx
 from tests.integration.synthetic_docs import NUMBERS, long_docx, short_docx, structure
 
 URL = os.environ.get("INTERPRES_IT_DOCUTRANSLATE_URL", "").rstrip("/")
@@ -109,12 +112,15 @@ class DocuTranslateLiveTests(unittest.TestCase):
         self.assertEqual(a["tables"], b["tables"])
         self.assertEqual(a["cells"], b["cells"])
         self.assertGreaterEqual(b["paragraphs"], a["paragraphs"] * 0.9)
-        missing = [n for n in NUMBERS if n in a["text"] and n not in b["text"]]
         if FAKE_LLM:
             self.assertIn("[UK]", b["text"])
-            self.assertEqual(missing, [])
-        elif missing:
-            print(f"numbers changed by the model (quality check, not a contract failure): {missing}")
+            self.assertEqual([n for n in NUMBERS if n in a["text"] and n not in b["text"]], [])
+            return
+        # values, not spellings: "12,5 МПа" is "12.5 MPa"
+        issues = compare(a["text"], b["text"], "English", "Ukrainian")
+        if issues.count:
+            print("numbers changed by the model (quality check, not a contract failure): "
+                  f"missing {issues.missing}, added {issues.extra}, units {issues.units}")
 
     # tests --------------------------------------------------------------
     def test_openapi_has_required_endpoints(self):
@@ -190,13 +196,25 @@ class DocuTranslateLiveTests(unittest.TestCase):
         self.adapter.release(job)
         self._assert_engine_released(task_id)
 
+    # Acceptance of XLSX/PPTX: structure and formatting must match exactly
+    # whatever the model writes; its number mistakes are printed as warnings.
+    def _office_cycle(self, src, name, check):
+        res = self._roundtrip(src, name)
+        check(src, res.data)
+        for text in res.warnings:
+            print(f"{name}: {text}")
+
     @unittest.skipUnless("xlsx" in FORMATS, "xlsx not enabled in INTERPRES_IT_FORMATS")
     def test_xlsx_cycle(self):
-        self._roundtrip((CORPUS / "bill_of_quantities.xlsx").read_bytes(), "boq.xlsx")
+        self._office_cycle((CORPUS / "bill_of_quantities.xlsx").read_bytes(), "boq.xlsx",
+                           check_xlsx)
+        self._office_cycle(rich_xlsx(), "rich.xlsx", check_xlsx)
 
     @unittest.skipUnless("pptx" in FORMATS, "pptx not enabled in INTERPRES_IT_FORMATS")
     def test_pptx_cycle(self):
-        self._roundtrip((CORPUS / "construction_progress.pptx").read_bytes(), "progress.pptx")
+        self._office_cycle((CORPUS / "construction_progress.pptx").read_bytes(),
+                           "progress.pptx", check_pptx)
+        self._office_cycle(rich_pptx(), "rich.pptx", check_pptx)
 
 
 if __name__ == "__main__":

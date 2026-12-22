@@ -38,6 +38,29 @@ def gateway_api_key(token: str, owner: Optional[str] = None,
     return ":".join(parts).rstrip(":")
 
 
+# ── identity check ──────────────────────────────────────────────────────────
+# Lets a module that already holds a gateway token find out whether some other
+# address (the one DocuTranslate is told to use) leads to the same gateway
+# process.  The token itself is never sent to that address: both sides only
+# show an HMAC over a one-time nonce.
+NONCE_HEADER = "X-Interpres-Nonce"
+PROOF_HEADER = "X-Interpres-Proof"
+IDENTITY_PATH = "/gateway/v1/identity"
+
+
+def _proof(token: str, *parts: str) -> str:
+    text = "|".join(("interpres-gateway-identity", *parts))
+    return hmac.new(token.encode(), text.encode(), hashlib.sha256).hexdigest()
+
+
+def identity_request(token: str, nonce: str) -> dict:
+    return {NONCE_HEADER: nonce, PROOF_HEADER: _proof(token, "ask", nonce)}
+
+
+def identity_answer(token: str, nonce: str, instance: str) -> str:
+    return _proof(token, "answer", nonce, instance)
+
+
 def gateway_headers(token: str, owner: Optional[str] = None,
                     job: Optional[str] = None, kind: Optional[str] = None) -> dict:
     return {"Authorization": "Bearer " + gateway_api_key(token, owner, job, kind)}

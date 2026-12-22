@@ -19,11 +19,12 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import Optional
 
+from text_adapter import quantities
+
 # Latin letters that models swap for look-alike Cyrillic ones (М20 for M20)
 _HOMOGLYPHS = str.maketrans("АВЕКМНОРСТХаеорсхІіЈј", "ABEKMHOPCTXaeopcxIiJj")
 
-# a number, with optional thousands groups ("1 250") and decimal part
-_NUM = re.compile(r"\d{1,3}(?:[ \u00a0\u202f]\d{3})+(?:[.,]\d+)?|\d+(?:[.,]\d+)*")
+_NUM = quantities.NUM
 # code: a word with a digit and a letter, or with inner . - / _ between digits
 _CODE = re.compile(
     r"(?<![\w])(?=[\w.\-/]*\d)(?=[\w.\-/]*[^\W\d_])[\w]+(?:[.\-/:_][\w]+)*(?![\w])"
@@ -32,7 +33,7 @@ _CODE = re.compile(
 _ABBR_NUM = re.compile(
     r"(?<![\w])([A-ZА-ЯІЇЄҐ]{2,6})[ \u00a0]((?:[A-ZА-ЯІЇЄҐ]\.)?\d[\w.\-:/]*)"
 )
-_SPACES = re.compile(r"[ \u00a0\u202f]")
+_SPACES = re.compile(quantities.SPACE_CLASS)
 
 _CHATTER = re.compile(
     r"^\s*(?:"
@@ -60,11 +61,6 @@ def protected_tokens(src: str) -> list[str]:
     return list(dict.fromkeys(found))
 
 
-def _num_key(number: str) -> str:
-    """"1 250,5" and "1250.5" are the same number."""
-    return _SPACES.sub("", number).replace(",", ".")
-
-
 def _has_cyrillic(s: str) -> bool:
     return bool(re.search(r"[а-яіїєґА-ЯІЇЄҐ]", s))
 
@@ -90,26 +86,36 @@ class Issues:
     missing: list = field(default_factory=list)   # in source, absent or fewer
     extra: list = field(default_factory=list)     # numbers the model added
     reordered: bool = False                       # same numbers, other order
+    units: list = field(default_factory=list)     # same number, other unit
 
     @property
     def count(self) -> int:
-        return len(self.missing) + len(self.extra)
+        return len(self.missing) + len(self.extra) + len(self.units)
 
     def __bool__(self) -> bool:
-        return bool(self.missing or self.extra or self.reordered)
+        return bool(self.missing or self.extra or self.reordered or self.units)
 
 
-def compare(src: str, out: str) -> Issues:
+def compare(src: str, out: str, lang_from: str = "", lang_to: str = "") -> Issues:
     """Compare codes and numbers of ``src`` and ``out`` with multiplicity.
 
     * every identifier must occur in ``out`` at least as often as in ``src``
       (look-alike Cyrillic/Latin letters and kinds of space are ignored);
     * numbers are compared as multisets of values ("17,6" == "17.6",
-      "1 250" == "1250"): missing and added numbers are reported;
+      "1 250" == "1250"; rules in ``quantities``): missing and added numbers
+      are reported, also a changed sign, precision or thousands/decimal mark;
+    * a number that kept its value but got another known unit is in ``units``
+      ("12.5 MPa" == "12,5 МПа", but not "12.5 kPa");
     * if the numbers are the same but come in another order, ``reordered``
       is set (a warning only: word order may change legitimately).
     """
     issues = Issues()
+    style_src = quantities.comma_style(src, lang_from)
+    style_out = quantities.comma_style(out, lang_to)
+    issues.units = quantities.changed_units(quantities.find(src, style=style_src),
+                                            quantities.find(out, style=style_out))
+    # units were compared above: "m3/h" is not a technical code
+    src, out = quantities.blank_units(src), quantities.blank_units(out)
     f_src, f_out = _fold(src), _fold(out)
     for token, n in Counter(_fold(t) for t in _identifiers(src)).items():
         have = _count(f_out, token)
@@ -121,34 +127,24 @@ def compare(src: str, out: str) -> Issues:
     n_src, n_out = f_src, f_out
     for token in sorted({_fold(t) for t in _identifiers(src)}, key=len, reverse=True):
         pattern = rf"(?<![\w.\-/]){re.escape(token)}(?![\w]|[.\-/]\w)"
-        n_src = re.sub(pattern, " ", n_src)
-        n_out = re.sub(pattern, " ", n_out)
+        n_src = re.sub(pattern, " ¦ ", n_src)
+        n_out = re.sub(pattern, " ¦ ", n_out)
         if " " in token:
             n_out = re.sub(pattern.replace(re.escape(token), re.escape(token.replace(" ", ""))),
-                           " ", n_out)
+                           " ¦ ", n_out)
     # numbers of a rewritten identifier ("DN 300" -> "діаметром 300") are
     # reported once, as the missing identifier
     for token in issues.missing:
         for d in _NUM.findall(token):
             n_out = re.sub(rf"(?<![\d.,]){re.escape(d)}(?![\d]|[.,]\d)", " ", n_out, count=1)
-    src_nums = [m.group(0) for m in _NUM.finditer(n_src)]
-    out_nums = [m.group(0) for m in _NUM.finditer(n_out)]
-    src_keys = [_num_key(x) for x in src_nums]
-    out_keys = [_num_key(x) for x in out_nums]
-    lack = Counter(src_keys) - Counter(out_keys)
-    more = Counter(out_keys) - Counter(src_keys)
-    shown = {_num_key(x): x for x in src_nums}
-    for key in src_keys:
-        if lack.get(key):
-            issues.missing.append(shown[key])
-            lack[key] -= 1
-    shown_out = {_num_key(x): x for x in out_nums}
-    for key in out_keys:
-        if more.get(key):
-            issues.extra.append(shown_out[key])
-            more[key] -= 1
-    if not issues.missing and not issues.extra and src_keys != out_keys:
-        issues.reordered = len(set(src_keys)) > 1
+    q_src = quantities.find(n_src, style=style_src)
+    q_out = quantities.find(n_out, style=style_out)
+    missing, extra = quantities.difference(q_src, q_out)
+    issues.missing.extend(q.text for q in missing)
+    issues.extra.extend(q.text for q in extra)
+    if not missing and not extra:
+        a, b = [q.key for q in q_src], [q.key for q in q_out]
+        issues.reordered = sorted(a) == sorted(b) and a != b and len(set(a)) > 1
     return issues
 
 
