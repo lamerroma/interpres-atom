@@ -33,6 +33,7 @@ _CODE = re.compile(
 _ABBR_NUM = re.compile(
     r"(?<![\w])([A-ZА-ЯІЇЄҐ]{2,6})[ \u00a0]((?:[A-ZА-ЯІЇЄҐ]\.)?\d[\w.\-:/]*)"
 )
+_ABBR_BEFORE = re.compile(r"(?<![\w])[A-ZА-ЯІЇЄҐ]{2,6}[ \u00a0]$")
 _SPACES = re.compile(quantities.SPACE_CLASS)
 
 _CHATTER = re.compile(
@@ -86,14 +87,18 @@ class Issues:
     missing: list = field(default_factory=list)   # in source, absent or fewer
     extra: list = field(default_factory=list)     # numbers the model added
     reordered: bool = False                       # same numbers, other order
-    units: list = field(default_factory=list)     # same number, other unit
+    units: list = field(default_factory=list)     # same number, other or no unit
+    # same spelling, but another value by the rules of the other language; not
+    # counted: the translation is as intended, a retry could not improve it
+    notation: list = field(default_factory=list)
 
     @property
     def count(self) -> int:
         return len(self.missing) + len(self.extra) + len(self.units)
 
     def __bool__(self) -> bool:
-        return bool(self.missing or self.extra or self.reordered or self.units)
+        return bool(self.missing or self.extra or self.reordered or self.units
+                    or self.notation)
 
 
 def compare(src: str, out: str, lang_from: str = "", lang_to: str = "") -> Issues:
@@ -104,15 +109,20 @@ def compare(src: str, out: str, lang_from: str = "", lang_to: str = "") -> Issue
     * numbers are compared as multisets of values ("17,6" == "17.6",
       "1 250" == "1250"; rules in ``quantities``): missing and added numbers
       are reported, also a changed sign, precision or thousands/decimal mark;
-    * a number that kept its value but got another known unit is in ``units``
-      ("12.5 MPa" == "12,5 МПа", but not "12.5 kPa");
+    * a number that kept its value but lost its unit or got another one is in
+      ``units`` ("12.5 MPa" == "12,5 МПа", but not "12.5 kPa" or "12.5");
+    * a number that kept its spelling but reads as another value in the other
+      language is in ``notation`` ("1,234" from English to Ukrainian);
     * if the numbers are the same but come in another order, ``reordered``
       is set (a warning only: word order may change legitimately).
     """
     issues = Issues()
     style_src = quantities.comma_style(src, lang_from)
     style_out = quantities.comma_style(out, lang_to)
-    issues.units = quantities.changed_units(quantities.find(src, style=style_src),
+    # the number of "DN 300" is part of an identifier and has no unit
+    measured = [q for q in quantities.find(src, style=style_src)
+                if q.unit or not _ABBR_BEFORE.search(src, 0, q.start)]
+    issues.units = quantities.changed_units(measured,
                                             quantities.find(out, style=style_out))
     # units were compared above: "m3/h" is not a technical code
     src, out = quantities.blank_units(src), quantities.blank_units(out)
@@ -139,7 +149,7 @@ def compare(src: str, out: str, lang_from: str = "", lang_to: str = "") -> Issue
             n_out = re.sub(rf"(?<![\d.,]){re.escape(d)}(?![\d]|[.,]\d)", " ", n_out, count=1)
     q_src = quantities.find(n_src, style=style_src)
     q_out = quantities.find(n_out, style=style_out)
-    missing, extra = quantities.difference(q_src, q_out)
+    missing, extra, issues.notation = quantities.difference(q_src, q_out)
     issues.missing.extend(q.text for q in missing)
     issues.extra.extend(q.text for q in extra)
     if not missing and not extra:
