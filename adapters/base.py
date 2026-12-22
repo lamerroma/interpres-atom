@@ -23,7 +23,7 @@ from __future__ import annotations
 import abc
 import enum
 from dataclasses import dataclass, field
-from typing import Any, Mapping, Optional
+from typing import Any, Mapping, Optional, Tuple
 
 
 class JobState(str, enum.Enum):
@@ -63,6 +63,8 @@ class JobResult:
     data: bytes = field(repr=False)
     mime: str
     filename: str
+    # Messages for the document's owner only (they may quote its numbers).
+    warnings: Tuple[str, ...] = field(default=(), repr=False)
 
 
 @dataclass(frozen=True)
@@ -84,6 +86,13 @@ class AdapterError(Exception):
     def __init__(self, message: Optional[str] = None):
         self.message = message or self.default_message
         super().__init__(self.message)
+
+
+class EngineNotConfigured(AdapterError):
+    code = "doc_engine_not_configured"
+    default_message = ("Сервіс перекладу документів налаштовано неповністю. "
+                       "Зверніться до адміністратора.")
+    http_status = 503
 
 
 class EngineUnavailable(AdapterError):

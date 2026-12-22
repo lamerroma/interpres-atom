@@ -174,13 +174,13 @@ class TextTranslator:
             emit(TextEvent("progress", done=n + 1, total=len(groups)))
             emit(TextEvent("partial", text=segments.prefix(items, translated)))
 
-        warnings = _warnings([checks.compare(items[i].text, translated[i])
+        warnings = number_warnings([checks.compare(items[i].text, translated[i], lang_from, lang_to)
                               for g in groups for i in g])
         result = segments.join(items, translated)
         emit(TextEvent("result", text=result, warnings=warnings, stats=stats))
 
 
-def _warnings(found: list) -> list[str]:
+def number_warnings(found: list) -> list[str]:
     """User-facing warnings about codes and numbers; empty if all match.
 
     The checks are heuristic: no warning does not prove the translation of
@@ -195,6 +195,9 @@ def _warnings(found: list) -> list[str]:
     if extra:
         out.append("Перевірте: у перекладі є числа, яких немає в оригіналі: "
                    + _shown(extra) + ".")
+    units = [t for f in found for t in f.units]
+    if units:
+        out.append("Перевірте одиниці вимірювання: " + _shown(units) + ".")
     if reordered:
         out.append(f"Перевірте порядок чисел (фрагментів: {reordered}).")
     return out
@@ -317,7 +320,8 @@ class _Ctx:
         translation lost or added some.  The new translation is used only
         if it has fewer such problems."""
         src = self.items[i].text
-        issues = checks.compare(src, out)
+        langs = (self.lang_from, self.lang_to)
+        issues = checks.compare(src, out, *langs)
         if not issues.count:
             return out
         keep = list(dict.fromkeys(issues.missing)) or checks.protected_tokens(src)
@@ -325,7 +329,7 @@ class _Ctx:
             fixed = self.single(i, keep=keep)
         except TranslationFailed:
             return out
-        if checks.compare(src, fixed).count < issues.count:
+        if checks.compare(src, fixed, *langs).count < issues.count:
             return fixed
         return out
 

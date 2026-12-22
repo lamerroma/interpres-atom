@@ -31,7 +31,7 @@ services:
     build:
       context: ../..
       dockerfile: ollama_gateway/Dockerfile
-    image: interpres/ollama-gateway:0.1.0
+    image: interpres/ollama-gateway:0.2.0
     env_file: gateway.env
     environment:
       GATEWAY_HOST: 0.0.0.0              # inside the container; port not published
@@ -57,16 +57,23 @@ services:
     build:
       context: ../..
       dockerfile: Dockerfile
-    image: interpres/interpres-atom:2.0-dev
+    image: interpres/interpres-atom:2.0.0-beta.1
     environment:
       INTERPRES_PORT: "7862"
       INTERPRES_GATEWAY_URL: http://ollama-gateway:11435
       INTERPRES_GATEWAY_TOKEN_FILE: /run/secrets/interpres_gateway_token
       INTERPRES_GATEWAY_QUEUE_TIMEOUT: ${GATEWAY_QUEUE_TIMEOUT:-900}
-      # DOCX through DocuTranslate (rollback: INTERPRES_DOC_ENGINE=legacy)
+      # RAM: all uploads being received or translated, and finished results.
+      # Together with the short peaks of encoding they must fit mem_limit.
+      INTERPRES_INPUT_MAX_MB: ${INTERPRES_INPUT_MAX_MB:-200}
+      INTERPRES_RESULT_MAX_MB: ${INTERPRES_RESULT_MAX_MB:-640}
+      # documents through DocuTranslate (rollback: INTERPRES_DOC_ENGINE=legacy)
       INTERPRES_DOC_ENGINE: ${INTERPRES_DOC_ENGINE:-docutranslate}
       INTERPRES_DOCUTRANSLATE_URL: http://docutranslate:8010
+      # The gateway as DocuTranslate sees it.  Any address other than that of
+      # INTERPRES_GATEWAY_URL must prove to be the same gateway before every job.
       INTERPRES_DOCUTRANSLATE_LLM_URL: http://ollama-gateway:11435/v1
+      # after the lab acceptance: INTERPRES_DOCUTRANSLATE_FORMATS=docx,xlsx,pptx
       INTERPRES_DOCUTRANSLATE_FORMATS: ${INTERPRES_DOCUTRANSLATE_FORMATS:-docx}
       INTERPRES_GATEWAY_DOC_TOKEN_FILE: /run/secrets/docutranslate_gateway_token
       # writable data outside the read-only code

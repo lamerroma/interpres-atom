@@ -1,6 +1,6 @@
 # Interpres-Atom web server (text adapter + document translation).
 # Build from the repository root:
-#   docker build -t interpres/interpres-atom:2.0-dev .
+#   docker build -t interpres/interpres-atom:2.0.0-beta.1 .
 # Runs as non-root with a read-only root FS; the only writable paths are the
 # data volume (/data: stats.db, config, glossary, announcement) and a small
 # tmpfs /tmp (see deploy/stack/compose.yaml).  Documents are processed in RAM.
@@ -25,7 +25,7 @@ RUN pip install -r /app/requirements.txt \
 COPY *.py /app/
 COPY text_adapter/*.py /app/text_adapter/
 COPY adapters/*.py /app/adapters/
-COPY ollama_gateway/__init__.py ollama_gateway/client.py ollama_gateway/policy.py /app/ollama_gateway/
+COPY ollama_gateway/__init__.py ollama_gateway/budget.py ollama_gateway/client.py ollama_gateway/policy.py /app/ollama_gateway/
 COPY glossaries/ /app/glossaries/
 COPY static/ /app/static/
 COPY translator_config.example.json LICENSE NOTICE /app/

@@ -35,9 +35,20 @@ docker compose up -d
 docker compose exec ollama-gateway python -c "import urllib.request as u;r=u.Request('http://127.0.0.1:11435/gateway/v1/status',headers={'Authorization':'Bearer '+open('/run/secrets/gateway_monitor_token').read().strip()});print(u.urlopen(r).read().decode())"
 ```
 
+## XLSX і PPTX
+
+Типово через DocuTranslate іде лише DOCX. Після лабораторного приймання (`docs/v2/adapters/DOCUTRANSLATE.md`, «XLSX і PPTX»):
+
+```bash
+INTERPRES_DOCUTRANSLATE_FORMATS=docx,xlsx,pptx docker compose up -d interpres-atom
+```
+
+Спершу оновіть шлюз (`docker compose build && docker compose up -d`): перевірка адреси моделі потребує шлюзу 0.2.0, якщо `INTERPRES_DOCUTRANSLATE_LLM_URL` відрізняється від `INTERPRES_GATEWAY_URL`.
+
 ## Відкат
 
-* DOCX знову старим рушієм: `INTERPRES_DOC_ENGINE=legacy docker compose up -d interpres-atom`.
+* Лише DOCX через DocuTranslate (XLSX/PPTX — старим рушієм): `INTERPRES_DOCUTRANSLATE_FORMATS=docx docker compose up -d interpres-atom`.
+* Усі документи знову старим рушієм: `INTERPRES_DOC_ENGINE=legacy docker compose up -d interpres-atom`.
 * Увесь стек: `docker compose down` (том `interpres-data` лишається; `down -v` видаляє статистику й конфіг). v1 і поточні сервіси лабораторії стек не чіпає.
 
 ## Що не змінюється

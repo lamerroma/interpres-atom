@@ -6,11 +6,11 @@
 # services (GATEWAY_HOST in gateway.env), never 0.0.0.0.
 #
 #   cp gateway.env.example gateway.env && chmod 600 gateway.env   # edit tokens
-#   docker build -f ollama_gateway/Dockerfile -t interpres/ollama-gateway:0.1.0 ../..
+#   docker build -f ollama_gateway/Dockerfile -t interpres/ollama-gateway:0.2.0 ../..
 #   docker compose up -d
 services:
   ollama-gateway:
-    image: interpres/ollama-gateway:0.1.0
+    image: interpres/ollama-gateway:0.2.0
     container_name: ollama-gateway
     network_mode: host
     env_file: gateway.env

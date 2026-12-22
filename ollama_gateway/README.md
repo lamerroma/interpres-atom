@@ -16,7 +16,7 @@ GATEWAY_OLLAMA_URL=http://127.0.0.1:11434 GATEWAY_HOST=127.0.0.1 \
 python -m ollama_gateway
 
 # Docker (з кореня репозиторію)
-docker build -f ollama_gateway/Dockerfile -t interpres/ollama-gateway:0.1.0 .
+docker build -f ollama_gateway/Dockerfile -t interpres/ollama-gateway:0.2.0 .
 cd deploy/ollama-gateway && cp gateway.env.example gateway.env && docker compose up -d
 ```
 
@@ -99,13 +99,14 @@ Authorization: Bearer <токен>[:<власник>[:<завдання>[:<ви�
 | `GET /gateway/v1/status` | монітор, адмін або модуль | див. нижче |
 | `GET /gateway/v1/jobs/{job}` | модуль-власник | `{"state":"running\|waiting\|stopping\|idle\|cancelled","ahead":N,"active":N,"waiting":N}` |
 | `DELETE /gateway/v1/jobs/{job}` | модуль-власник | `{"cancelled": N}` — скасовано очікуваних і активних викликів |
+| `GET /gateway/v1/identity` | модуль (HMAC, без передачі токена) | `{"instance":"…","proof":"…"}` — доказ, що адреса веде саме до цього процесу шлюзу (`client.py`) |
 | `PUT /gateway/v1/slots` `{"slots":N}` | адмін | `{"slots":N}`, 1…64 |
 
 `/gateway/v1/status`:
 
 ```json
 {
-  "gateway": {"version": "0.1.0"},
+  "gateway": {"version": "0.2.0"},
   "ollama": {"reachable": true, "version": "0.13.0", "latency_ms": 3.1, "error": null},
   "queue": {"slots": 1, "active": 1, "waiting": 3,
             "active_by_kind": {"text": 0, "file": 1},

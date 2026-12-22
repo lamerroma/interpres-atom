@@ -11,6 +11,8 @@ import asyncio
 import hmac
 import json
 import logging
+import re
+import secrets
 import time
 from dataclasses import dataclass
 from typing import Optional
@@ -22,6 +24,8 @@ from starlette.types import Receive, Scope, Send
 
 from ollama_gateway import __version__, metrics
 from ollama_gateway.budget import BudgetExceeded, Lease, MemoryBudget
+from ollama_gateway.client import (IDENTITY_PATH, NONCE_HEADER, PROOF_HEADER,
+                                   identity_answer, identity_request)
 from ollama_gateway.config import TAG_RE, Client, Settings
 from ollama_gateway.policy import KINDS
 from ollama_gateway.scheduler import (FairScheduler, JobCancelled, QueueFull,
@@ -76,6 +80,7 @@ class Gateway:
     def __init__(self, settings: Settings,
                  transport: Optional[httpx.AsyncBaseTransport] = None):
         self.settings = settings
+        self.instance = secrets.token_hex(8)     # tells gateway processes apart
         self.scheduler = FairScheduler(settings.slots, settings.max_waiting,
                                        settings.max_waiting_per_owner,
                                        settings.cancelled_job_ttl)
@@ -147,6 +152,24 @@ class Gateway:
             raise GatewayError(403, "kind_not_allowed",
                                "This module may not send requests of this kind.")
         return Identity(client, owner, job, kind)
+
+    def identity(self, request: Request) -> dict:
+        """Prove to a client that this is its gateway (``client.py``).
+
+        Asked and answered with an HMAC of the client's token over a nonce,
+        so a client can check an address before it trusts it with the token."""
+        nonce = request.headers.get(NONCE_HEADER, "")
+        asked = request.headers.get(PROOF_HEADER, "")
+        found = None
+        if re.fullmatch(r"[0-9a-f]{32,64}", nonce):
+            for c in self.settings.clients:
+                want = identity_request(c.token, nonce)[PROOF_HEADER]
+                if hmac.compare_digest(want.encode(), asked.encode()):
+                    found = c
+        if found is None:
+            raise GatewayError(401, "unauthorized", "Missing or invalid identity proof.")
+        return {"instance": self.instance,
+                "proof": identity_answer(found.token, nonce, self.instance)}
 
     def require_monitor(self, request: Request) -> None:
         cred = self._credential(request)
@@ -512,6 +535,10 @@ def create_app(settings: Settings,
         return error_response(request.url.path, exc)
 
     # ── service endpoints ───────────────────────────────────────────────────
+    @app.get(IDENTITY_PATH)
+    async def identity(request: Request):
+        return JSONResponse(gw.identity(request), headers={"cache-control": "no-store"})
+
     @app.get("/gateway/health")
     async def health():
         return {"status": "ok"}

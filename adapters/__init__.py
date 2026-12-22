@@ -3,6 +3,7 @@
 from adapters.base import (
     AdapterError,
     DocumentAdapter,
+    EngineNotConfigured,
     EngineRejected,
     EngineTimeout,
     EngineUnavailable,
@@ -20,6 +21,7 @@ from adapters.base import (
 __all__ = [
     "AdapterError",
     "DocumentAdapter",
+    "EngineNotConfigured",
     "EngineRejected",
     "EngineTimeout",
     "EngineUnavailable",

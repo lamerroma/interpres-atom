@@ -22,6 +22,9 @@ Security and privacy rules (docs/v2/ARCHITECTURE.md):
   it) is logged or returned in error messages;
 * HTTP redirects are never followed, every response body is read as a
   stream with a hard size cap, and OOXML structure is checked both ways;
+* for XLSX and PPTX the engine's file is only a source of translated texts:
+  they are written into the original package (``adapters/ooxml_merge.py``),
+  so formulas, numbers, formatting and structure are the original ones;
 * cancel and release are reported as done only after the engine confirmed
   them; until then they stay pending and :meth:`sweep` retries them.
 """
@@ -44,9 +47,11 @@ from typing import Any, Callable, Dict, Mapping, Optional, Tuple
 
 import requests
 
+from adapters import ooxml_merge
 from adapters.base import (
     AdapterError,
     DocumentAdapter,
+    EngineNotConfigured,
     EngineRejected,
     EngineTimeout,
     EngineUnavailable,
@@ -79,7 +84,8 @@ MAIN_PARTS = {
 _ZIP_MAGIC = b"PK\x03\x04"
 
 # Options a caller may pass to start(). Everything else is server config.
-ALLOWED_OPTIONS = frozenset({"to_lang", "custom_prompt", "glossary"})
+# ``from_lang`` is not sent to the engine: the number check uses it.
+ALLOWED_OPTIONS = frozenset({"to_lang", "from_lang", "custom_prompt", "glossary"})
 
 # Cap for small control responses (start, status, cancel, release, meta).
 CONTROL_MAX_BYTES = 1024 * 1024
@@ -95,6 +101,8 @@ MSG_RESULT_MISSING = "Сервіс не повернув результат по
 MSG_RESULT_INVALID = "Сервіс повернув пошкоджений результат."
 MSG_RESULT_TOO_LARGE = "Результат перевищує допустимий розмір."
 MSG_BAD_RESPONSE = "Сервіс перекладу документів повернув некоректну відповідь."
+MSG_STRUCTURE = ("Структура перекладеного файлу не збігається з оригіналом. "
+                 "Результат не видано.")
 MSG_INPUT_INVALID = "Файл пошкоджений або не є документом Office."
 MSG_UNTRANSLATED = ("Мовна модель не переклала частину документа (фрагментів: {n}). "
                     "Результат не видано, щоб не підмінити переклад оригіналом. "
@@ -108,8 +116,9 @@ class DocuTranslateConfig:
     """Adapter settings. Keep real URLs in local config, not in Git."""
 
     base_url: str = "http://127.0.0.1:8010"
-    # OpenAI-compatible endpoint DocuTranslate itself calls (e.g. Ollama /v1).
-    llm_base_url: str = "http://127.0.0.1:11434/v1"
+    # OpenAI-compatible endpoint DocuTranslate itself calls: the Ollama Gateway.
+    # Required, without a default: a default would be a way around the gateway.
+    llm_base_url: str = ""
     llm_api_key: str = field(default="xx", repr=False)
     model: str = "translategemma:12b"
     to_lang: str = "Ukrainian"
@@ -189,6 +198,10 @@ class _Job:
     cancel_reason: Optional[str] = None
     # release() was called but the engine has not confirmed it yet.
     release_pending: bool = False
+    # XLSX/PPTX: the original package, needed to build the result (RAM only,
+    # dropped with the job or as soon as it cannot succeed any more).
+    source: Optional[bytes] = field(default=None, repr=False)
+    langs: Tuple[str, str] = ("", "")
 
     def snapshot(self) -> JobStatus:
         stage = None
@@ -311,7 +324,10 @@ class DocuTranslateAdapter(DocumentAdapter):
     def __init__(self, config: DocuTranslateConfig,
                  session: Optional[requests.Session] = None,
                  clock: Callable[[], float] = time.monotonic,
-                 sleep: Callable[[float], None] = time.sleep):
+                 sleep: Callable[[float], None] = time.sleep,
+                 llm_check: Optional[Callable[[], bool]] = None):
+        """``llm_check`` is asked before every job whether ``llm_base_url`` is
+        an approved address (the shared gateway); if not, nothing is sent."""
         config.validate()
         self.cfg = config
         self._http = session or requests.Session()
@@ -320,6 +336,10 @@ class DocuTranslateAdapter(DocumentAdapter):
             self._http.trust_env = False
         self._clock = clock
         self._sleep = sleep
+        self._llm_check = llm_check
+        # Encoding a document for the engine and unpacking its result take
+        # several times the file size; one at a time keeps that peak bounded.
+        self._bulk = threading.Lock()
         self._lock = threading.Lock()
         self._jobs: Dict[str, _Job] = {}
 
@@ -476,7 +496,23 @@ class DocuTranslateAdapter(DocumentAdapter):
             raise InputTooLarge()
         if not is_valid_ooxml(data, fmt, self.cfg.max_unpacked_bytes):
             raise UnsupportedInput(MSG_INPUT_INVALID)
+        if self._llm_check is not None and not self._llm_check():
+            log.error("docutranslate: llm_base_url is not this Ollama Gateway "
+                      "(or it does not answer); document refused")
+            raise EngineNotConfigured()
         payload = self._build_payload(fmt, options, llm_api_key)
+        with self._bulk:
+            return self._start(data, filename, fmt, options, payload)
+
+    def _start(self, data: bytes, filename: str, fmt: str,
+               options: Mapping[str, Any], payload: Dict[str, Any]) -> str:
+        source = None
+        if fmt in ooxml_merge.FORMATS:
+            source = data
+            try:
+                data = ooxml_merge.prepare(source, fmt)
+            except ooxml_merge.Mismatch:
+                raise UnsupportedInput(MSG_INPUT_INVALID) from None
 
         with self._lock:
             active = sum(1 for j in self._jobs.values() if not j.state.terminal)
@@ -518,6 +554,8 @@ class DocuTranslateAdapter(DocumentAdapter):
         with self._lock:
             job.task_id = task_id
             job.out_name = safe_output_name(filename, fmt, self.cfg.result_suffix)
+            job.source = source
+            job.langs = (str(options.get("from_lang") or ""), payload["to_lang"])
             job.state = JobState.RUNNING
             job.progress = 0
         return job_id
@@ -533,6 +571,7 @@ class DocuTranslateAdapter(DocumentAdapter):
             job.error = error
             if state != JobState.SUCCEEDED:
                 job.result_ready = False
+                job.source = None
                 if job.progress is not None and job.progress >= 100:
                     job.progress = 99
             job.finished_at = self._clock()
@@ -665,6 +704,10 @@ class DocuTranslateAdapter(DocumentAdapter):
             if self.status(job_id).state != JobState.SUCCEEDED:
                 raise ResultNotReady()
 
+        with self._bulk:
+            return self._fetch(job)
+
+    def _fetch(self, job: _Job) -> JobResult:
         # Base64 of max_result_bytes plus room for the small JSON envelope.
         limit = (self.cfg.max_result_bytes + 2) // 3 * 4 + 64 * 1024
         reply = self._request("GET", f"/service/content/{job.task_id}/{job.fmt}",
@@ -690,7 +733,21 @@ class DocuTranslateAdapter(DocumentAdapter):
             raise EngineRejected(MSG_RESULT_TOO_LARGE)
         if not is_valid_ooxml(data, job.fmt, self.cfg.max_unpacked_bytes):
             raise EngineRejected(MSG_RESULT_INVALID)
-        return JobResult(data=data, mime=MIME_TYPES[job.fmt], filename=job.out_name)
+        warnings: Tuple[str, ...] = ()
+        if job.fmt in ooxml_merge.FORMATS:
+            source = job.source
+            if source is None:                 # released or cancelled meanwhile
+                raise JobNotFound()
+            try:
+                merged = ooxml_merge.merge(source, data, job.fmt, *job.langs)
+            except ooxml_merge.Mismatch:
+                log.warning("docutranslate result: structure differs from the source")
+                raise EngineRejected(MSG_STRUCTURE) from None
+            data, warnings = merged.data, merged.warnings
+            if len(data) > self.cfg.max_result_bytes:
+                raise EngineRejected(MSG_RESULT_TOO_LARGE)
+        return JobResult(data=data, mime=MIME_TYPES[job.fmt], filename=job.out_name,
+                         warnings=warnings)
 
     def cancel(self, job_id: str) -> None:
         """Request cancellation. Idempotent; never raises for engine errors.
@@ -719,6 +776,7 @@ class DocuTranslateAdapter(DocumentAdapter):
                 job.cancel_reason = "user"
             job.release_pending = True
             job.result_ready = False
+            job.source = None
         self._retry_release(job)
 
     def _retry_release(self, job: _Job) -> bool:
@@ -765,6 +823,7 @@ class DocuTranslateAdapter(DocumentAdapter):
                 with self._lock:
                     job.release_pending = True
                     job.result_ready = False
+                    job.source = None
                 released += self._retry_release(job)
         return released
 

@@ -105,8 +105,9 @@ def ia(gateway, docutranslate, ollama):
     doc_link = text_adapter.GatewayLink(gateway.url, DT, queue_timeout=60)
     adapter = DocuTranslateAdapter(DocuTranslateConfig.from_mapping({
         "base_url": docutranslate.url, "llm_base_url": gateway.url + "/v1",
-        "model": MODEL, "formats": ["docx"], "llm_timeout": 30, "llm_retry": 0,
-        "result_ttl": 60}))
+        "model": MODEL, "formats": ["docx", "xlsx", "pptx"], "llm_timeout": 30, "llm_retry": 0,
+        "result_ttl": 60}),
+        llm_check=lambda: doc_link.leads_here(gateway.url + "/v1"))
     cfg = {"base_url": "http://127.0.0.1:9/v1", "model": MODEL, "llm_timeout": 20, "retry": 1}
     with patch.dict(server.CFG, cfg), \
             patch.object(server, "_GATEWAY", text_link), \
@@ -278,7 +279,8 @@ def test_cancel_queued_document(ia, gateway, ollama):
 
 
 def test_disconnect_cancels_document(ia, gateway, ollama, docutranslate):
-    ollama.doc_delay = 0.5
+    # slow enough that the document cannot finish before the server notices
+    ollama.doc_delay = 3.0
     client = session(ia)
     request_id = None
     with client.stream("POST", "/translate-file",

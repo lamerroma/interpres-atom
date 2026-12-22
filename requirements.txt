@@ -11,3 +11,4 @@ python-pptx
 regex
 openpyxl
 pymupdf-fonts
+lxml
