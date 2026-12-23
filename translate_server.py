@@ -73,6 +73,7 @@ import glossary as glossary_mod
 import postprocess
 import request_limits
 import ooxml_limits
+import polyglot_client
 from job_stream import JobStream
 from ollama_gateway.budget import BudgetExceeded, MemoryBudget
 import error_codes
@@ -2036,6 +2037,7 @@ USER_HTML = r"""<!DOCTYPE html>
     border-radius: 7px; font-size: 0.95rem; font-weight: 500; color: var(--muted);
     transition: all 0.15s;
   }
+  a.tab { text-align: center; text-decoration: none; }
   .tab.active { background: var(--card); color: var(--text); box-shadow: var(--shadow); }
 
   .panel { display: none; }
@@ -2411,7 +2413,7 @@ USER_HTML = r"""<!DOCTYPE html>
   <div class="card">
     <div class="tabs">
       <button class="tab active" onclick="showTab('text')">Текст</button>
-      <button class="tab" onclick="showTab('file')">Файл</button>
+      <button class="tab" onclick="showTab('file')">Файл</button><!--POLYGLOT_TAB-->
     </div>
 
     <div id="panel-text" class="panel active">
@@ -3429,6 +3431,7 @@ ADMIN_HTML = r"""<!DOCTYPE html>
             <option value="">Усі</option>
             <option value="text">Текст</option>
             <option value="file">Файл</option>
+            <option value="polyglot">Polyglot</option>
           </select>
         </label>
         <label>Статус
@@ -4196,7 +4199,7 @@ function renderStatsRows() {
   });
 
   const statusLabels = {success:'Успішно', error:'Помилка', stopped:'Зупинено'};
-  const kindLabels = {text:'Текст', file:'Файл'};
+  const kindLabels = {text:'Текст', file:'Файл', polyglot:'Polyglot'};
   const statusColors = {success:'#16a34a', error:'#dc2626', stopped:'#f59e0b'};
   const rows = filtered.map(r => {
       const t = (r.timestamp||'').replace('T',' ').slice(5,19);
@@ -4303,7 +4306,9 @@ def static_file(name: str):
 
 @app.get("/", response_class=HTMLResponse)
 def index():
-    return USER_HTML
+    # the experimental page opens in its own browser tab: the text and the
+    # finished files of this page stay, and the engines can be compared
+    return USER_HTML.replace("<!--POLYGLOT_TAB-->", _POLYGLOT_TAB if _polyglot_enabled() else "")
 
 
 @app.get("/admin", response_class=HTMLResponse)
@@ -4544,7 +4549,9 @@ def job_progress(request_id: str, request: Request):
     if job is None:
         return JSONResponse({"error": "not found"}, status_code=404, headers=headers)
     data = job.progress()
-    if _GATEWAY is not None and job.kind == KIND_TEXT and _text_engine() == "v2":
+    if getattr(job, "engine", None) == "polyglot":
+        data.update(_gateway_job_state(request_id, _POLYGLOT_GATEWAY))
+    elif _GATEWAY is not None and job.kind == KIND_TEXT and _text_engine() == "v2":
         data.update(_gateway_job_state(request_id))
     elif getattr(job, "engine", None) == "docutranslate":
         data.update(_gateway_job_state(request_id, _DOC_GATEWAY))
@@ -4562,6 +4569,8 @@ def stop_translation(request_id: str, request: Request):
         return JSONResponse({"error": "not found"}, status_code=404)
     if getattr(job, "engine", None) == "docutranslate":
         _gateway_cancel(request_id, _DOC_GATEWAY)
+    elif getattr(job, "engine", None) == "polyglot":
+        _gateway_cancel(request_id, _POLYGLOT_GATEWAY)
     elif _GATEWAY is not None:
         # text and v1 document jobs: drop their queued/running gateway calls
         _gateway_cancel(request_id)
@@ -4872,6 +4881,207 @@ def translate(req: TranslateRequest, request: Request):
             )
 
     return JobStream(generate())
+
+
+# ── Experimental Polyglot engine (docs/v2/adapters/POLYGLOT.md) ─────────────
+# A second text engine for comparison: Polyglot MCP as a library inside the
+# internal Node.js service ``polyglot_service/``.  Its page and API exist only
+# while the switch is on.  Every model call goes through the Ollama Gateway
+# with a credential made here for each job; without a gateway it refuses.
+_POLYGLOT_TAB = ('\n      <a class="tab" href="/polyglot" target="interpres-polyglot">'
+                 'Polyglot (експеримент)</a>')
+_POLYGLOT_HEADERS = {"Cache-Control": "no-store"}
+
+
+def _polyglot_enabled() -> bool:
+    """INTERPRES_POLYGLOT overrides ``polyglot_enabled`` in
+    translator_config.json; off by default."""
+    value = os.environ.get("INTERPRES_POLYGLOT", "").strip().lower()
+    if value:
+        return value in ("1", "true", "yes", "on")
+    return CFG.get("polyglot_enabled") is True
+
+
+def _load_polyglot():
+    """(service client, gateway link); (None, None) if it cannot be used.
+
+    With INTERPRES_GATEWAY_POLYGLOT_TOKEN(_FILE) the service gets a gateway
+    token of its own, which may send only text; else Interpres-Atom's."""
+    if _GATEWAY is None:
+        return None, None
+    token = os.environ.get("INTERPRES_GATEWAY_POLYGLOT_TOKEN", "")
+    path = os.environ.get("INTERPRES_GATEWAY_POLYGLOT_TOKEN_FILE", "")
+    try:
+        if not token and path:
+            with open(path, encoding="utf-8") as fh:
+                token = fh.read().strip()
+        link = (text_adapter.GatewayLink(_GATEWAY.base_url, token,
+                                         queue_timeout=_GATEWAY.queue_timeout)
+                if token or path else _GATEWAY)
+        return polyglot_client.PolyglotService(
+            os.environ.get("INTERPRES_POLYGLOT_URL", "http://127.0.0.1:8021")), link
+    except (OSError, ValueError) as e:
+        log.error("Polyglot is not configured correctly: %s", type(e).__name__)
+        return None, None
+
+
+_POLYGLOT, _POLYGLOT_GATEWAY = _load_polyglot()
+
+
+class PolyglotTerm(BaseModel):
+    source: str = Field(min_length=1, max_length=polyglot_client.MAX_TERM_LEN,
+                        pattern=r"^[^\x00-\x1f\x7f]*[^\s\x00-\x1f\x7f][^\x00-\x1f\x7f]*$")
+    target: str = Field(min_length=1, max_length=polyglot_client.MAX_TERM_LEN,
+                        pattern=r"^[^\x00-\x1f\x7f]*[^\s\x00-\x1f\x7f][^\x00-\x1f\x7f]*$")
+
+
+class PolyglotRequest(BaseModel):
+    text: str
+    lang_from: str
+    lang_to: str
+    model: str = Field(min_length=1, max_length=256)
+    glossary: list[PolyglotTerm] = Field(default=[], max_length=100)
+    use_shared_glossary: bool = True
+
+
+@app.get("/polyglot", response_class=HTMLResponse)
+def polyglot_page():
+    if not _polyglot_enabled():
+        return JSONResponse({"error": "not found"}, status_code=404)
+    with open(os.path.join(STATIC_DIR, "polyglot.html"), encoding="utf-8") as fh:
+        return HTMLResponse(fh.read().replace("__APP_VERSION__", APP_VERSION),
+                            headers=_POLYGLOT_HEADERS)
+
+
+@app.get("/polyglot/info")
+def polyglot_info():
+    """What the page needs: languages, models of the gateway, limits."""
+    if not _polyglot_enabled():
+        return JSONResponse({"error": "not found"}, status_code=404)
+    body = {"ok": False, "version": None, "languages": [], "models": [],
+            "current": CFG.get("model", ""), "max_chars": int(CFG.get("max_chars", 30000)),
+            "shared_glossary": len(GLOSSARY) if GLOSSARY_ENABLED else 0, "error": None}
+    try:
+        if _POLYGLOT is None:
+            raise polyglot_client.PolyglotError("gateway_not_configured")
+        body["version"] = _POLYGLOT.version()
+        codes = _POLYGLOT.languages()
+        body["languages"] = [
+            {"label": LANG_NAMES_UK[k], "value": k}
+            for k in sorted(LANG_MAP, key=lambda k: LANG_NAMES_UK[k].lower())
+            if LANG_MAP[k] in codes]
+        resp = _llm_get_tags(timeout=5)
+        if resp.status_code != 200:
+            raise polyglot_client.PolyglotError("engine_unavailable")
+        body["models"] = [m["name"] for m in resp.json().get("models", [])]
+        body["ok"] = True
+    except polyglot_client.PolyglotError as e:
+        body["error"] = error_codes.message(e.code)
+    except (req_lib.exceptions.RequestException, ValueError, KeyError, TypeError):
+        body["error"] = error_codes.message("gateway_unreachable")
+    return JSONResponse(body, headers=_POLYGLOT_HEADERS)
+
+
+@app.post("/polyglot/translate")
+def polyglot_translate(req: PolyglotRequest, request: Request):
+    """SSE: id, queue, progress, delta, then result or error, then done.
+    The result is Polyglot's own, without post-processing.  Logs carry no text."""
+    if not _polyglot_enabled():
+        return JSONResponse({"error": "not found"}, status_code=404)
+    request_id, stop_event, rejected = _start_job(request, KIND_TEXT)
+    if rejected:
+        return rejected
+    stop_event.engine = "polyglot"
+    owner = _owner(request)
+    client_ip = request.client.host if request.client else None
+    max_chars = int(CFG.get("max_chars", 30000))
+
+    def sse(data: dict) -> str:
+        return f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+    def problem() -> str | None:
+        if _POLYGLOT is None:
+            return "gateway_not_configured"
+        if not req.text.strip():
+            return "no_text"
+        if len(req.text) > max_chars:
+            return "text_too_long"
+        if req.lang_from not in LANG_MAP or req.lang_to not in LANG_MAP:
+            return "unsupported_language"
+        if req.lang_from == req.lang_to:
+            return "same_language"
+        return None
+
+    def generate():
+        started = time.time()
+        final_status, final_error = "error", None
+        try:
+            yield sse({"type": "id", "text": request_id})
+            final_error = problem()
+            if final_error:
+                message = ("Введіть текст" if final_error == "no_text"
+                           else error_codes.message(final_error))
+                yield sse({"type": "error", "text": message})
+                yield sse({"type": "done"})
+                return
+            shared = (GLOSSARY.find(req.text, req.lang_from, req.lang_to)
+                      if req.use_shared_glossary and GLOSSARY_ENABLED else [])
+            events = _POLYGLOT.translate({
+                "text": req.text, "model": req.model,
+                "from": LANG_MAP[req.lang_from], "to": LANG_MAP[req.lang_to],
+                "glossary": polyglot_client.merge_glossary(
+                    [(t.source, t.target) for t in req.glossary],
+                    [(source, target) for source, target, _ in shared]),
+            }, _POLYGLOT_GATEWAY.credentials(owner, request_id))
+            ahead = None
+            try:
+                with closing(events):
+                    for event in events:
+                        if stop_event.is_set():
+                            raise polyglot_client.PolyglotCancelled()
+                        kind = event.get("type")
+                        if kind == "ping":
+                            now = _gateway_job_state(request_id, _POLYGLOT_GATEWAY)["ahead"]
+                            if now is not None and now != ahead:
+                                ahead = now
+                                yield sse({"type": "queue", "ahead": ahead})
+                        elif kind == "chunk":
+                            yield sse({"type": "progress", "done": event["done"],
+                                       "total": event["total"]})
+                        elif kind == "delta":
+                            yield sse({"type": "delta", "text": event["text"]})
+                        elif kind == "result":
+                            final_status = "success"
+                            warnings = polyglot_client.warnings_uk(event["warnings"])
+                            lost = polyglot_client.paragraph_warning(req.text, event["text"])
+                            yield sse({
+                                "type": "result", "text": event["text"],
+                                "warnings": warnings + ([lost] if lost else []),
+                                **{k: event[k] for k in (
+                                    "model", "chunks", "duration_ms", "queue_ms",
+                                    "output_tokens", "eval_ms", "terms_used")}})
+            except polyglot_client.PolyglotCancelled:
+                final_status = "stopped"
+            except polyglot_client.PolyglotError as e:
+                final_error = e.code
+                log.warning(f"Polyglot translation failed: {e.code}")
+                yield sse({"type": "error", "text": error_codes.message(e.code)})
+            except Exception as e:
+                final_status, final_error = "error", "internal_error"
+                log.error("Polyglot translation error: %s", error_codes.describe(e))
+                yield sse({"type": "error", "text": error_codes.message(final_error)})
+            yield sse({"type": "done"})
+        finally:
+            if final_status != "success":
+                _gateway_cancel(request_id, _POLYGLOT_GATEWAY)
+            _active.finish(request_id)
+            log_stat(ip=client_ip, kind="polyglot", filename=None, file_ext=None,
+                     lang_from=req.lang_from, lang_to=req.lang_to,
+                     chars=len(req.text), pages=None,
+                     duration=round(time.time() - started, 2),
+                     status=final_status, error=final_error)
+
+    return JobStream(generate(), headers=_POLYGLOT_HEADERS)
 
 
 @app.post("/translate-html")
@@ -5574,7 +5784,7 @@ def _body_limit_for(path: str):
     if path == "/admin/glossary":
         return 5 * _MB + 64 * 1024, False, "Файл глосарію завеликий (максимум 5 MB)"
     limit = max(2 * _MB, int(CFG.get("max_chars", 30000)) * 6 + 64 * 1024)
-    sse = path in ("/translate", "/translate-html")
+    sse = path in ("/translate", "/translate-html", "/polyglot/translate")
     return limit, sse, "Запит завеликий"
 
 

@@ -18,3 +18,4 @@ glossary_custom.csv.tmp
 deploy/ollama-gateway/gateway.env
 deploy/stack/secrets/
 deploy/stack/gateway.env
+node_modules/
