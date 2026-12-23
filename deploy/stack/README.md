@@ -61,6 +61,10 @@ docker compose -f compose.yaml -f compose.polyglot.yaml up -d --build --force-re
 
 Контейнер `polyglot` — лише в `backend`, без виходу назовні, порт не публікується; токен шлюзу дозволяє тільки `text`.
 
+Моделі для порівняння мають бути в `GATEWAY_ALLOWED_MODELS` (`gateway.env`), наприклад `hf.co/tencent/Hy-MT3-7B-GGUF:Q8_0`; після зміни: `docker compose up -d ollama-gateway`. Моделі не завантажуються автоматично.
+
+Оновити лише цю частину: `docker compose -f compose.yaml -f compose.polyglot.yaml up -d --build interpres-atom polyglot`. Обидва контейнери треба оновлювати разом.
+
 Вимкнути: `docker compose up -d --remove-orphans`.
 
 ## Відкат

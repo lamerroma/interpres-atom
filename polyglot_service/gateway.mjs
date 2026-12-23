@@ -131,7 +131,7 @@ export class Gateway {
 
 export class GatewayClient extends OllamaClient {
   /** `credential` is "<token>:<owner>:<job>:text", made by Interpres-Atom per job. */
-  constructor(gateway, credential, { signal, onCall } = {}) {
+  constructor(gateway, credential, { signal, onCall, prepare } = {}) {
     super(gateway.url);
     this.apiKey = undefined; // whatever OLLAMA_API_KEY says
     this.cloud = false;
@@ -139,7 +139,8 @@ export class GatewayClient extends OllamaClient {
     this.credential = credential;
     this.signal = signal;
     this.onCall = onCall;
-    this.stats = { calls: 0, queueMs: 0, outputTokens: 0, evalMs: 0 };
+    this.prepare = prepare; // (request, number of the part) -> request of a model profile
+    this.stats = { calls: 0, queueMs: 0, outputTokens: 0, evalMs: 0, ctxUsed: 0, numCtx: 0 };
   }
 
   headers(extra) {
@@ -181,8 +182,10 @@ export class GatewayClient extends OllamaClient {
   }
 
   async generateStream(request, onToken) {
-    const req = this.withContext(request);
-    this.onCall?.(this.stats.calls++);
+    const part = this.stats.calls++;
+    const req = this.withContext(this.prepare ? this.prepare(request, part) : request);
+    this.stats.numCtx = req.options.num_ctx;
+    this.onCall?.(part);
     const g = this.gateway;
     const res = await g.request("POST", "/api/generate", {
       headers: this.headers({ "Content-Type": "application/json" }),
@@ -230,6 +233,7 @@ export class GatewayClient extends OllamaClient {
         }
         if (chunk.done) {
           this.stats.outputTokens += chunk.eval_count || 0;
+          this.stats.ctxUsed = Math.max(this.stats.ctxUsed, (chunk.prompt_eval_count || 0) + (chunk.eval_count || 0));
           this.stats.evalMs += Math.round((chunk.eval_duration || 0) / 1e6);
           return { ...chunk, response: text };
         }

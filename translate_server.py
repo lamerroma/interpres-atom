@@ -15,6 +15,7 @@ import base64
 import time
 import subprocess
 from contextlib import closing, contextmanager
+from typing import Annotated, Literal
 from urllib.parse import quote
 
 # ── Dependency check ─────────────────────────────────────────────────────────
@@ -74,6 +75,7 @@ import postprocess
 import request_limits
 import ooxml_limits
 import polyglot_client
+import polyglot_glossary
 from job_stream import JobStream
 from ollama_gateway.budget import BudgetExceeded, MemoryBudget
 import error_codes
@@ -4928,11 +4930,17 @@ def _load_polyglot():
 _POLYGLOT, _POLYGLOT_GATEWAY = _load_polyglot()
 
 
+_PolyglotTermText = Annotated[str, Field(
+    min_length=1, max_length=polyglot_client.MAX_TERM_LEN,
+    pattern=r"^[^\x00-\x1f\x7f]*[^\s\x00-\x1f\x7f][^\x00-\x1f\x7f]*$")]
+
+
 class PolyglotTerm(BaseModel):
-    source: str = Field(min_length=1, max_length=polyglot_client.MAX_TERM_LEN,
-                        pattern=r"^[^\x00-\x1f\x7f]*[^\s\x00-\x1f\x7f][^\x00-\x1f\x7f]*$")
-    target: str = Field(min_length=1, max_length=polyglot_client.MAX_TERM_LEN,
-                        pattern=r"^[^\x00-\x1f\x7f]*[^\s\x00-\x1f\x7f][^\x00-\x1f\x7f]*$")
+    source: _PolyglotTermText
+    target: _PolyglotTermText
+    # other forms to look for: in the text and in the translation
+    source_variants: list[_PolyglotTermText] = Field(default=[], max_length=10)
+    target_variants: list[_PolyglotTermText] = Field(default=[], max_length=10)
 
 
 class PolyglotRequest(BaseModel):
@@ -4940,8 +4948,50 @@ class PolyglotRequest(BaseModel):
     lang_from: str
     lang_to: str
     model: str = Field(min_length=1, max_length=256)
+    # auto: prompt and parameters by model; polyglot: Polyglot unchanged (control)
+    mode: Literal["auto", "polyglot"] = "auto"
     glossary: list[PolyglotTerm] = Field(default=[], max_length=100)
     use_shared_glossary: bool = True
+    use_npp_glossary: bool = True
+
+
+try:
+    _NPP_TERMS = polyglot_glossary.load_npp()
+except (OSError, KeyError, ValueError) as _e:
+    log.error("NPP test glossary not loaded: %s", type(_e).__name__)
+    _NPP_TERMS = []
+
+
+def _polyglot_terms(req: "PolyglotRequest"):
+    """(number of loaded terms, terms found in the text, entries for the service)."""
+    lang_from, lang_to = LANG_MAP[req.lang_from], LANG_MAP[req.lang_to]
+    own = [polyglot_glossary.Term(t.source.strip(), t.target.strip(),
+                                  tuple(t.source_variants), tuple(t.target_variants))
+           for t in req.glossary]
+    npp = _NPP_TERMS if req.use_npp_glossary else []
+    use_shared = req.use_shared_glossary and GLOSSARY_ENABLED
+    shared = [polyglot_glossary.Term(e.en, e.uk, origin=polyglot_glossary.SHARED)
+              for e in (GLOSSARY.entries if use_shared else [])]
+    terms = polyglot_glossary.combine(own, npp, shared, lang_from, lang_to)
+    found = polyglot_glossary.find(req.text, terms, lang_from)
+    if req.mode == "polyglot":
+        # as before model profiles: Polyglot looks for the terms itself
+        old = GLOSSARY.find(req.text, req.lang_from, req.lang_to) if use_shared else []
+        entries = polyglot_client.merge_glossary(
+            [(t.source, t.target) for t in own],
+            [(f.term.source, f.term.target) for f in found
+             if f.term.origin == polyglot_glossary.NPP] + [(s, t) for s, t, _ in old])
+    else:
+        entries = [{"source": f.term.source, "target": f.term.target,
+                    "forms": f.surfaces[:50]}
+                   for f in found[:polyglot_client.MAX_TERMS]]
+    return len(terms), found, entries
+
+
+def _polyglot_in_prompt(found, entries, indexes) -> set:
+    """Indexes into ``found`` of the terms the service put into a prompt."""
+    sent = {entries[i]["source"].lower() for i in indexes}
+    return {i for i, f in enumerate(found) if f.term.source.lower() in sent}
 
 
 @app.get("/polyglot", response_class=HTMLResponse)
@@ -4960,7 +5010,8 @@ def polyglot_info():
         return JSONResponse({"error": "not found"}, status_code=404)
     body = {"ok": False, "version": None, "languages": [], "models": [],
             "current": CFG.get("model", ""), "max_chars": int(CFG.get("max_chars", 30000)),
-            "shared_glossary": len(GLOSSARY) if GLOSSARY_ENABLED else 0, "error": None}
+            "shared_glossary": len(GLOSSARY) if GLOSSARY_ENABLED else 0,
+            "npp_glossary": len(_NPP_TERMS), "error": None}
     try:
         if _POLYGLOT is None:
             raise polyglot_client.PolyglotError("gateway_not_configured")
@@ -5024,14 +5075,11 @@ def polyglot_translate(req: PolyglotRequest, request: Request):
                 yield sse({"type": "error", "text": message})
                 yield sse({"type": "done"})
                 return
-            shared = (GLOSSARY.find(req.text, req.lang_from, req.lang_to)
-                      if req.use_shared_glossary and GLOSSARY_ENABLED else [])
+            loaded, found, entries = _polyglot_terms(req)
             events = _POLYGLOT.translate({
-                "text": req.text, "model": req.model,
+                "text": req.text, "model": req.model, "mode": req.mode,
                 "from": LANG_MAP[req.lang_from], "to": LANG_MAP[req.lang_to],
-                "glossary": polyglot_client.merge_glossary(
-                    [(t.source, t.target) for t in req.glossary],
-                    [(source, target) for source, target, _ in shared]),
+                "glossary": entries,
             }, _POLYGLOT_GATEWAY.credentials(owner, request_id))
             ahead = None
             try:
@@ -5057,9 +5105,17 @@ def polyglot_translate(req: PolyglotRequest, request: Request):
                             yield sse({
                                 "type": "result", "text": event["text"],
                                 "warnings": warnings + ([lost] if lost else []),
+                                "terms": polyglot_glossary.report(
+                                    loaded, found, _polyglot_in_prompt(
+                                        found, entries, event["terms_in_prompt"]),
+                                    event["text"], LANG_MAP[req.lang_to]),
+                                "missing_abbreviations":
+                                    polyglot_glossary.missing_abbreviations(
+                                        req.text, event["text"], found),
                                 **{k: event[k] for k in (
                                     "model", "chunks", "duration_ms", "queue_ms",
-                                    "output_tokens", "eval_ms", "terms_used")}})
+                                    "output_tokens", "eval_ms", "ctx_used", "num_ctx",
+                                    "profile")}})
             except polyglot_client.PolyglotCancelled:
                 final_status = "stopped"
             except polyglot_client.PolyglotError as e:

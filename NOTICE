@@ -25,6 +25,10 @@ Optional component, installed by npm, not bundled (polyglot_service/)
 Polyglot MCP 1.14.0, https://github.com/mcp-tool-shop-org/polyglot-mcp
 Copyright (c) 2026 mcp-tool-shop. MIT License. Used as a library.
 
+Prompt templates of Tencent Hy-MT3 in polyglot_service/profiles.mjs
+https://github.com/Tencent-Hunyuan/Hy-MT3, Copyright (C) 2026 Tencent.
+Apache License 2.0. The model itself is not part of this project.
+
 Main third-party dependencies (installed separately, not bundled)
 ------------------------------------------------------------------
 PyMuPDF (AGPL-3.0), FastAPI (MIT), python-docx (MIT), python-pptx (MIT),
