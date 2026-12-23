@@ -49,6 +49,20 @@ INTERPRES_DOCUTRANSLATE_FORMATS=docx,xlsx,pptx docker compose up -d interpres-at
 
 Спершу оновіть шлюз (`docker compose build && docker compose up -d`): Interpres-Atom працює лише зі шлюзом 0.2.0 або новішим, бо перед роботою перевіряє його справжність. Зі старим шлюзом тексти й документи відхиляються.
 
+## Polyglot (експеримент)
+
+Сторінка `/polyglot` з другим рушієм тексту, типово вимкнена. Опис: [`docs/v2/adapters/POLYGLOT.md`](../../docs/v2/adapters/POLYGLOT.md).
+
+```bash
+# секрети, створені раніше, не мають токена Polyglot: створіть їх наново
+rm -r secrets && ./make-secrets.sh
+docker compose -f compose.yaml -f compose.polyglot.yaml up -d --build --force-recreate
+```
+
+Контейнер `polyglot` — лише в `backend`, без виходу назовні, порт не публікується; токен шлюзу дозволяє тільки `text`.
+
+Вимкнути: `docker compose up -d --remove-orphans`.
+
 ## Відкат
 
 * Лише DOCX через DocuTranslate (XLSX/PPTX — старим рушієм): `INTERPRES_DOCUTRANSLATE_FORMATS=docx docker compose up -d interpres-atom`.

@@ -14,15 +14,19 @@ python3 - <<'PY'
 import json, secrets
 ia = secrets.token_urlsafe(32)
 dt = secrets.token_urlsafe(32)
+pg = secrets.token_urlsafe(32)
 with open("secrets/interpres_gateway_token", "w") as f:
     f.write(ia + "\n")
 with open("secrets/docutranslate_gateway_token", "w") as f:
     f.write(dt + "\n")
+with open("secrets/polyglot_gateway_token", "w") as f:
+    f.write(pg + "\n")
 # Interpres-Atom: text + its v1 document engines (PDF, TXT...); DocuTranslate:
-# documents only
+# documents only; Polyglot (experimental, compose.polyglot.yaml): text only
 with open("secrets/gateway_clients.json", "w") as f:
     json.dump([{"name": "interpres", "token": ia, "kinds": ["text", "file"]},
-               {"name": "docutranslate", "token": dt, "kinds": ["file"]}], f)
+               {"name": "docutranslate", "token": dt, "kinds": ["file"]},
+               {"name": "polyglot", "token": pg, "kinds": ["text"]}], f)
 with open("secrets/gateway_monitor_token", "w") as f:
     f.write(secrets.token_urlsafe(32) + "\n")
 PY

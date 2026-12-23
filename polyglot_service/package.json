@@ -1,0 +1,17 @@
+{
+  "name": "interpres-polyglot-service",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Internal service: Polyglot MCP as a translation library behind the Ollama Gateway",
+  "license": "AGPL-3.0-or-later",
+  "type": "module",
+  "engines": {
+    "node": ">=22.13.0 <25"
+  },
+  "scripts": {
+    "start": "node --permission --allow-fs-read=. server.mjs"
+  },
+  "dependencies": {
+    "@mcptoolshop/polyglot-mcp": "1.14.0"
+  }
+}
