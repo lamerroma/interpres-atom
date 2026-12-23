@@ -70,10 +70,19 @@ class SourceTests(unittest.TestCase):
                          {"main steam isolation valve": "ГПВК"})
 
     def test_rcs_and_eccs_are_different(self):
-        terms = [Term("RCS", "система теплоносія реактора"),
-                 Term("ECCS", "система аварійного охолодження активної зони")]
-        self.assertEqual(list(found("The ECCS started.", terms)), ["ECCS"])
-        self.assertEqual(list(found("The RCS is hot.", terms)), ["RCS"])
+        terms = all_terms()
+        self.assertEqual(found("The ECCS started.", terms), {"ECCS": "САОЗ"})
+        self.assertEqual(found("The RCS is hot.", terms), {"RCS": "перший контур"})
+        self.assertEqual(found("The reactor coolant system is hot.", terms),
+                         {"RCS": "перший контур"})
+        self.assertEqual(found("The emergency core cooling system started.", terms), {
+            "emergency core cooling system": "система аварійного охолодження активної зони"})
+
+    def test_primary_circuit_does_not_become_an_abbreviation(self):
+        terms = pg.combine([], NPP_TERMS, SHARED_TERMS, "uk", "en")
+        self.assertEqual(found("Тиск першого контуру", terms, "uk"),
+                         {"перший контур": "primary circuit"})
+        self.assertEqual(found("Запустилася САОЗ", terms, "uk"), {"САОЗ": "ECCS"})
 
     def test_ukrainian_source(self):
         terms = pg.combine([], NPP_TERMS, SHARED_TERMS, "uk", "en")
@@ -113,6 +122,18 @@ class ReportTests(unittest.TestCase):
         self.assertEqual((r["found"], r["in_prompt"], r["detected"]), (2, 1, 1))
         self.assertEqual([x["target"] for x in r["review"]], ["теплоносій"])
 
+    def test_rcs_and_eccs_are_detected_separately(self):
+        source = "The RCS pressure dropped and the ECCS started."
+        for translation, missing in (
+                ("Тиск у першому контурі знизився, запустилася САОЗ.", []),
+                ("Тиск у системі теплоносія реактора знизився, запустилася система "
+                 "аварійного охолодження активної зони.", []),
+                ("Тиск у САОЗ знизився, запустилася САОЗ.", ["RCS"]),
+                ("Тиск у першому контурі знизився, запустився перший контур.", ["ECCS"])):
+            with self.subTest(translation):
+                review = self.report(source, translation)["review"]
+                self.assertEqual([x["source"] for x in review], missing)
+
     def test_part_of_a_longer_equivalent_does_not_count(self):
         r = self.report("Feedwater enters the feedwater distribution header.",
                         "Вода надходить у колектор живильної води.")
@@ -124,10 +145,10 @@ class ReportTests(unittest.TestCase):
         self.assertGreater(r["loaded"], 100)
 
     def test_abbreviations(self):
-        source = "RCS and ECCS; both MSIVs closed; pressure 12.5 MPa"
+        source = "RHR and HPCI; both MSIVs closed; pressure 12.5 MPa"
         hits = pg.find(source, all_terms(), "en")
-        self.assertEqual(pg.missing_abbreviations(source, "RCS і САОЗ", hits), ["ECCS"])
-        self.assertEqual(pg.missing_abbreviations(source, "RCS і ECCS", hits), [])
+        self.assertEqual(pg.missing_abbreviations(source, "RHR і САОЗ", hits), ["HPCI"])
+        self.assertEqual(pg.missing_abbreviations(source, "RHR і HPCI", hits), [])
 
 
 if __name__ == "__main__":

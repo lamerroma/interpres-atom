@@ -147,11 +147,13 @@ def load_npp(path: str = NPP_FILE) -> list[Term]:
 
 def combine(own, npp, shared, lang_from: str, lang_to: str) -> list[Term]:
     """All terms for this direction; ``npp`` and ``shared`` are EN -> UK.
-    The same source term is kept once: own, then NPP, then shared."""
+    The same source term is kept once: own, then NPP, then shared.  From
+    Ukrainian the shared one comes first: there "перший контур" is "primary
+    circuit", not the abbreviation "RCS" of the NPP list."""
     pair = (lang_from, lang_to)
     stock = [*npp, *shared] if pair in (("en", "uk"), ("uk", "en")) else []
     if pair == ("uk", "en"):
-        stock = [t.reversed() for t in stock]
+        stock = [t.reversed() for t in (*shared, *npp)]
     out: dict[str, Term] = {}
     for term in [*own, *stock]:
         out.setdefault(" ".join(term.source.lower().split()), term)

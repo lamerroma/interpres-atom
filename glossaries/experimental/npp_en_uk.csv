@@ -8,3 +8,5 @@ interlock,блокування,nuclear,,,
 Chief Shift Supervisor,начальник зміни,nuclear,,,
 spent fuel pool,басейн витримки відпрацьованого ядерного палива,nuclear,,,
 suspension of permit,призупинення дії дозволу,nuclear,,suspension of the permit|permit suspension,
+RCS,перший контур,nuclear,,reactor coolant system,система теплоносія реактора
+ECCS,САОЗ,nuclear,повна назва є в nuclear_en_uk.csv,,система аварійного охолодження активної зони
