@@ -47,6 +47,7 @@ needs_node = pytest.mark.skipif(not _node_ready(),
 IA = "ia-token-0123456789abcdef"
 PG = "pg-token-0123456789abcdef"
 MODEL = "rinex20/translategemma3:12b"
+HY = "hf.co/tencent/Hy-MT3-7B-GGUF:Q8_0"
 SOURCE = "The primary circuit pressure is 17.6 MPa."
 
 
@@ -72,7 +73,7 @@ class Ollama:
 
             def do_GET(self):
                 owner.requests.append(("GET", self.path, dict(self.headers), None))
-                self._json(200, {"models": [{"name": MODEL}]})
+                self._json(200, {"models": [{"name": MODEL}, {"name": HY}]})
 
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -81,7 +82,7 @@ class Ollama:
                     return self._json(owner.status, {"error": "secret upstream detail"})
                 chat = self.path == "/api/chat"
                 prompt = body["messages"][-1]["content"] if chat else body["prompt"]
-                text = owner.answer(prompt.rsplit("\n\n\n", 1)[-1])
+                text = owner.answer(owner.text_of(prompt))
                 with owner.lock:
                     owner.active += 1
                     owner.max_active = max(owner.max_active, owner.active)
@@ -106,7 +107,7 @@ class Ollama:
                 obj = {"done": done}
                 obj.update({"message": {"content": piece}} if chat else {"response": piece})
                 if done:
-                    obj.update(done_reason=owner.done_reason, eval_count=10,
+                    obj.update(done_reason=owner.done_reason, eval_count=10, prompt_eval_count=90,
                                eval_duration=250_000_000)
                 self.wfile.write(json.dumps(obj).encode() + b"\n")
                 self.wfile.flush()
@@ -121,6 +122,14 @@ class Ollama:
         self.active = self.max_active = self.disconnects = 0
         self.status, self.delay, self.broken, self.done_reason = 200, 0.0, False, "stop"
         self.answer = lambda text: "UK " + text
+
+    @staticmethod
+    def text_of(prompt):
+        """The text to translate: after Polyglot's or Hy-MT3's instruction."""
+        for mark in (":\n\n\n", "without any additional explanation:\n\n"):
+            if mark in prompt:
+                return prompt.split(mark, 1)[1]
+        return prompt
 
     def calls(self, path="/api/generate"):
         return [body for method, p, _, body in self.requests if method == "POST" and p == path]
@@ -211,7 +220,7 @@ def session(srv) -> httpx.Client:
 
 def request(text=SOURCE, **kw) -> dict:
     return {"text": text, "lang_from": "English", "lang_to": "Ukrainian", "model": MODEL,
-            "use_shared_glossary": False, **kw}
+            "use_shared_glossary": False, "use_npp_glossary": False, **kw}
 
 
 class Run:
@@ -338,7 +347,7 @@ def test_long_text_is_translated_in_parts(ia, ollama):
 @needs_node
 def test_info_lists_models_and_languages(ia):
     info = session(ia).get("/polyglot/info").json()
-    assert info["ok"] and info["version"] == "1.14.0" and info["models"] == [MODEL]
+    assert info["ok"] and info["version"] == "1.14.0" and info["models"] == [MODEL, HY]
     names = {lang["value"] for lang in info["languages"]}
     assert {"English", "Ukrainian", "German"} <= names
     assert not {"Latin", "Esperanto", "Tagalog"} & names        # unknown to Polyglot
@@ -352,7 +361,8 @@ def test_own_glossary_reaches_the_prompt(ia, ollama):
     prompt = ollama.calls()[0]["prompt"]
     assert '"primary circuit" → "перший контур"' in prompt
     assert "турбіна" not in prompt              # the term is not in the text
-    assert run.of("result")[0]["terms_used"] == 1
+    terms = run.of("result")[0]["terms"]
+    assert (terms["loaded"], terms["found"], terms["in_prompt"]) == (2, 1, 1)
 
 
 @needs_node
@@ -376,10 +386,154 @@ def test_glossary_input_is_checked(ia, ollama):
     many = [{"source": str(i), "target": "x"} for i in range(101)]
     assert client.post("/polyglot/translate", json=request(glossary=many)).status_code == 422
     # a glossary that does not fit into the context is an error, not a cut prompt
-    terms = [{"source": "circuit" + " " * i + "x", "target": "я" * 200} for i in range(100)]
+    terms = [{"source": f"feedwater circuit {i}", "target": "я" * 200} for i in range(100)]
     text = " ".join(t["source"] for t in terms)
-    assert "глосарієм" in error_of(translate(ia, request(text, glossary=terms)))
+    assert "глосарієм" in error_of(translate(ia, request(text, glossary=terms, mode="polyglot")))
     assert ollama.calls() == []
+    # with a profile the terms that do not fit are left out and reported
+    report = translate(ia, request(text, glossary=terms)).of("result")[0]["terms"]
+    assert 0 < report["in_prompt"] < report["found"]
+    assert not all(r["in_prompt"] for r in report["review"])
+
+
+# ── model profiles ──────────────────────────────────────────────────────────
+with open(os.path.join(HERE, "..", "corpus", "polyglot_npp_cases.json"), encoding="utf-8") as _fh:
+    CASES = json.load(_fh)
+
+# what PR #20 sent for TranslateGemma; tested on real models in the laboratory
+GEMMA_PROMPT = (
+    "You are a professional English (en) to Ukrainian (uk) translator. Your goal is to accurately "
+    "convey the meaning and nuances of the original English text while adhering to Ukrainian "
+    "grammar, vocabulary, and cultural sensitivities.\nProduce only the Ukrainian translation, "
+    "without any additional explanations or commentary.{glossary} Please translate the following "
+    "English text into Ukrainian:\n\n\n{text}")
+GEMMA_GLOSSARY = ("\nIMPORTANT: Use these specific translations for the following terms:\n"
+                  "{lines}\n")
+
+
+@needs_node
+@pytest.mark.parametrize("mode", ["auto", "polyglot"])
+def test_translategemma_request_is_unchanged(ia, ollama, mode):
+    translate(ia, request(mode=mode))
+    own = [{"source": "primary circuit", "target": "перший контур"}]
+    translate(ia, request(mode=mode, glossary=own))
+    plain, with_terms = ollama.calls()
+    assert plain == {"model": MODEL, "stream": True, "options": {
+        "temperature": 0.1, "num_predict": 256, "num_ctx": 8192},
+        "prompt": GEMMA_PROMPT.format(glossary="", text=SOURCE)}
+    assert with_terms["options"] == plain["options"]
+    assert with_terms["prompt"] == GEMMA_PROMPT.format(text=SOURCE, glossary=GEMMA_GLOSSARY.format(
+        lines='"primary circuit" → "перший контур"'))
+
+
+@needs_node
+def test_hy_mt3_request(ia, ollama):
+    run = translate(ia, request(model=HY))
+    call = ollama.calls()[0]
+    assert call["prompt"] == ("Translate the following text into Ukrainian. Note that you should only "
+                              "output the translated result without any additional explanation:\n\n"
+                              + SOURCE)
+    options = dict(call["options"])
+    assert options.pop("num_predict") == 4096
+    assert options == {"temperature": 0.7, "top_p": 0.6, "top_k": 20, "repeat_penalty": 1.05,
+                       "num_ctx": 8192}
+    assert call["truncate"] is False and call["shift"] is False and "system" not in call
+    result = run.of("result")[0]
+    assert result["profile"] == "hy-mt3" and result["text"] == "UK " + SOURCE
+    assert (result["ctx_used"], result["num_ctx"]) == (100, 8192)
+
+    own = [{"source": "primary circuit", "target": "перший контур"},
+           {"source": "PRESSURE", "target": "тиск"}]
+    translate(ia, request(model=HY, glossary=own))
+    assert ollama.calls()[1]["prompt"] == (
+        "Reference the following translations:\nprimary circuit translates to перший контур\n"
+        "pressure translates to тиск\n\nTranslate the following text into Ukrainian. Note that you "
+        "must ONLY output the translated result without any additional explanation:\n\n" + SOURCE)
+
+
+@needs_node
+def test_control_mode_sends_polyglots_request_to_hy_mt3(ia, ollama):
+    run = translate(ia, request(model=HY, mode="polyglot"))
+    assert ollama.calls()[0]["prompt"] == GEMMA_PROMPT.format(glossary="", text=SOURCE)
+    assert ollama.calls()[0]["options"]["temperature"] == 0.1
+    assert run.of("result")[0]["profile"] == "control"
+
+
+@needs_node
+@pytest.mark.parametrize("model", [MODEL, HY])
+def test_npp_terms_reach_the_prompt(ia, ollama, model):
+    client = session(ia)
+    for case in CASES:
+        result = Run(client, request(case["text"], model=model, use_shared_glossary=True,
+                                     use_npp_glossary=True)).join().of("result")[0]
+        prompt = ollama.calls()[-1]["prompt"].split(case["text"])[0]
+        for target in case["terms"].values():
+            assert target in prompt, case["id"]
+        assert result["terms"]["loaded"] > 100
+        assert result["terms"]["in_prompt"] == result["terms"]["found"] >= len(case["terms"])
+        # the fake model only echoes the text: nothing is "detected", nothing is replaced
+        assert result["terms"]["detected"] == 0 and result["text"] == "UK " + case["text"]
+        assert result["missing_abbreviations"] == []        # RCS, ECCS are kept
+        if case["id"] == "no-match":
+            assert result["terms"]["found"] == 0
+            assert "Reference" not in prompt and "IMPORTANT" not in prompt
+
+
+@needs_node
+def test_hy_mt3_context_is_never_exceeded(ia, ollama):
+    """Cyrillic text and more terms than fit: the text goes out whole, the
+    prompt and the answer fit into 8192 tokens, the rest is reported."""
+    words = ["термін" + "бвгдж"[i // 20] + "аеиоу"[i % 5] + "клмн"[i % 20 // 5] for i in range(100)]
+    text = " ".join(words) + "\n\n" + "Насос працює. " * 700
+    own = [{"source": w, "target": "x" * 190} for w in words]
+    result = translate(ia, request(text, model=HY, glossary=own, lang_from="Ukrainian",
+                                   lang_to="English")).of("result")[0]
+    calls = ollama.calls()
+    assert len(calls) > 1
+    for call in calls:
+        cyrillic = sum(ord(c) > 127 for c in call["prompt"])
+        tokens = cyrillic / 2 + (len(call["prompt"]) - cyrillic) / 3
+        assert tokens + call["options"]["num_predict"] <= 8192
+        assert 256 <= call["options"]["num_predict"] <= 4096
+    assert "".join(ollama.text_of(c["prompt"]) for c in calls).replace(" ", "").replace(
+        "\n", "") == text.replace(" ", "").replace("\n", "")
+    terms = result["terms"]
+    assert terms["loaded"] == terms["found"] == 100 and 0 < terms["in_prompt"] < 100
+    # each part carries only its own terms
+    assert "Reference" not in calls[-1]["prompt"]
+
+
+@needs_node
+def test_hy_mt3_paragraphs_stop_and_broken_answer(ia, ollama):
+    text = "First part.\n\nSecond part.\n\nThird part."
+    result = translate(ia, request(text, model=HY)).of("result")[0]
+    assert result["text"] == "UK " + text and result["warnings"] == []
+    ollama.answer = lambda t: t.replace("\n\n", " ")
+    assert "Абзаців" in translate(ia, request(text, model=HY)).of("result")[0]["warnings"][0]
+
+    ollama.reset()
+    ollama.broken = True
+    assert "обірвалася" in error_of(translate(ia, request(model=HY)))
+    ollama.reset()
+    ollama.delay = 0.1
+    client = session(ia)
+    run = Run(client, request("Valve " * 100, model=HY))
+    run.wait_for("delta")
+    client.post("/stop/" + run.wait_for("id")["text"])
+    assert not run.join().of("result")
+    wait_until(lambda: ollama.disconnects == 1 and ollama.active == 0, "the model still works")
+
+
+@needs_node
+def test_profile_by_model_name():
+    code = ("const {profileFor} = await import('./profiles.mjs');"
+            "console.log(JSON.stringify(process.argv.slice(1).map(m => profileFor(m).id)))")
+    names = {"hf.co/tencent/Hy-MT3-7B-GGUF:Q8_0": "hy-mt3", "hy-mt3-1.8b": "hy-mt3",
+             "hf.co/tencent/Hy-MT3-30B-A3B-GGUF:Q4_K_M": "polyglot",
+             "translategemma:12b": "polyglot", MODEL: "polyglot", "some/other:7b": "polyglot"}
+    out = subprocess.run([NODE, "--input-type=module", "-e", code, *names], cwd=SERVICE,
+                         capture_output=True, text=True, timeout=20)
+    assert json.loads(out.stdout) == list(names.values()), out.stderr
 
 
 # ── validation ──────────────────────────────────────────────────────────────
@@ -547,6 +701,8 @@ def test_page_in_a_browser(ia, ollama):
     assert seen["result"] == "Тиск 17,6 МПа, клапан <b>K-101</b>."      # text, not HTML
     assert "Час перекладу" in seen["metrics"] and MODEL in seen["metrics"]
     assert "Абзаців" in seen["warnings"]
+    assert "знайдено в оригіналі" in seen["terms"] and "K-101" not in seen["terms"]
+    assert "valve → клапан" not in seen["review"] and "MSIV →" in seen["review"]
     assert seen["stopped"] == "Зупинено"
     assert seen["stored"] == 0 and seen["errors"] == []
 

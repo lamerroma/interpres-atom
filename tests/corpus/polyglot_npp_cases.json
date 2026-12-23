@@ -1,0 +1,14 @@
+[
+  {"id": "coolant", "text": "The coolant temperature must not exceed 320 °C.", "terms": {"coolant": "теплоносій"}},
+  {"id": "feedwater", "text": "Feedwater flow to the steam generators was restored after 15 minutes.", "terms": {"feedwater": "живильна вода"}},
+  {"id": "header", "text": "Inspect the feedwater distribution header before start-up.", "terms": {"feedwater distribution header": "колектор живильної води"}},
+  {"id": "runback", "text": "A turbine runback to 50 % of rated power was initiated automatically.", "terms": {"runback": "розвантаження"}},
+  {"id": "msiv", "text": "Both MSIVs closed within 5 s of the signal.", "terms": {"MSIV": "головний паровий відсічний клапан"}},
+  {"id": "interlock", "text": "The interlock prevents the pump from starting at low suction pressure.", "terms": {"interlock": "блокування"}},
+  {"id": "supervisor", "text": "The Chief Shift Supervisor shall approve every deviation in writing.", "terms": {"Chief Shift Supervisor": "начальник зміни"}},
+  {"id": "pool", "text": "The water level in the spent fuel pool is monitored continuously.", "terms": {"spent fuel pool": "басейн витримки відпрацьованого ядерного палива"}},
+  {"id": "permit", "text": "Suspension of permit No. 14 takes effect immediately.", "terms": {"suspension of permit": "призупинення дії дозволу"}},
+  {"id": "rcs-eccs", "text": "The RCS pressure dropped to 12.5 MPa and the ECCS started. The RCS and the ECCS are separate systems.", "terms": {"RCS": "перший контур", "ECCS": "САОЗ"}},
+  {"id": "no-match", "text": "The meeting is on Tuesday at 10:00.", "terms": {}},
+  {"id": "paragraphs", "text": "Close the MSIV before the test.\n\nCheck the coolant level in the pressurizer.\n\nReport the result to the Chief Shift Supervisor.", "terms": {"MSIV": "головний паровий відсічний клапан", "coolant": "теплоносій", "Chief Shift Supervisor": "начальник зміни"}}
+]

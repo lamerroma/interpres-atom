@@ -4,7 +4,10 @@
  *   GET  /health        -> {"status", "version"}
  *   GET  /v1/languages  -> {"languages": [{"code", "name"}]}
  *   POST /v1/translate  -> NDJSON stream; Authorization: Bearer <gateway credential>
- *        {"text", "from", "to", "model", "glossary": [{"source", "target"}]}
+ *        {"text", "from", "to", "model", "mode", "glossary": [{"source", "target", "forms"}]}
+ *        mode "auto": request by model profile (profiles.mjs), "forms" are the
+ *        words of the text that stand for the term; mode "polyglot": Polyglot
+ *        does everything itself, "forms" are not used
  *        events: start, chunk, delta, ping, then one result or error
  *
  * Only Interpres-Atom calls it.  It holds no token of its own: without the
@@ -34,6 +37,7 @@ for (const name of Object.keys(process.env)) {
 const { translate, chunkText, getChunkSize } = await import("@mcptoolshop/polyglot-mcp/translate");
 const { LANGUAGES, resolveLanguage } = await import("@mcptoolshop/polyglot-mcp/languages");
 const { buildGlossaryHint } = await import("@mcptoolshop/polyglot-mcp/glossary");
+const { buildRequest, profileFor } = await import("./profiles.mjs");
 const { Gateway, GatewayClient, ServiceError } = await import("./gateway.mjs");
 
 const VERSION = JSON.parse(readFileSync(
@@ -41,6 +45,7 @@ const VERSION = JSON.parse(readFileSync(
 const MAX_BODY = 4 << 20;
 const MAX_TERMS = 200;
 const MAX_TERM_CHARS = 200;
+const MAX_FORMS = 50;
 const PING_MS = 1000;
 
 const seconds = (name, fallback) => {
@@ -86,13 +91,15 @@ function parseJob(raw) {
   } catch {
     throw new ServiceError("bad_request");
   }
-  const { text, from, to, model, glossary = [] } = job ?? {};
+  const { text, from, to, model, mode = "auto", glossary = [] } = job ?? {};
   if (typeof text !== "string" || !text.trim() || !line(from, 40) || !line(to, 40) || !line(model, 256)
-      || !Array.isArray(glossary) || glossary.length > MAX_TERMS
-      || !glossary.every((g) => line(g?.source, MAX_TERM_CHARS) && line(g?.target, MAX_TERM_CHARS))) {
+      || !["auto", "polyglot"].includes(mode) || !Array.isArray(glossary) || glossary.length > MAX_TERMS
+      || !glossary.every((g) => line(g?.source, MAX_TERM_CHARS) && line(g?.target, MAX_TERM_CHARS)
+        && (mode === "polyglot" || (Array.isArray(g.forms) && g.forms.length > 0 && g.forms.length <= MAX_FORMS
+          && g.forms.every((f) => typeof f === "string" && f.trim() && f.length <= 2 * MAX_TERM_CHARS))))) {
     throw new ServiceError("bad_request");
   }
-  return { text, from, to, model, glossary };
+  return { text, from, to, model, mode, glossary };
 }
 
 async function runJob(job, credential, signal, emit) {
@@ -101,16 +108,29 @@ async function runJob(job, credential, signal, emit) {
   const glossary = job.glossary.map((g) => ({
     term: g.source.trim(), translations: { [lang]: g.target.trim() },
   }));
-  const total = chunkText(job.text.trim(), getChunkSize(job.model)).length;
+  // the parts exactly as translate() is going to make them
+  const parts = chunkText(job.text.trim(), getChunkSize(job.model));
+  const total = parts.length;
+  const profile = job.mode === "auto" ? profileFor(job.model) : null;
+  const source = resolveLanguage(job.from);
+  const terms = job.glossary.map((g, id) => ({ id, target: g.target.trim(), forms: g.forms }));
+  const used = new Set();
   emit({ type: "start", total });
   const client = new GatewayClient(gateway, credential, {
     signal,
     onCall: (done) => emit({ type: "chunk", done, total }),
+    prepare: profile && ((base, part) => {
+      const built = buildRequest(profile, base, { source, target, text: parts[part], terms });
+      if (!built) throw new ServiceError("prompt_too_large");
+      built.used.forEach((id) => used.add(id));
+      return built.request;
+    }),
   });
   const result = await translate(job.text, job.from, job.to, {
     client,
     model: job.model,
-    glossary,
+    // with a profile the terms are added in prepare()
+    glossary: profile ? [] : glossary,
     onToken: (text) => emit({ type: "delta", text }),
   });
   const s = client.stats;
@@ -124,9 +144,12 @@ async function runJob(job, credential, signal, emit) {
     queue_ms: s.queueMs,
     output_tokens: s.outputTokens,
     eval_ms: s.evalMs,
-    // terms Polyglot found in the text and put into the prompt
-    terms_used: target
-      ? glossary.filter((g) => buildGlossaryHint(job.text, target.code, [g])).length : 0,
+    ctx_used: s.ctxUsed,
+    num_ctx: s.numCtx,
+    profile: profile ? profile.id : "control",
+    // indexes of the glossary entries that were in a prompt
+    terms_in_prompt: profile ? [...used].sort((a, b) => a - b)
+      : glossary.flatMap((g, i) => (parts.some((p) => buildGlossaryHint(p, target.code, [g])) ? [i] : [])),
   });
 }
 

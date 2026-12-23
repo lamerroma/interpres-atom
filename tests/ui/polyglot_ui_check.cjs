@@ -17,15 +17,16 @@ const {chromium} = require('playwright');
   const text = (id) => page.textContent('#' + id);
   const seen = {};
 
-  await page.fill('#input', 'Pressure 17.6 MPa.\n\nCheck valve K-101.');
+  await page.fill('#input', 'Pressure 17.6 MPa.\n\nCheck valve K-101 and the MSIV.');
   await page.fill('#terms', 'no equals sign');
   await page.click('#go');
   seen.bad_glossary = await text('status');
 
-  await page.fill('#terms', 'valve = клапан');
+  await page.fill('#terms', 'valve | valves = клапан | вентиль');
   await page.click('#go');
   await page.waitForSelector('#copy:not([hidden])');
-  for (const id of ['result', 'metrics', 'warnings']) seen[id] = await text(id);
+  for (const id of ['result', 'metrics', 'warnings', 'review']) seen[id] = await text(id);
+  seen.terms = await text('term-counts');
 
   await page.click('#go');
   await page.waitForFunction(() => document.getElementById('result').textContent.length > 5);

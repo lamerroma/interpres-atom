@@ -3,3 +3,4 @@
 !polyglot_service/package-lock.json
 !polyglot_service/server.mjs
 !polyglot_service/gateway.mjs
+!polyglot_service/profiles.mjs
