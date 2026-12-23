@@ -24,11 +24,10 @@ def _source(lang_from: str | None) -> str | None:
     return lang_from.strip()
 
 
-def single(text: str, lang_to: str, hint: str = "", keep: list[str] | None = None,
-           lang_from: str | None = None) -> str:
+def single(text: str, lang_to: str, hint: str = "", lang_from: str | None = None) -> str:
     src = _source(lang_from)
     head = f"Translate from {src} to {lang_to}:" if src else f"Translate to {lang_to}:"
-    return hint + _keep_line(keep) + f"{head}\n\n{text}"
+    return hint + f"{head}\n\n{text}"
 
 
 def batch(segments: dict[str, str], lang_to: str, hint: str = "",
@@ -45,8 +44,14 @@ def batch(segments: dict[str, str], lang_to: str, hint: str = "",
     return f"{hint}{instruction}\n\n{json.dumps(segments, ensure_ascii=False)}"
 
 
-def _keep_line(keep: list[str] | None) -> str:
-    if not keep:
-        return ""
-    return ("Copy these codes and numbers exactly as written, do not translate or "
-            "convert them: " + ", ".join(keep) + "\n\n")
+def retry(text: str, lang_to: str, hint: str = "", keep: list[str] | None = None,
+          lang_from: str | None = None) -> str:
+    """Second attempt for one segment, as a JSON object with one value.
+
+    The list of codes to keep used to stand alone before a plain prompt, and
+    translategemma:12b copied it into the answer as a line of text.  In JSON
+    the answer has a place of its own, and the wording says so."""
+    note = ("The translation must contain these parts of the source text, each inside the "
+            "sentence where the source has it, never as a separate list: "
+            + "; ".join(keep) + "\n\n") if keep else ""
+    return hint + note + batch({"1": text}, lang_to, lang_from=lang_from)

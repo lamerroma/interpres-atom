@@ -69,6 +69,20 @@ await page.waitForFunction(() => document.getElementById('text-status').textCont
 const typed = await page.$eval('#result', el => el.innerText);
 typed === 'UK<Line one.>\n\nUK<Line two.>' ? ok('typed_lines_kept') : fail('typed_lines_kept', JSON.stringify(typed));
 
+// 4c. number format: "as in the source" by default, the choice is sent
+const bodies = [];
+page.on('request', r => { if (r.url().endsWith('/translate')) bodies.push(JSON.parse(r.postData())); });
+const sendNumbers = async () => {
+  await page.click('#btn-translate');
+  await page.waitForFunction(() => document.getElementById('text-status').textContent.startsWith('Готово'), null, { timeout: 15000 });
+};
+await sendNumbers();
+await page.selectOption('#number_format', 'target');
+await sendNumbers();
+await page.selectOption('#number_format', 'source');
+bodies.map(b => b.number_format).join() === 'source,target' ? ok('number_format_choice')
+  : fail('number_format_choice', JSON.stringify(bodies.map(b => b.number_format)));
+
 // 5. HTML-looking text is shown literally (no injection)
 await page.$eval('#input', el => { el.textContent = ''; el.focus(); });
 await page.keyboard.insertText('<img src=x onerror="window.__xss=1"> *a* # b');

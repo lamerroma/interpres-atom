@@ -73,6 +73,61 @@ class MatchTests(unittest.TestCase):
         self.assertEqual(g.prompt_hint([], "Ukrainian"), "")
 
 
+class AtomicTermTests(unittest.TestCase):
+    """Terms and abbreviations of the nuclear glossary, with their context."""
+
+    def find(self, text, src="English"):
+        return {s: t for s, t, _ in BUILTIN.find(text, src, "Ukrainian")}
+
+    def test_abbreviations_keep_their_source_form(self):
+        found = self.find("After a LOCA the ECCS feeds the RCS and the MSIVs close.")
+        self.assertEqual(found, {"LOCA": "аварія з втратою теплоносія (LOCA)", "ECCS": "САОЗ (ECCS)",
+                                 "RCS": "перший контур (RCS)", "MSIV": "відсічна арматура (MSIV)"})
+        self.assertEqual(sorted(BUILTIN.abbreviations("LOCA and RCS", "auto", "Ukrainian")),
+                         ["LOCA", "RCS"])
+        self.assertEqual(BUILTIN.abbreviations("LOCA", "English", "German"), [])
+
+    def test_abbreviation_after_its_full_name(self):
+        found = self.find("The reactor coolant system (RCS) is cooled.")
+        self.assertEqual(found, {"reactor coolant system": "система теплоносія реактора", "RCS": "RCS"})
+
+    def test_terms(self):
+        found = self.find("The interlock keeps the safety margin of the spent fuel pool; "
+                          "fuel reload; coolant")
+        self.assertEqual(found, {
+            "interlock": "блокування", "safety margin": "запас безпеки",
+            "spent fuel pool": "басейн витримки відпрацьованого ядерного палива",
+            "fuel reload": "перевантаження палива", "coolant": "теплоносій"})
+
+    def test_context_decides(self):
+        self.assertEqual(self.find("Automatic scram of the reactor"), {"scram": "аварійний захист (АЗ)"})
+        self.assertEqual(self.find("SCRAM-SHA-256 authentication, scram"), {})
+        self.assertEqual(self.find("radar cross section RCS"), {})
+        self.assertEqual(self.find("car engine coolant"), {"coolant": "охолоджувальна рідина"})
+        # the context is the line of the term, not the whole request
+        self.assertEqual(self.find("antifreeze\nreactor coolant"), {"coolant": "теплоносій"})
+
+    def test_abbreviations_match_only_in_capitals(self):
+        self.assertEqual(self.find("a loca lization and rcs"), {})
+
+    def test_ukrainian_to_english(self):
+        found = {s: t for s, t, _ in BUILTIN.find("САОЗ, перший контур, аварійний захист",
+                                                  "Ukrainian", "English")}
+        self.assertEqual(found["САОЗ"], "ECCS")
+        self.assertEqual(found["перший контур"], "primary circuit")
+        self.assertIn("scram", found.values())
+
+    def test_own_entry_replaces_every_built_in_one(self):
+        own = g.Glossary([g.Entry("coolant", "холодоагент")] + g.load_dir(server.GLOSSARY_DIR))
+        for text in ("coolant", "car engine coolant"):
+            self.assertEqual([t for _, t, _ in own.find(text, "English", "Ukrainian")], ["холодоагент"])
+
+    def test_context_survives_export(self):
+        e = g.Entry("coolant", "x", "", "n", "a|!b")
+        self.assertEqual(g.parse_csv(g.to_csv([e])), [e])
+        self.assertEqual(g.parse_csv("en,uk,domain,note\na,b,c,d\n".encode()), [g.Entry("a", "b", "c", "d")])
+
+
 class PromptInjectionTests(unittest.TestCase):
     def test_unit_prompt_contains_found_terms_only(self):
         with patch.object(server.req_lib, "post", return_value=reply("x")) as post:

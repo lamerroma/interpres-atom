@@ -29,7 +29,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Callable, ContextManager, Iterator, Optional
 
-from text_adapter import checks, prompts, segments
+from text_adapter import checks, literals, locales, numfmt, prompts, quantities, segments
 from text_adapter.errors import (
     Cancelled,
     EngineBusy,
@@ -55,6 +55,9 @@ class TranslatorSettings:
     custom_prompt: str = ""       # admin's extra instruction (JSON requests)
     soft_wraps: bool = True       # join lines broken mid-sentence
     repair_identifiers: bool = True
+    # "source": numbers as written in the source; "target": quantities in the
+    # format of the target language (numfmt)
+    number_format: str = numfmt.SOURCE
     partial_interval: float = 0.25  # seconds between streamed updates
     heartbeat_interval: float = 2.0  # seconds without events before heartbeat()
 
@@ -92,13 +95,20 @@ class TextTranslator:
     def __init__(self, client: OllamaChatClient,
                  settings: Optional[TranslatorSettings] = None, *,
                  glossary_hint: Optional[Callable[[str, str, str], str]] = None,
+                 abbreviations: Optional[Callable[[str, str, str], list]] = None,
                  slot: Optional[Callable[[], ContextManager]] = None,
                  postprocess: Optional[Callable[[str, str, str], str]] = None,
-                 heartbeat: Optional[Callable[[], Optional[TextEvent]]] = None):
+                 heartbeat: Optional[Callable[[], Optional[TextEvent]]] = None,
+                 trace: Optional[Callable[[str, str, str], None]] = None):
         self.client = client
         self.settings = settings or TranslatorSettings()
         self._hint = glossary_hint or (lambda text, src, tgt: "")
+        # technical abbreviations of a text that must stay in the translation
+        self._abbreviations = abbreviations or (lambda text, src, tgt: [])
         self._slot = slot or nullcontext
+        # benchmark only: trace(stage, source, text) sees every version of a
+        # segment; the server never sets it
+        self._trace = trace or (lambda stage, src, text: None)
         self._heartbeat = heartbeat
         if postprocess is None:
             import postprocess as _pp
@@ -160,6 +170,7 @@ class TextTranslator:
         s = self.settings
         source = text.replace("\r\n", "\n").replace("\r", "\n")
         items = segments.split(source, s.max_segment, s.soft_wraps)
+        locale = source_locale(source, lang_from)
         groups = segments.batches(items, s.batch_chars, s.batch_items)
         stats = {"requests": 0, "tokens_in": 0, "tokens_out": 0, "segments": 0}
         translated: dict[int, str] = {}
@@ -168,16 +179,44 @@ class TextTranslator:
         for n, group in enumerate(groups):
             if stop.is_set():
                 raise Cancelled()
-            ctx = _Ctx(self, items, translated, lang_from, lang_to, stop, emit, stats)
+            ctx = _Ctx(self, items, translated, lang_from, lang_to, stop, emit, stats, locale)
             translated.update(ctx.group(group))
             stats["segments"] += len(group)
             emit(TextEvent("progress", done=n + 1, total=len(groups)))
             emit(TextEvent("partial", text=segments.prefix(items, translated)))
 
-        warnings = number_warnings([checks.compare(items[i].text, translated[i], lang_from, lang_to)
-                              for g in groups for i in g])
+        done = [(items[i].text, translated[i]) for g in groups for i in g]
+        warnings = number_warnings([checks.compare(a, b, locale, lang_to) for a, b in done])
+        warnings += meaning_warnings(done, self._abbreviations, lang_from, locale, lang_to)
         result = segments.join(items, translated)
         emit(TextEvent("result", text=result, warnings=warnings, stats=stats))
+
+
+def source_locale(text: str, lang_from: str) -> str:
+    """Whose number rules the source follows: the language the user chose or,
+    with "auto", the detected one.  "auto" again if that is not clear or the
+    numbers of the text contradict it ("1,234" beside "12,5" in English)."""
+    if not locales.is_auto(lang_from):
+        return lang_from
+    found = locales.detect(text)
+    return found if found and quantities.comma_style(text, found) else "auto"
+
+
+def meaning_warnings(pairs: list, abbreviations: Callable, lang_from: str, locale: str,
+                     lang_to: str) -> list[str]:
+    """Warnings about abbreviations, negations and JSON of translated segments."""
+    out = []
+    lost = [t for a, b in pairs
+            for t in checks.lost_abbreviations(abbreviations(a, lang_from, lang_to), b)]
+    if lost:
+        out.append("У перекладі немає абревіатур оригіналу: " + _shown(lost) + ".")
+    denied = sum(checks.lost_negation(a, b, locale, lang_to) for a, b in pairs)
+    if denied:
+        out.append("Перевірте заперечення: в оригіналі воно є, у перекладі не знайдено "
+                   f"(фрагментів: {denied}).")
+    if any(literals.lost(a, b) for a, b in pairs):
+        out.append("Перевірте JSON у тексті: переклад змінив його.")
+    return out
 
 
 def number_warnings(found: list) -> list[str]:
@@ -198,6 +237,10 @@ def number_warnings(found: list) -> list[str]:
     units = [t for f in found for t in f.units]
     if units:
         out.append("Перевірте одиниці вимірювання: " + _shown(units) + ".")
+    ambiguous = [f"{a} → {b}" for f in found for a, b in f.ambiguous]
+    if ambiguous:
+        out.append("Кому в числі можна прочитати двояко (тисячі або дріб), перевірте значення: "
+                   + _shown(ambiguous) + ".")
     notation = [str(n) for f in found for n in f.notation]
     if notation:
         out.append("Числа записано як в оригіналі, але кома в них за правилами мови перекладу "
@@ -220,7 +263,7 @@ class _Ctx:
     """State of one translation job inside the worker thread."""
 
     def __init__(self, tr: TextTranslator, items, translated, lang_from, lang_to,
-                 stop, emit, stats):
+                 stop, emit, stats, locale):
         self.tr = tr
         self.s = tr.settings
         self.items = items
@@ -230,6 +273,7 @@ class _Ctx:
         self.stop = stop
         self.emit = emit
         self.stats = stats
+        self.locale = locale        # whose number rules the source follows
 
     # one group of segments → {index: translation}
     def group(self, idx: list[int]) -> dict[int, str]:
@@ -289,14 +333,14 @@ class _Ctx:
                 raise _BatchInvalid()  # too long for num_predict: split it
             parsed = checks.parse_json_reply(reply.text)
             if parsed is not None and all(parsed.get(k, "").strip() for k in keys):
-                return {i: self.finish(payload[k], parsed[k]) for k, i in keys.items()}
+                return {i: self.accept(i, parsed[k]) for k, i in keys.items()}
             log.warning("JSON batch answer invalid, attempt %d", attempt + 1)
         raise _BatchInvalid()
 
-    def single(self, i: int, stream: bool = False, keep: Optional[list] = None) -> str:
+    def single(self, i: int, stream: bool = False) -> str:
         src = self.items[i].text
         prompt = prompts.single(src, self.lang_to,
-                                self.tr._hint(src, self.lang_from, self.lang_to), keep,
+                                self.tr._hint(src, self.lang_from, self.lang_to),
                                 lang_from=self.lang_from)
         on_token = None
         buf: list[str] = []
@@ -314,28 +358,77 @@ class _Ctx:
             reply = self.call(prompt, on_token, streamed=lambda: bool(buf))
             text = reply.text.strip()
             if text and not reply.truncated:
-                return self.finish(src, text)
+                return self.accept(i, text)
             if buf:
                 break
         raise TranslationFailed()
 
-    def repair(self, i: int, out: str) -> str:
-        """Translate again, listing the codes and numbers to copy, when the
-        translation lost or added some.  The new translation is used only
-        if it has fewer such problems."""
+    def again(self, i: int, keep: Optional[list] = None) -> Optional[str]:
+        """Another attempt for one segment as a JSON object; None if the
+        answer is not one clean line."""
         src = self.items[i].text
-        langs = (self.lang_from, self.lang_to)
-        issues = checks.compare(src, out, *langs)
-        if not issues.count:
+        reply = self.call(prompts.retry(src, self.lang_to,
+                                        self.tr._hint(src, self.lang_from, self.lang_to),
+                                        keep, lang_from=self.lang_from))
+        parsed = None if reply.truncated else checks.parse_json_reply(reply.text)
+        text = (parsed or {}).get("1", "")
+        self.tr._trace("retry_raw", src, text)
+        out = self.finish(src, text)
+        if not checks.acceptable(src, out):
+            return None
+        self.tr._trace("retry_post", src, out)
+        return out
+
+    def accept(self, i: int, raw: str) -> str:
+        """The first answer for a segment, cleaned.  An answer with foreign
+        lines (options, comments, a copied list) is asked for once more."""
+        src = self.items[i].text
+        self.tr._trace("raw", src, raw)
+        out = self.finish(src, raw)
+        if not checks.acceptable(src, out):
+            log.info("Model answer has foreign lines or lacks text; asking again")
+            try:
+                fixed = self.again(i)
+            except TranslationFailed:
+                fixed = None
+            if fixed is None and not out.strip():
+                raise TranslationFailed()
+            # the layout is the source's: never a line break inside a segment
+            out = fixed if fixed is not None else " ".join(out.split())
+        self.tr._trace("post", src, out)
+        return out
+
+    def problems(self, src: str, out: str) -> tuple[int, list]:
+        """How many facts are lost or changed, and what a retry must keep."""
+        issues = checks.compare(src, out, self.locale, self.lang_to)
+        lost = checks.lost_abbreviations(
+            self.tr._abbreviations(src, self.lang_from, self.lang_to), out)
+        json_lost = literals.lost(src, out)
+        count = (issues.changes + len(lost) + len(json_lost)
+                 + checks.lost_negation(src, out, self.locale, self.lang_to))
+        return count, list(dict.fromkeys(issues.missing + lost + json_lost))
+
+    def repair(self, i: int, out: str) -> str:
+        """Translate again, naming the codes and numbers to keep, when the
+        translation lost, changed or added some.  The new translation is used
+        only if it is one clean line and has fewer such problems."""
+        src = self.items[i].text
+        count, keep = self.problems(src, out)
+        if not count:
             return out
-        keep = list(dict.fromkeys(issues.missing)) or checks.protected_tokens(src)
         try:
-            fixed = self.single(i, keep=keep)
+            fixed = self.again(i, keep or checks.protected_tokens(src))
         except TranslationFailed:
             return out
-        if checks.compare(src, fixed, *langs).count < issues.count:
+        if fixed is not None and self.problems(src, fixed)[0] < count:
             return fixed
         return out
 
     def finish(self, src: str, out: str) -> str:
-        return self.tr._post(src, checks.clean_reply(src, out), self.lang_to)
+        """Clean-up without the model: chatter, foreign lines, numbers, JSON."""
+        text = checks.strip_echo(src, checks.clean_reply(src, out))
+        text = numfmt.as_source(src, self.tr._post(src, text, self.lang_to),
+                                self.locale, self.lang_to)
+        if self.s.number_format == numfmt.TARGET:
+            text = numfmt.localize(src, text, self.locale, self.lang_to)
+        return literals.restore_inline(src, text)

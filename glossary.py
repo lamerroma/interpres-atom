@@ -1,6 +1,6 @@
 """Terminology glossaries (EN <-> UK) injected into translation prompts.
 
-Glossaries are CSV files with the columns ``en,uk,domain,note``.  Built-in
+Glossaries are CSV files with the columns ``en,uk,domain,note,context``.  Built-in
 ones live in ``glossaries/``; an administrator may upload a custom glossary
 (CSV or TBX), stored next to the config.  Glossaries hold only terms that a
 person entered on purpose, never text from translated documents.
@@ -8,7 +8,15 @@ person entered on purpose, never text from translated documents.
 For each piece of text, only the entries whose source term occurs in it are
 added to the prompt, longest terms first, so the prompt stays short.
 English terms match case-insensitively with a plural ``-s/-es``; Ukrainian
-terms match by word stems so that inflected forms are found.
+terms match by word stems so that inflected forms are found.  An English
+abbreviation (``ECCS``) matches only in capitals, and the prompt asks for its
+Ukrainian equivalent together with the abbreviation itself.
+
+``context`` limits an entry to texts about its subject: words separated by
+``|``, of which one must occur in the same line, or, after ``!``, must not
+(``antifreeze|!reactor``).  A term may have several entries with different
+contexts; the first one that fits is used.  Nothing is ever replaced in a
+translation: the glossary only advises the model.
 """
 
 from __future__ import annotations
@@ -21,7 +29,7 @@ import threading
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 
-FIELDS = ("en", "uk", "domain", "note")
+FIELDS = ("en", "uk", "domain", "note", "context")
 MAX_TERM_LEN = 200
 MAX_ENTRIES = 20000
 
@@ -32,6 +40,7 @@ class Entry:
     uk: str
     domain: str = ""
     note: str = ""
+    context: str = ""
 
 
 class GlossaryError(ValueError):
@@ -61,7 +70,8 @@ def parse_csv(data: bytes) -> list[Entry]:
         i = idx.get(name)
         return row[i].strip() if i is not None and i < len(row) else ""
 
-    return _validated(Entry(col(r, "en"), col(r, "uk"), col(r, "domain"), col(r, "note"))
+    return _validated(Entry(col(r, "en"), col(r, "uk"), col(r, "domain"), col(r, "note"),
+                            col(r, "context"))
                       for r in body)
 
 
@@ -119,7 +129,7 @@ def to_csv(entries) -> bytes:
     w = csv.writer(out, lineterminator="\n")
     w.writerow(FIELDS)
     for e in entries:
-        w.writerow([e.en, e.uk, e.domain, e.note])
+        w.writerow([e.en, e.uk, e.domain, e.note, e.context])
     return out.getvalue().encode("utf-8")
 
 
@@ -137,11 +147,37 @@ def _validated(entries) -> list[Entry]:
 
 
 # ── matching ─────────────────────────────────────────────────────────────────
+_ABBREVIATION = re.compile(r"[A-Z][A-Z0-9&]{1,9}")
+
+
+def is_abbreviation(term: str) -> bool:
+    return bool(_ABBREVIATION.fullmatch(term))
+
+
+def _context(rule: str):
+    """(any of these, none of these) as patterns; None where there is no limit."""
+    words = [w.strip() for w in rule.split("|") if w.strip(" !")]
+
+    def pattern(parts):
+        return re.compile(r"(?<!\w)(?:" + "|".join(map(re.escape, parts)) + ")", re.I) \
+            if parts else None
+    return (pattern([w for w in words if not w.startswith("!")]),
+            pattern([w[1:].strip() for w in words if w.startswith("!")]))
+
+
+def _fits(context, text: str, start: int, end: int) -> bool:
+    wanted, unwanted = context
+    line = text[text.rfind("\n", 0, start) + 1:start] + " " + text[end:].partition("\n")[0]
+    return (wanted is None or bool(wanted.search(line))) and \
+        (unwanted is None or not unwanted.search(line))
+
+
 def _en_pattern(term: str) -> re.Pattern:
     words = re.split(r"[\s\-]+", term.strip())
     parts = [re.escape(w) for w in words]
     parts[-1] += r"(?:s|es)?"
-    return re.compile(r"(?<!\w)" + r"[\s\-]+".join(parts) + r"(?!\w)", re.I)
+    return re.compile(r"(?<!\w)" + r"[\s\-]+".join(parts) + r"(?!\w)",
+                      0 if is_abbreviation(term) else re.I)
 
 
 def _uk_stem(word: str) -> str:
@@ -151,7 +187,8 @@ def _uk_stem(word: str) -> str:
 
 
 def _uk_pattern(term: str) -> re.Pattern:
-    words = re.split(r"[\s\-]+", term.strip())
+    term = re.sub(r"\s*\([^()]*\)$", "", term.strip())       # "аварійний захист (АЗ)"
+    words = re.split(r"[\s\-]+", term)
     return re.compile(r"(?<!\w)" + r"[\s\-]+".join(_uk_stem(w) for w in words) + r"(?!\w)",
                       re.I)
 
@@ -162,18 +199,23 @@ class Glossary:
         self._set(list(entries))
 
     def _set(self, entries):
-        seen, forward, backward = set(), [], []
+        # an entry without a context hides all later ones of the same term
+        seen, final, forward, backward = set(), set(), [], []
         for e in entries:
-            key = e.en.lower()
-            if key in seen:
+            term = e.en if is_abbreviation(e.en) else e.en.lower()
+            key = (term, e.context)
+            if key in seen or term in final:
                 continue
             seen.add(key)
-            forward.append((e, _en_pattern(e.en)))
-            backward.append((e, _uk_pattern(e.uk)))
+            if not e.context:
+                final.add(term)
+            context = _context(e.context)
+            forward.append((e, _en_pattern(e.en), context))
+            backward.append((e, _uk_pattern(e.uk), context))
         forward.sort(key=lambda p: -len(p[0].en))
         backward.sort(key=lambda p: -len(p[0].uk))
         with self._lock:
-            self.entries = [e for e, _ in forward]
+            self.entries = [e for e, _, _ in forward]
             self._forward, self._backward = forward, backward
 
     def replace(self, entries):
@@ -192,19 +234,38 @@ class Glossary:
         else:
             return []
         found, taken = [], []
-        for entry, pattern in pairs:
-            m = pattern.search(text)
-            if not m:
+        for entry, pattern, context in pairs:
+            spans = [m.span() for m in pattern.finditer(text)]
+            # not inside a longer term that was already found
+            spans = [s for s in spans if not any(a <= s[0] and s[1] <= b for a, b in taken)]
+            if not reverse:       # the context words describe English texts
+                spans = [s for s in spans if _fits(context, text, *s)]
+            if not spans:
                 continue
-            span = m.span()
-            if any(a <= span[0] and span[1] <= b for a, b in taken):
-                continue  # part of a longer term already found
-            taken.append(span)
-            source, target = (entry.uk, entry.en) if reverse else (entry.en, entry.uk)
-            found.append((source, target, entry.note))
+            taken += spans
+            if reverse:
+                found.append((entry.uk, entry.en, entry.note))
+            elif is_abbreviation(entry.en):
+                found.append((entry.en, *_with_abbreviation(entry, text, spans)))
+            else:
+                found.append((entry.en, entry.uk, entry.note))
             if len(found) >= limit:
                 break
         return found
+
+    def abbreviations(self, text: str, lang_from: str, lang_to: str) -> list[str]:
+        """English abbreviations of ``text`` that the Ukrainian translation
+        must keep beside their equivalent."""
+        return [source for source, target, _ in self.find(text, lang_from, lang_to)
+                if _lang(lang_to) == "uk" and is_abbreviation(source)]
+
+
+def _with_abbreviation(entry: Entry, text: str, spans: list) -> tuple[str, str]:
+    """(target, note): "САОЗ (ECCS)", or only "ECCS" if the source spells the
+    term out and has the abbreviation in brackets after it."""
+    if all(text[a - 1:a] == "(" and text[b:b + 1] == ")" for a, b in spans):
+        return entry.en, "залишити в дужках після перекладеного терміна"
+    return f"{entry.uk} ({entry.en})", entry.note
 
 
 def _lang(name: str) -> str:

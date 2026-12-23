@@ -15,6 +15,7 @@ import base64
 import time
 import subprocess
 from contextlib import closing, contextmanager
+from typing import Literal
 from urllib.parse import quote
 
 # ── Dependency check ─────────────────────────────────────────────────────────
@@ -244,6 +245,10 @@ def _glossary_hint(text: str, lang_from: str, lang_to: str) -> str:
     if not GLOSSARY_ENABLED:
         return ""
     return glossary_mod.prompt_hint(GLOSSARY.find(text, lang_from, lang_to), lang_to)
+
+
+def _glossary_abbreviations(text: str, lang_from: str, lang_to: str) -> list:
+    return GLOSSARY.abbreviations(text, lang_from, lang_to) if GLOSSARY_ENABLED else []
 
 
 class TranslationError(RuntimeError):
@@ -2254,6 +2259,8 @@ USER_HTML = r"""<!DOCTYPE html>
   .result-placeholder { color: #aaa; font-size: 0.9rem; padding: 14px; }
 
   .model-bar { display: flex; align-items: center; gap: 16px; margin-top: 12px; flex-wrap: wrap; }
+  .number-format { display: flex; align-items: center; gap: 6px; font-size: 0.82rem; color: var(--muted); margin-top: 6px; }
+  .number-format select { font: inherit; padding: 4px 6px; border: 1px solid var(--border); border-radius: 6px; background: transparent; color: inherit; }
   .conn-status { display: flex; align-items: center; gap: 6px; font-size: 0.82rem; color: var(--muted); white-space: nowrap; }
   .conn-dot { width: 9px; height: 9px; border-radius: 50%; flex-shrink: 0; background: #94a3b8; transition: background 0.3s; }
   .conn-dot.ok { background: var(--success); }
@@ -2421,6 +2428,12 @@ USER_HTML = r"""<!DOCTYPE html>
           <div id="input" class="rich-editor" contenteditable="plaintext-only" spellcheck="false"
                data-gramm="false" data-placeholder="Введіть текст для перекладу..."></div>
           <div id="char-counter" style="font-size:0.78rem;color:var(--muted);text-align:right;margin-top:4px;min-height:1.2em;line-height:1.2;"></div>
+          <label class="number-format" for="number_format">Числа:
+            <select id="number_format">
+              <option value="source" selected>як в оригіналі</option>
+              <option value="target">за правилами мови перекладу</option>
+            </select>
+          </label>
           <div class="actions">
             <button id="btn-translate" class="primary" onclick="doTranslate()">Перекласти</button>
             <button id="btn-stop" class="stop" onclick="doStop()">Зупинити</button>
@@ -2607,6 +2620,7 @@ async function doTranslate() {
         text,
         lang_from: document.getElementById('lang_from').value,
         lang_to: document.getElementById('lang_to').value,
+        number_format: document.getElementById('number_format').value,
       }),
     });
     const reader = resp.body.getReader();
@@ -3477,7 +3491,8 @@ ADMIN_HTML = r"""<!DOCTYPE html>
     <summary>&#128218; Глосарій термінів <span id="glossary-summary" style="font-weight:normal; color:#64748b;"></span></summary>
     <p style="font-size:.9em; color:#475569;">Терміни з глосарію, знайдені в тексті, передаються моделі разом із запитом.
       Вбудовані словники: атомна енергетика, будівництво, проєктування. Власні терміни мають пріоритет над вбудованими.
-      Формат CSV: <code>en,uk,domain,note</code> (або TBX).</p>
+      Формат CSV: <code>en,uk,domain,note,context</code> (або TBX); необов'язковий <code>context</code> —
+      слова через <code>|</code>, за наявності яких (або з <code>!</code> — відсутності) термін діє.</p>
     <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
       <input type="file" id="glossary-file" accept=".csv,.tsv,.txt,.tbx,.xml">
       <select id="glossary-mode">
@@ -4260,6 +4275,9 @@ class TranslateRequest(BaseModel):
     text: str
     lang_from: str = "auto"
     lang_to: str
+    # numbers as in the source, or quantities in the format of lang_to
+    # (text engine v2 only)
+    number_format: Literal["source", "target"] = "source"
 
 
 class TranslateHtmlRequest(BaseModel):
@@ -4373,7 +4391,8 @@ def admin_glossary():
         "builtin_terms": len(builtin),
         "builtin_domains": domains,
         "custom_terms": len(custom),
-        "custom": [{"en": e.en, "uk": e.uk, "domain": e.domain, "note": e.note}
+        "custom": [{"en": e.en, "uk": e.uk, "domain": e.domain, "note": e.note,
+                    "context": e.context}
                    for e in custom[:500]],
     })
 
@@ -4626,7 +4645,8 @@ def _text_slot(stop_event):
 
 
 def _text_translator(stop_event, owner: str | None = None,
-                     request_id: str | None = None) -> "text_adapter.TextTranslator":
+                     request_id: str | None = None,
+                     number_format: str = "source") -> "text_adapter.TextTranslator":
     timeout = float(CFG.get("llm_timeout", 180))
     common = dict(temperature=float(CFG.get("temperature", 0.1)),
                   num_predict=int(CFG.get("max_tokens", 4096)),
@@ -4645,9 +4665,11 @@ def _text_translator(stop_event, owner: str | None = None,
         batch_chars=int(CFG.get("chunk_size", 3000)),
         retries=_retry_count(),
         custom_prompt=str(CFG.get("custom_prompt") or ""),
+        number_format=number_format,
     )
     return text_adapter.TextTranslator(
         client, settings, glossary_hint=_glossary_hint,
+        abbreviations=_glossary_abbreviations,
         slot=slot, heartbeat=heartbeat,
     )
 
@@ -4679,7 +4701,7 @@ def _translate_v2(req: "TranslateRequest", request: Request):
                            "Зверніться до адміністратора."})
                 yield sse({"type": "done"})
                 return
-            translator = _text_translator(stop_event, owner, request_id)
+            translator = _text_translator(stop_event, owner, request_id, req.number_format)
             max_chars = translator.settings.max_chars
             if len(req.text) > max_chars:
                 final_error = f"Text too long: {len(req.text)} > {max_chars}"

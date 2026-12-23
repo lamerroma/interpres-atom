@@ -1,0 +1,23 @@
+{
+ "description": "Synthetic EN->UK sentences for the v2 text adapter: numbers, units, negations, abbreviations, terms, JSON. 'must'/'must_not' are regular expressions for the Ukrainian translation. Not reviewed by a domain expert.",
+ "items": [
+  {"id": "q01", "topic": "numbers", "src": "The plant generated 10,000 MWh in Q1 and the 48-hour test used 3-out-of-4 logic.", "must": ["48-годинн|48 годин", "(?:3|трьох|три) (?:з|із) (?:4|чотирьох)"]},
+  {"id": "q02", "topic": "numbers", "src": "Budget for Q1: 10,000 EUR; the interlock requires 2-out-of-4 channels.", "must": ["блокуванн", "(?:2|двох|два) (?:з|із) (?:4|чотирьох)"]},
+  {"id": "q03", "topic": "numbers", "src": "Temperature must stay between -40 and 50 °C for 10,000 hours starting from Q1 2026.", "must": ["[-−–]40|мінус 40"]},
+  {"id": "q04", "topic": "numbers", "src": "Coolant flow is 1,234.5 kg/s at 15.7 MPa, with a leak rate below 0.35 l/h.", "must": ["теплоносі"]},
+  {"id": "q05", "topic": "numbers", "src": "Install firmware version 2.10.3 on controller 192.168.10.25 as described in Section 4.2 of IEC 61513.", "must": ["2\\.10\\.3", "192\\.168\\.10\\.25", "4\\.2", "IEC 61513"]},
+  {"id": "q06", "topic": "numbers", "src": "The core damage frequency shall not exceed 1.0E-5 per reactor-year.", "must": ["не ", "10|E-5"]},
+  {"id": "q07", "topic": "numbers", "src": "Valve 1RL21AA001 on the DN 300 line closes within 5-10 s at a pressure of 12.5 MPa.", "must": ["1RL21AA001", "DN ?300"]},
+  {"id": "t01", "topic": "terms", "src": "After a LOCA, the ECCS injects borated water into the RCS.", "must": ["LOCA", "ECCS", "RCS", "втрат\\w+ теплоносія", "САОЗ|аварійн\\w+ охолодження", "перш\\w+ контур|систем\\w+ теплоносія"]},
+  {"id": "t02", "topic": "terms", "src": "The MSIV closes automatically when the low steam line pressure interlock is actuated.", "must": ["MSIV", "відсічн\\w+ арматур", "блокуванн"]},
+  {"id": "t03", "topic": "terms", "src": "An automatic scram was initiated because the reactor coolant system (RCS) pressure exceeded the setpoint.", "must": ["RCS", "аварійн\\w+ захист|АЗ", "систем\\w+ теплоносія|перш\\w+ контур", "уставк"]},
+  {"id": "t04", "topic": "terms", "src": "The spent fuel pool must provide a sufficient safety margin during the fuel reload.", "must": ["басейн\\w* витримки", "запас\\w* безпеки", "перевантаженн\\w+ палива"]},
+  {"id": "t05", "topic": "terms", "src": "Operators may scram the reactor manually if the interlock fails.", "must": ["блокуванн", "вручну", "аварійн\\w+ захист|АЗ|зупин|заглуш"]},
+  {"id": "g01", "topic": "negation", "src": "Do not open the isolation valve until the RCS pressure is below 2.0 MPa.", "must": ["(?i)не ", "RCS"]},
+  {"id": "g02", "topic": "negation", "src": "The pump shall not be started without cooling water; never bypass the interlock.", "must": ["(?i)не ", "без ", "ніколи|заборон|не ", "блокуванн"]},
+  {"id": "g03", "topic": "negation", "src": "No more than 2 of 4 safety trains may be out of service, and the ECCS is not to be isolated.", "must": ["не більше|не може|максимум", "ECCS"]},
+  {"id": "j01", "topic": "json", "src": "Set {\"mode\": \"auto\", \"setpoint_mpa\": 15.7, \"trip\": false} in the controller before start-up.", "must": ["контролер"]},
+  {"id": "j02", "topic": "json", "src": "Controller configuration:\n{\n  \"pump\": {\"speed_rpm\": 1500, \"enabled\": true},\n  \"limits\": [12.5, -40, 1e-5],\n  \"description\": \"main coolant pump\"\n}\nRestart the controller after the change.", "must": ["\"speed_rpm\": 1500, \"enabled\": true", "\\[12\\.5, -40, 1e-5\\]", "онтролер"]},
+  {"id": "m01", "topic": "numbers", "src": "Quarterly report\n\nIn Q1 the unit produced 10,000 MWh.\n\nThe 48-hour endurance test was passed with 2-out-of-4 logic.", "must": ["48-годинн|48 годин"]}
+ ]
+}

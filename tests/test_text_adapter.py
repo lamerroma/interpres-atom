@@ -33,7 +33,17 @@ def batch_of(prompt):
 
 
 def single_of(prompt):
-    return prompt.rsplit("\n\n", 1)[1]
+    """The segment of a plain prompt or of a second attempt (JSON)."""
+    b = batch_of(prompt)
+    return b["1"] if b else prompt.rsplit("\n\n", 1)[1]
+
+
+def as_asked(prompt, text):
+    """``text`` as JSON if the prompt asks for JSON."""
+    return json.dumps({"1": text}, ensure_ascii=False) if batch_of(prompt) else text
+
+
+KEEP = "The translation must contain these parts"
 
 
 class FakeClient:
@@ -609,15 +619,15 @@ class EngineTests(unittest.TestCase):
     def test_added_and_reordered_numbers_give_warnings(self):
         def answer(prompt):
             text = single_of(prompt)
-            return {"Set A to 5 and B to 10.": "A на 10, B на 5.",
-                    "Dose 2,3 in room": "Доза 2,3 у приміщенні 2"}[text]
+            return as_asked(prompt, {"Set A to 5 and B to 10.": "A на 10, B на 5.",
+                                     "Dose 2,3 in room": "Доза 2,3 у приміщенні 2"}[text])
 
         tr, client = make(answer)
         w = result(run(tr, "Set A to 5 and B to 10.")).warnings
         self.assertEqual(w, ["Перевірте порядок чисел (фрагментів: 1)."])
         w = result(run(tr, "Dose 2,3 in room")).warnings
         self.assertEqual(w, ["Перевірте: у перекладі є числа, яких немає в оригіналі: 2."])
-        self.assertTrue(any(p.startswith("Copy these codes") for p in client.prompts))
+        self.assertTrue(any(p.startswith(KEEP) for p in client.prompts))
 
     def test_lost_repeated_number_is_repaired_or_warned(self):
         tr, _ = make(lambda p: "Клапани 5 відкриті.")
@@ -626,9 +636,8 @@ class EngineTests(unittest.TestCase):
 
     def test_rewritten_identifier_is_repaired_with_keep_list(self):
         def answer(prompt):
-            text = single_of(prompt)
-            if prompt.startswith("Copy these codes"):
-                return "Труба DN 300 на відмітці +12.500"
+            if prompt.startswith(KEEP):
+                return as_asked(prompt, "Труба DN 300 на відмітці +12.500")
             return "Труба діаметром 300 мм на відмітці +12.500"
 
         tr, client = make(answer)

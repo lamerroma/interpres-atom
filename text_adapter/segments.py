@@ -16,13 +16,16 @@ Two refinements:
   ends, then at spaces, so one request never exceeds the output limit.
 
 Segments without letters (numbers, dates, symbols) and lone technical codes
-(``TH-01``, ``1RL21AA001``) are not sent to the model at all.
+(``TH-01``, ``1RL21AA001``) are not sent to the model at all, and neither are
+JSON configurations and fenced code (``literals``).
 """
 
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+
+from text_adapter import literals
 
 _LOWER = "a-zа-яіїєґ"
 _LETTER = re.compile(r"[^\W\d_]")
@@ -46,7 +49,7 @@ def needs_translation(text: str) -> bool:
     s = text.strip()
     if not s or not _LETTER.search(s):
         return False
-    if _LONE_CODE.match(s):
+    if _LONE_CODE.match(s) or literals.is_config_line(s):
         return False
     return True
 
@@ -94,6 +97,16 @@ def _split_words(text: str, max_len: int) -> list[Item]:
 
 def split(text: str, max_segment: int = 1500, soft_wraps: bool = True) -> list[Item]:
     """Items whose concatenation is ``text`` (after soft-wrap joining)."""
+    items: list[Item] = []
+    pos = 0
+    for start, end in literals.block_spans(text):
+        items += _split_prose(text[pos:start], max_segment, soft_wraps)
+        items.append(Item(text[start:end], False))
+        pos = end
+    return items + _split_prose(text[pos:], max_segment, soft_wraps)
+
+
+def _split_prose(text: str, max_segment: int, soft_wraps: bool) -> list[Item]:
     if soft_wraps:
         text = join_soft_wraps(text)
     items: list[Item] = []

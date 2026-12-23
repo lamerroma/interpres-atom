@@ -9,7 +9,9 @@ Rules for separators:
 
 * a space (any kind) between groups of three digits is a thousands separator;
 * with both marks present the last one is decimal ("1,234.5", "1.234,5");
-* a point is decimal ("1.234" is never 1234); several points are a date,
+* a point is decimal ("1.234" is never 1234), except in languages that group
+  digits with points (German "1.234" is 1234, unless another number of the
+  text has a decimal point); other numbers with several points are a date,
   clause or version and are compared literally;
 * a comma is decimal unless it looks like a thousands group ("1,234").  Then
   the language decides (English -> thousands, other known languages ->
@@ -34,14 +36,18 @@ from collections import Counter
 from dataclasses import dataclass
 from typing import Optional
 
+from text_adapter import locales
+
 SPACE_CLASS = "[ \u00a0\u2007\u2009\u202f]"
 _SPACES = re.compile(SPACE_CLASS)
 
 NUM = re.compile(rf"\d{{1,3}}(?:{SPACE_CLASS}\d{{3}})+(?!\d)(?:[.,]\d+)?|\d+(?:[.,]\d+)*")
 _THOUSANDS_COMMA = re.compile(r"[1-9]\d{0,2}(?:,\d{3})+")
+_THOUSANDS_POINT = re.compile(r"[1-9]\d{0,2}(?:\.\d{3})+")
 # a sign counts only where it cannot be a hyphen or a range ("W-001", "5-10")
-# or a dash between words ("Кількість – 5")
-_SIGN = re.compile(rf"(?:(?:^|[\s(\[=<>≤≥~≈:;,/|¦])(?P<s>[-−–]|±|\+/[-−–])"
+# or a dash between words ("Кількість – 5"); after the dash or the dots of a
+# range it is a sign again ("-20…-10", "-20–-10")
+_SIGN = re.compile(rf"(?:(?:^|[\s(\[=<>≤≥~≈:;,/|¦…^]|\.\.|[\w°%][-–—])(?P<s>[-−–]|±|\+/[-−–])"
                    rf"|\b(?P<w>minus|мінус|минус){SPACE_CLASS})$", re.IGNORECASE)
 _MINUS_WORD = re.compile(rf"\b(?:minus|мінус|минус){SPACE_CLASS}(?=\d)", re.IGNORECASE)
 
@@ -56,7 +62,7 @@ _BASE_UNITS = {
     "mg": "mg мг", "ug": "µg μg мкг", "g": "g г", "kg": "kg кг", "t": "t т",
     "ms": "ms мс", "s": "s с sec сек", "min": "min хв", "h": "h год hr hrs",
     "W": "W Вт", "kW": "kW кВт", "MW": "MW МВт", "GW": "GW ГВт",
-    "Wh": "Wh Вт·год", "kWh": "kWh кВт·год", "MWh": "MWh МВт·год", "GWh": "GWh ГВт·год",
+    "Wh": "Wh Вт·год", "kWh": "kWh кВт·год кВт-год", "MWh": "MWh МВт·год МВт-год", "GWh": "GWh ГВт·год ГВт-год",
     "J": "J Дж", "kJ": "kJ кДж", "MJ": "MJ МДж",
     "V": "V В", "kV": "kV кВ", "mV": "mV мВ", "A": "A А", "kA": "kA кА", "mA": "mA мА",
     "Hz": "Hz Гц", "kHz": "kHz кГц", "MHz": "MHz МГц", "GHz": "GHz ГГц",
@@ -185,23 +191,51 @@ def comma_style(text: str, lang: str = "") -> Optional[str]:
     if name in ("", "auto"):
         expected = DECIMAL if re.search(r"[а-яіїєґ]", text, re.IGNORECASE) else seen
     else:
-        expected = THOUSANDS if name in ("en", "english", "англійська") else DECIMAL
+        fmt = locales.number_format(name)
+        expected = THOUSANDS if fmt and fmt.group == "," else DECIMAL
     if commas and points or seen and seen != expected:
         return None
     return expected
 
 
-def value_key(number: str, style: Optional[str] = None) -> str:
+def point_style(text: str, lang: str = "") -> Optional[str]:
+    """What a point in a number like "1.234" means in ``text``."""
+    fmt = locales.number_format(lang)
+    if fmt is None or fmt.group != ".":
+        return DECIMAL
+    decimal = any(n.count(".") == 1 and "," not in n and not _THOUSANDS_POINT.fullmatch(n)
+                  for n in NUM.findall(text))
+    return None if decimal else THOUSANDS
+
+
+def readings(key: str) -> set:
+    """The values that a key may stand for (two if it is ambiguous)."""
+    sign = key[:1] if key[:1] in "-±" and key[:1] else ""
+    rest = key[len(sign):]
+    if not rest.startswith("?"):
+        return {key}
+    mark = "," if "," in rest else "."
+    return {sign + rest[1:].replace(mark, ""), sign + rest[1:].replace(mark, ".")}
+
+
+def value_key(number: str, style: Optional[str] = None,
+              points: Optional[str] = DECIMAL) -> str:
     n = _SPACES.sub("", number)
-    commas, points = n.count(","), n.count(".")
-    if commas and points:
+    commas, point_marks = n.count(","), n.count(".")
+    if commas and point_marks:
         dec = "," if n.rfind(",") > n.rfind(".") else "."
         other = "." if dec == "," else ","
         whole, _, frac = n.rpartition(dec)
         if n.count(dec) == 1 and re.fullmatch(rf"\d{{1,3}}(?:{re.escape(other)}\d{{3}})+", whole):
             return whole.replace(other, "") + "." + frac
         return "=" + n
-    if points > 1:
+    if point_marks and points != DECIMAL and _SPACES.search(number) is None \
+            and _THOUSANDS_POINT.fullmatch(n):
+        if points == THOUSANDS:
+            return n.replace(".", "")
+        if point_marks == 1:
+            return "?" + n
+    if point_marks > 1:
         return "=" + n                        # date, clause, version
     if commas > 1:
         return n.replace(",", "") if _THOUSANDS_COMMA.fullmatch(n) else "=" + n
@@ -217,7 +251,23 @@ _JOINT = re.compile(r"\s*(?:[-–—÷…,;/xх×*]|\.{2,3}|to|through|and|or|д
 _SHORT_WORD = re.compile(rf"{SPACE_CLASS}?[^\W\d_]{{1,4}}(?!\w)")
 
 
-def find(text: str, lang: str = "", style: Optional[str] = "") -> list[Quantity]:
+# "110-kV line", "10-mm gap"; one letter would be a code ("2-A")
+_HYPHEN_UNIT = re.compile(rf"-(?P<u>{_ONE})(?!\w|[\-/·⋅*^]\w)")
+
+
+def unit_at(text: str, pos: int) -> Optional[str]:
+    """Canonical unit symbol that stands at ``pos`` ("12.5| MPa")."""
+    m = _UNIT.match(text, pos)
+    return _canonical_unit(m["u"]) if m else None
+
+
+def hyphen_unit(text: str, pos: int) -> Optional[str]:
+    m = _HYPHEN_UNIT.match(text, pos)
+    return _canonical_unit(m["u"]) if m and len(m["u"]) > 1 else None
+
+
+def find(text: str, lang: str = "", style: Optional[str] = "",
+         points: Optional[str] = DECIMAL) -> list[Quantity]:
     """Numbers of ``text`` in order, each with its sign and known unit.
 
     ``style`` is the result of ``comma_style`` if it is known already (None:
@@ -234,11 +284,19 @@ def find(text: str, lang: str = "", style: Optional[str] = "") -> list[Quantity]
             sign = "-" if s["w"] or s["s"] in "-−–" else "±"
         u = _UNIT.match(text, m.end())
         unit = _canonical_unit(u["u"]) if u else \
-            _unit_in_words(text, m.end()) or _mixed_unit(text, m.end())
+            _unit_in_words(text, m.end()) or _mixed_unit(text, m.end()) or \
+            hyphen_unit(text, m.end())
         joined = i + 1 < len(matches) and \
             _JOINT.fullmatch(text, m.end(), matches[i + 1].start())
         shared = (unit or shared) if joined else unit
-        out.append(Quantity(sign + m.group(0), sign + value_key(m.group(0), style), unit,
+        number, key = m.group(0), value_key(m.group(0), style, points)
+        if number.isdigit() and re.search(r"(?:^|[\s(\[=<>≤≥~≈±\-−–])\.$",
+                                          text[max(0, m.start() - 2):m.start()]):
+            number, key = "." + number, "0." + number        # ".5 mm"
+            before = text[max(0, m.start() - 9):m.start() - 1]
+            s = _SIGN.search(before)
+            sign = "" if not s else "-" if s["w"] or s["s"] in "-−–" else "±"
+        out.append(Quantity(sign + number, sign + key, unit,
                             m.start(), m.end(), u.end() if u else m.end(),
                             None if unit else shared,
                             not unit and bool(_SHORT_WORD.match(text, m.end()))))
@@ -327,9 +385,9 @@ class Notation:
 
 
 def _readable(key: str) -> str:
-    if not key.startswith("?"):
+    if "?" not in key:
         return key
-    return f"{key[1:].replace(',', '')} або {key[1:].replace(',', '.')}"
+    return " або ".join(sorted(readings(key), key=lambda v: "." in v))
 
 
 def difference(src: list[Quantity], out: list[Quantity]) -> tuple[list, list, list]:

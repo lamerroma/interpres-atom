@@ -106,6 +106,28 @@ class TextEndpointV2Tests(unittest.TestCase):
         legacy.assert_called_once()
         self.assertEqual(server._text_engine(), "v2")
 
+    def test_number_format(self):
+        text = "The test ran 10,000 h at 12.5 MPa."
+        with patch.object(self.ollama, "answer", return_value="Випробування: 10 000 год, 12.5 МПа."):
+            for options, expected in (({}, "10,000 год, 12.5 МПа"),
+                                      ({"number_format": "source"}, "10,000 год, 12.5 МПа"),
+                                      ({"number_format": "target"}, "10\u00a0000 год, 12,5 МПа")):
+                res = next(e for e in self.post(text, **options) if e["type"] == "result")
+                self.assertEqual(res["text"], f"Випробування: {expected}.")
+        resp = self.client.post("/translate", json={"text": text, "lang_to": "Ukrainian",
+                                                    "number_format": "x"})
+        self.assertEqual(resp.status_code, 422)
+
+    def test_lost_abbreviation_is_asked_for_again(self):
+        def answer(prompt):
+            return "Тиск у першому контурі (RCS) зріс." if "must contain" not in prompt \
+                else json.dumps({"1": "Тиск ECCS і RCS зріс."}, ensure_ascii=False)
+        with patch.object(self.ollama, "answer", side_effect=answer):
+            res = next(e for e in self.post("The ECCS and RCS pressure rose.") if e["type"] == "result")
+        self.assertEqual(res["text"], "Тиск ECCS і RCS зріс.")
+        self.assertIn("ECCS = САОЗ (ECCS)", self.ollama.prompts[0])
+        self.assertEqual(len(self.ollama.prompts), 2)
+
     def test_text_is_not_logged(self):
         secret = "Confidential 4711 reactor"
         with self.assertLogs("translator", level="INFO") as logs:
