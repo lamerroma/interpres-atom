@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Polyglot (експеримент) · Interpres-Atom</title>
+<title>Переклад тексту · Interpres-Atom</title>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
   :root {
@@ -54,11 +54,13 @@
   #status { font-size: 0.85rem; color: var(--muted); }
   #status.error { color: var(--danger); }
   #status.success { color: var(--success); }
+  #status.warning { color: var(--warning); }
   #metrics { font-size: 0.85rem; color: var(--muted); margin-top: 10px; }
   #metrics strong { color: var(--text); }
   #glossary-report { font-size: 0.85rem; color: var(--muted); margin-top: 8px; }
   #review { margin-left: 18px; color: var(--text); }
   #warnings { color: var(--warning); font-size: 0.88rem; margin: 8px 0 0 18px; }
+  #warnings.error li:first-child { color: var(--danger); font-weight: 600; }
   .check { display: flex; gap: 8px; align-items: center; font-size: 0.92rem; margin-bottom: 12px; }
   #terms { min-height: 90px; font-size: 0.9rem; }
   .hint { font-size: 0.8rem; color: var(--muted); margin-top: 4px; }
@@ -74,9 +76,11 @@
     <p>Автономний переклад текстів та документів</p>
   </header>
 
-  <div class="note"><strong>Експериментальна сторінка.</strong> Текст перекладає рушій Polyglot
-    <span id="version"></span>. Interpres-Atom відновлює лише межі рядків і маркери списків: числа й терміни не виправляються,
-    тому перевіряйте їх уважно. Тексти й глосарій із цієї сторінки не зберігаються.</div>
+  <div class="note" id="announce" role="status" aria-live="polite" hidden></div>
+
+  <div class="note">Текст перекладає рушій Polyglot <span id="version"></span>. Interpres-Atom відновлює лише межі рядків
+    і маркери списків: числа й терміни не виправляються, тому перевіряйте їх уважно.
+    Тексти й глосарій із цієї сторінки не зберігаються.</div>
 
   <div class="card">
     <div class="bar">
@@ -92,8 +96,8 @@
 
   <div class="card">
     <nav class="tabs">
-      <a class="tab" href="/">Текст і файли</a>
-      <a class="tab active" href="/polyglot" aria-current="page">Polyglot (експеримент)</a>
+      <a class="tab active" href="/polyglot" aria-current="page">Текст</a>
+      <a class="tab" href="/" target="interpres-files">Файл</a>
     </nav>
     <div class="split">
       <div>
@@ -125,7 +129,7 @@
     <label class="check"><input type="checkbox" id="shared" checked>
       <span>Використати глосарій Interpres-Atom <span id="shared-count"></span></span></label>
     <label class="check"><input type="checkbox" id="npp" checked>
-      <span>Додати тестовий перелік термінів АЕС <span id="npp-count"></span></span></label>
+      <span>Використати глосарій АЕС <span id="npp-count"></span></span></label>
     <label class="field" for="terms">Власні терміни (мають перевагу)</label>
     <textarea id="terms" spellcheck="false" autocomplete="off" placeholder="primary circuit = перший контур"></textarea>
     <div class="hint">Один термін на рядок: «термін = переклад», до 100 рядків. Інші форми того самого терміна
@@ -159,14 +163,16 @@ async function loadInfo() {
   for (const id of ['from', 'to']) {
     $(id).replaceChildren(...info.languages.map(l => new Option(l.label, l.value)));
   }
-  $('npp-count').textContent = `(${info.npp_glossary}, не затверджений фахівцем)`;
+  $('npp-count').textContent = `(${info.npp_glossary} термінів, на перевірці фахівця)`;
   $('from').value = 'English';
   $('to').value = 'Ukrainian';
   $('model').replaceChildren(...info.models.map(m => new Option(m, m)));
   if (info.models.includes(info.current)) $('model').value = info.current;
   if (!info.shared_glossary) { $('shared').checked = false; $('shared').disabled = true; }
   $('go').disabled = !info.models.length;
-  setStatus(info.models.length ? '' : 'На сервері немає доступних моделей', info.models.length ? '' : 'error');
+  if (!info.models.length) setStatus('На сервері немає доступних моделей', 'error');
+  else if (info.models.includes(info.current)) setStatus('');
+  else setStatus(`Модель за замовчуванням ${info.current} недоступна на сервері. Вибрано ${$('model').value}.`, 'error');
   count();
 }
 
@@ -208,7 +214,7 @@ function working(on) {
 const PROFILES = {'control': 'Polyglot без змін', 'polyglot': 'Polyglot', 'hy-mt3': 'шаблон Tencent Hy-MT3'};
 
 const CHECKS = {numbers: 'Числа, ', units: 'Одиниці, ', designations: 'Позначення, ',
-                abbreviations: 'Абревіатури, ', more: 'І '};
+                abbreviations: 'Абревіатури, ', terms: 'Терміни, ', more: 'І '};
 
 function showTerms(t) {
   $('term-counts').textContent = `Глосарій: завантажено ${t.loaded} · знайдено в оригіналі ${t.found}`
@@ -231,7 +237,7 @@ function showResult(e) {
   const parts = [`очікування в черзі: ${sec(e.queue_ms)}`, `частин: ${e.chunks}`,
                  `модель: ${e.model}`, `запит: ${PROFILES[e.profile] || e.profile}`];
   const s = e.structure;
-  if (s) parts.push(`абзаців: ${s.result} з ${s.source}` + (s.restored ? `, меж відновлено: ${s.restored}` : ''));
+  if (s) parts.push(`абзаців: ${s.result} з ${s.source}` + (s.lost ? `, без перекладу рядків: ${s.lost}` : '') + (s.restored ? `, меж відновлено: ${s.restored}` : ''));
   if (e.ctx_used) parts.push(`контекст: ${e.ctx_used} з ${e.num_ctx} токенів`);
   if (e.eval_ms > 0) parts.unshift(`${(e.output_tokens / e.eval_ms * 1000).toFixed(0)} токенів/с`);
   const strong = document.createElement('strong');
@@ -240,7 +246,9 @@ function showResult(e) {
   $('warnings').replaceChildren(...[...e.warnings, ...e.checks.map(c => CHECKS[c.kind] + c.text)].map(w => {
     const li = document.createElement('li'); li.textContent = w; return li;
   }));
+  $('warnings').className = e.status === 'partial' ? 'error' : '';
   if (e.status === 'partial') setStatus('Переклад неповний, перевірте попередження', 'error');
+  else if (e.completeness === 'unconfirmed') setStatus('Перекладено, але повноту не підтверджено: перевірте попередження', 'warning');
   else setStatus(e.status === 'check' ? 'Готово, є попередження' : 'Готово', 'success');
 }
 
@@ -289,13 +297,18 @@ async function run() {
         else if (e.type === 'error') { finished = true; setStatus('Помилка: ' + e.text, 'error'); }
       }
     }
-    if (!finished) setStatus('Зупинено');
+    if (!finished) setStopped();
   } catch (e) {
-    if (e.name === 'AbortError') setStatus('Зупинено');
+    if (e.name === 'AbortError') setStopped();
     else setStatus("Помилка з'єднання або некоректний запит", 'error');
   }
   controller = requestId = null;
   working(false);
+}
+
+function setStopped() {
+  setStatus($('result').textContent.trim() ? 'Зупинено: показано лише частину перекладу, без перевірок' : 'Зупинено');
+  $('metrics').textContent = '';
 }
 
 async function stop() {
@@ -319,6 +332,27 @@ $('input').oninput = count;
 $('input').onkeydown = (e) => { if (e.ctrlKey && e.key === 'Enter' && !$('go').disabled) run(); };
 $('swap').onclick = () => { const f = $('from').value; $('from').value = $('to').value; $('to').value = f; };
 loadInfo();
+
+// ── As on the main page: announcement of the administrator, users online ────
+const DISMISSED = 'ia_announce_dismissed';
+async function loadAnnouncement() {
+  try {
+    const r = await fetch('/announcement', {cache: 'no-store'});
+    const a = await r.json(), box = $('announce');
+    let hidden = !a.active;
+    try { hidden ||= a.dismissible && localStorage.getItem(DISMISSED) === a.id; } catch {}
+    box.textContent = hidden ? '' : String(a.text || '');
+    box.hidden = hidden;
+  } catch {}
+}
+const sid = crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2) + Date.now().toString(36);
+const heartbeat = () => fetch('/heartbeat', {method: 'POST', headers: {'Content-Type': 'application/json'},
+                                             body: JSON.stringify({sid})}).catch(() => {});
+loadAnnouncement();
+setInterval(loadAnnouncement, 60000);
+heartbeat();
+setInterval(heartbeat, 15000);
+addEventListener('pagehide', () => navigator.sendBeacon('/heartbeat-leave', JSON.stringify({sid})));
 </script>
 </body>
 </html>

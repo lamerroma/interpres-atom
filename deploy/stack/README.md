@@ -1,16 +1,17 @@
-# Interpres-Atom + Ollama Gateway + DocuTranslate у Docker Compose (лабораторія)
+# Interpres-Atom + Ollama Gateway + Polyglot + DocuTranslate у Docker Compose (лабораторія)
 
-Три контейнери:
+Чотири контейнери:
 
-* `interpres-atom` — вебінтерфейс на порту 7862 (мережі `front` і `backend`); текст — через шлюз, DOCX — через DocuTranslate, решта форматів — старими рушіями, але їхні виклики моделі теж ідуть через шлюз;
+* `interpres-atom` — вебінтерфейс на порту 7862 (мережі `front` і `backend`); текст — через Polyglot, DOCX — через DocuTranslate, решта форматів — старими рушіями, але їхні виклики моделі теж ідуть через шлюз;
 * `ollama-gateway` — спільна черга GPU (`backend` + `egress` до Ollama); порт не публікується;
+* `polyglot` — рушій тексту, лише в `backend`; порт не публікується;
 * `docutranslate` — лише в `backend` (внутрішня мережа без виходу назовні: ні CDN, ні інших адрес); порт не публікується.
 
 Усі: read-only FS, без swap (`memswap_limit = mem_limit`), без capabilities, без core dump.
 DocuTranslate пише лише в tmpfs `/tmp` (файли завдання до release), його журнали не зберігаються (`logging: none`, бо помилки моделі можуть цитувати текст).
 Записуваний диск — лише том `interpres-data` (`/data`: `stats.db`, `translator_config.json`, глосарій, оголошення). Документи на диск не пишуться.
 
-Токени (`make-secrets.sh`): `interpres` — `text` і `file` (старі рушії документів), `docutranslate` — лише `file`.
+Токени (`make-secrets.sh`): `interpres` — `text` і `file` (старі рушії документів), `docutranslate` — лише `file`, `polyglot` — лише `text`.
 
 ## Запуск
 
@@ -25,7 +26,7 @@ docker compose run --rm interpres-atom --set-admin-password
 docker compose up -d
 ```
 
-Потім в адмінці задати модель; вона має бути в `GATEWAY_ALLOWED_MODELS`. `base_url` у режимі шлюзу для викликів моделі не використовується.
+Потім в адмінці перевірити модель документів і типову модель тексту; обидві мають бути в `GATEWAY_ALLOWED_MODELS`. `base_url` у режимі шлюзу для викликів моделі не використовується.
 
 Ротація токенів: `rm -r secrets && ./make-secrets.sh && docker compose up -d --force-recreate`.
 
@@ -49,28 +50,26 @@ INTERPRES_DOCUTRANSLATE_FORMATS=docx,xlsx,pptx docker compose up -d interpres-at
 
 Спершу оновіть шлюз (`docker compose build && docker compose up -d`): Interpres-Atom працює лише зі шлюзом 0.2.0 або новішим, бо перед роботою перевіряє його справжність. Зі старим шлюзом тексти й документи відхиляються.
 
-## Polyglot (експеримент)
+## Polyglot: переклад тексту
 
-Сторінка `/polyglot` з другим рушієм тексту, типово вимкнена. Опис: [`docs/v2/adapters/POLYGLOT.md`](../../docs/v2/adapters/POLYGLOT.md).
+Основний рушій тексту, вкладка «Текст» (`/polyglot`). Опис і лабораторний сценарій: [`docs/v2/adapters/POLYGLOT.md`](../../docs/v2/adapters/POLYGLOT.md). Контейнер `polyglot` — лише в `backend`, без виходу назовні, порт не публікується; токен шлюзу дозволяє тільки `text`.
+
+Моделі мають бути в Ollama і в `GATEWAY_ALLOWED_MODELS` (`gateway.env`): типова `hf.co/tencent/Hy-MT3-7B-GGUF:Q8_0`, альтернатива `rinex20/translategemma3:12b`; після зміни: `docker compose up -d ollama-gateway`. Автоматично моделі не завантажуються. Типову модель тексту змінюють в адмінці.
+
+Оновлення наявного стека:
 
 ```bash
-# секрети, створені раніше, не мають токена Polyglot: створіть їх наново
-rm -r secrets && ./make-secrets.sh
-docker compose -f compose.yaml -f compose.polyglot.yaml up -d --build --force-recreate
+ls secrets/polyglot_gateway_token || { rm -r secrets && ./make-secrets.sh; }   # старі секрети не мали цього токена
+docker compose up -d --build --force-recreate
 ```
 
-Контейнер `polyglot` — лише в `backend`, без виходу назовні, порт не публікується; токен шлюзу дозволяє тільки `text`.
-
-Моделі для порівняння мають бути в `GATEWAY_ALLOWED_MODELS` (`gateway.env`), наприклад `hf.co/tencent/Hy-MT3-7B-GGUF:Q8_0`; після зміни: `docker compose up -d ollama-gateway`. Моделі не завантажуються автоматично.
-
-Оновити лише цю частину: `docker compose -f compose.yaml -f compose.polyglot.yaml up -d --build interpres-atom polyglot`. Обидва контейнери треба оновлювати разом.
-
-Вимкнути: `docker compose up -d --remove-orphans`.
+`compose.polyglot.yaml` більше не потрібен; стара команда з ним теж працює. `interpres-atom` і `polyglot` оновлюйте разом.
 
 ## Відкат
 
 * Лише DOCX через DocuTranslate (XLSX/PPTX — старим рушієм): `INTERPRES_DOCUTRANSLATE_FORMATS=docx docker compose up -d interpres-atom`.
 * Усі документи знову старим рушієм: `INTERPRES_DOC_ENGINE=legacy docker compose up -d interpres-atom`.
+* Попередня версія стека: `git checkout <попередній SHA>` і та сама команда `up -d --build --force-recreate`, якою її запускали. Дані в `interpres-data` сумісні: зайвий ключ `polyglot_model` стара версія не читає.
 * Увесь стек: `docker compose down` (том `interpres-data` лишається; `down -v` видаляє статистику й конфіг). v1 і поточні сервіси лабораторії стек не чіпає.
 
 ## Що не змінюється

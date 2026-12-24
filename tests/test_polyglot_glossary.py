@@ -76,7 +76,7 @@ class SourceTests(unittest.TestCase):
         self.assertEqual(found("The reactor coolant system is hot.", terms),
                          {"RCS": "перший контур"})
         self.assertEqual(found("The emergency core cooling system started.", terms), {
-            "emergency core cooling system": "система аварійного охолодження активної зони"})
+            "emergency core cooling system": "система аварійного охолодження активної зони (САОЗ)"})
 
     def test_primary_circuit_does_not_become_an_abbreviation(self):
         terms = pg.combine([], NPP_TERMS, SHARED_TERMS, "uk", "en")

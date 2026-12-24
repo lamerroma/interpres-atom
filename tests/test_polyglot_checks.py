@@ -17,7 +17,7 @@ REFERENCE_TERMS = pg.combine([], pg.load_npp(),
 
 def review(source, text, status="ok", terms=REFERENCE_TERMS, lang_from="en", lang_to="uk"):
     layout = pl.restore(source, [{"source": source.strip(), "text": text, "status": status}],
-                        lang_from, lang_to)
+                        lang_from, lang_to, terms)
     return pc.review(layout, lang_from, lang_to, terms)
 
 
@@ -174,7 +174,7 @@ class CompletenessTests(Case):
         source = "The pump runs.\n\nThe valve is open.\n\nThe tank is full."
         status, text = self.status(source, "Насос працює. Клапан відкрито.\nБак повний.")
         self.assertEqual(status, pc.CHECK)
-        self.assertIn("Межі рядків", text)
+        self.assertIn("об'єднала", text)
         self.assertNotIn("пропущено", text)
 
     def test_lost_paragraph(self):
@@ -225,6 +225,126 @@ class CompletenessTests(Case):
                    "\n".join("Насос." for _ in range(100)))
         self.assertEqual(len(r.checks), pc.MAX_CHECKS + 1)
         self.assertEqual(r.checks[-1]["kind"], "more")
+
+
+NDE_LIST = (
+    ("The maintenance programme includes the following activities:",
+     "Програма технічного обслуговування включає такі роботи:"),
+    ("Visual inspection of accessible surfaces", "Візуальний огляд доступних поверхонь"),
+    ("Non-Destructive Examination (NDE)", "Неруйнівний контроль (НК)"),
+    ("Vibration monitoring of rotating equipment", "Контроль вібрації обертового обладнання"),
+    ("Lubricating oil analysis", "Аналіз мастила"),
+    ("Functional testing of interlocks", "Функціональні випробування блокувань"),
+    ("Thermal imaging of electrical connections", "Тепловізійний контроль електричних з'єднань"),
+    ("The results are recorded in the plant database and reviewed by the engineering department every month.",
+     "Результати заносять до бази даних станції, і їх щомісяця розглядає інженерний відділ."))
+
+
+class LostListItemTests(Case):
+    """Laboratory, December 2026: TranslateGemma dropped the blank lines and
+    the item "Non-Destructive Examination (NDE)"; the result was "check"."""
+
+    @staticmethod
+    def texts(sep="\n\n", bullet="", drop=(), join=None):
+        source = [a if i in (0, len(NDE_LIST) - 1) else bullet + a for i, (a, _) in enumerate(NDE_LIST)]
+        lines = [b for i, (_, b) in enumerate(NDE_LIST) if i not in drop]
+        if join is not None:
+            lines[join:join + 2] = [f"{lines[join]}, {lines[join + 1][0].lower()}{lines[join + 1][1:]}"]
+        return "\n\n".join([source[0], sep.join(source[1:-1]), source[-1]]), "\n".join(lines)
+
+    def test_lost_item_is_confirmed_and_named(self):
+        for terms in (REFERENCE_TERMS, []):
+            for sep, bullet in (("\n\n", ""), ("\n", "- ")):
+                with self.subTest(glossary=bool(terms), bullet=bullet):
+                    r = review(*self.texts(sep, bullet, drop=(2,)), terms=terms)
+                    self.assertEqual((r.status, r.completeness, r.lost_lines), (pc.PARTIAL, pc.LOST, 1))
+                    self.assertIn("Non-Destructive Examination (NDE)", r.warnings[0])
+                    self.assertIn("Переклад неповний", r.warnings[0])
+
+    def test_nothing_is_filled_in(self):
+        source, text = self.texts(drop=(2,))
+        layout = pl.restore(source, [{"source": source, "text": text, "status": "ok"}], "en", "uk",
+                            REFERENCE_TERMS)
+        self.assertEqual(layout.text.split(), text.split())
+        self.assertEqual((layout.paragraphs, layout.result_paragraphs), (8, 7))
+
+    def test_two_items(self):
+        r = review(*self.texts(drop=(2, 5)))
+        self.assertEqual((r.completeness, r.lost_lines), (pc.LOST, 2))
+
+    def test_any_item_is_never_called_complete(self):
+        for i in range(1, len(NDE_LIST)):
+            r = review(*self.texts(drop=(i,)))
+            self.assertNotEqual(r.completeness, pc.COMPLETE, NDE_LIST[i][0])
+            self.assertNotEqual(r.status, pc.COMPLETE)
+
+    def test_joined_items_are_not_a_confirmed_loss(self):
+        for i in range(1, len(NDE_LIST) - 2):
+            r = review(*self.texts(join=i))
+            self.assertEqual((r.status, r.lost_lines), (pc.CHECK, 0), i)
+
+    def test_all_there(self):
+        for sep, bullet in (("\n\n", ""), ("\n", "- ")):
+            self.assertEqual(review(*self.texts(sep, bullet)).status, pc.COMPLETE)
+
+    def test_uncertainty_is_said(self):
+        # the heading is too short to be missed in the length of the long line
+        source = "Scope\n\nThe pump and the valve shall be inspected by the operator before every start-up."
+        r = review(source, "Перед кожним пуском оператор має оглянути насос і клапан, а також їхні кріплення.")
+        self.assertEqual((r.status, r.completeness), (pc.CHECK, pc.UNCONFIRMED))
+        self.assertIn("Повноту не підтверджено", r.warnings[0])
+        self.assertIn("в оригіналі 2, у перекладі 1", r.warnings[0])
+
+    def test_sentence_dropped_from_a_paragraph(self):
+        r = review("The pump is stopped by the operator before maintenance. The valve is closed and locked. "
+                   "The tank is drained completely. The result is recorded.",
+                   "Перед обслуговуванням оператор зупиняє насос. Клапан закривають. Результат записують.")
+        self.assertEqual(r.completeness, pc.UNCONFIRMED)
+
+
+class LaboratoryListTests(Case):
+    """Numbers and terms of the acceptance list of December 2026."""
+
+    def test_numbers(self):
+        self.silent([
+            ("The pump ran 1,248 hours.", "Насос працював 1 248 годин."),
+            ("A 48-hour test.", "48-годинне випробування."),
+            ("The logic is 2-out-of-4.", "Логіка 2 з 4."),
+            ("The pressure is 15.7 MPa.", "Тиск становить 15,7 МПа."),
+        ])
+        self.reports("numbers", [
+            ("The pump ran 1,248 hours.", "Насос працював 1.248 годин.", "неоднозначно"),
+            ("Report every 30 days.", "Звітувати щомісяця.", "точне число втрачено"),
+        ])
+        self.reports("designations", [
+            ("Use version 3.12 of the software.", "Використовуйте версію 3,12 програми.", "3.12")])
+
+    def test_data_units(self):
+        self.silent([("The server has 32 GB and 2 TB.", "Сервер має 32 ГБ і 2 ТБ."),
+                     ("Use 10 Gbit/s links.", "Використовуйте канали 10 Гбіт/с."),
+                     ("The load is 500 kVA.", "Навантаження становить 500 кВА.")])
+        self.reports("units", [("The server has 32 GB.", "Сервер має 32 МБ.", "32 GB → MB")])
+        self.reports("numbers", [("The server has 32 GB.", "Сервер має 64 ГБ.", "32 → 64")])
+
+    def test_equivalents(self):
+        self.silent([
+            ("The NDE is done.", "НК виконано."),
+            ("The NDE is done.", "Неруйнівний контроль виконано."),
+            ("The I&C system failed.", "АСУ ТП відмовила."),
+            ("The I&C cabinets are open.", "Шафи КВПіА відчинено."),
+            ("The ECCS is on.", "Система аварійного охолодження активної зони працює."),
+            ("The MSIV is shut.", "Відсічну арматуру закрито."),
+        ])
+
+    def test_mixed_up_terms(self):
+        self.reports("terms", [
+            ("The feedwater is hot.", "Питна вода гаряча.", "живильна вода"),
+            ("The isolation valve is shut.", "Запобіжний клапан закрито.", "відсічна арматура"),
+            ("The suspension of the permit is valid.", "Скасування дозволу чинне.", "призупинення"),
+            ("The permit was revoked.", "Дію дозволу призупинено.", "скасування"),
+        ])
+        self.silent([("The feedwater is not potable water.", "Живильна вода не є питною водою."),
+                     ("Isolation valves and safety valves.", "Відсічна та запобіжна арматура.")])
 
 
 class SpeedTests(unittest.TestCase):

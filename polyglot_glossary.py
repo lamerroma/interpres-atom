@@ -20,7 +20,7 @@ from __future__ import annotations
 import csv
 import os
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 
 OWN, NPP, SHARED = "own", "npp", "shared"
@@ -66,10 +66,13 @@ def _en_last(word: str) -> str:
 
 
 def _uk_word(word: str) -> str:
-    if len(word) < 3 or not re.fullmatch(r"[а-щьюяґєії']+", word, re.I) or word.isupper():
-        return re.escape(word)                  # abbreviation, code or preposition
+    if len(word) < 3 or not re.fullmatch(r"[а-щьюяґєії']+", word, re.I) \
+            or sum(c.isupper() for c in word) > 1:
+        return re.escape(word)                  # abbreviation ("КВПіА"), code or preposition
     # "перший" -> "перш", "вода" -> "вод", "клапан" stays; then any case ending.
     # "реакторний" is not a case of "реактор", nor "водень" of "вода".
+    if word.lower().endswith("ння"):            # "блокування", "блокувань"
+        return re.escape(word[:-2]) + rf"(?:ь|{word[-2]}(?:{_CASES}))"
     stem = word
     while stem[-1].lower() in _ENDINGS and len(word) - len(stem) < 2 and len(stem) > 2:
         stem = stem[:-1]
@@ -157,7 +160,10 @@ def combine(own, npp, shared, lang_from: str, lang_to: str) -> list[Term]:
     out: dict[str, Term] = {}
     for term in [*own, *stock]:
         out.setdefault(" ".join(term.source.lower().split()), term)
-    return list(out.values())
+    # "відсічна арматура" is an "isolation valve"; that it may also stand for
+    # "MSIV" must not decide the other direction
+    return [term if term.origin == OWN else replace(term, source_variants=tuple(
+        v for v in term.source_variants if " ".join(v.lower().split()) not in out)) for term in out.values()]
 
 
 # ── report ──────────────────────────────────────────────────────────────────
