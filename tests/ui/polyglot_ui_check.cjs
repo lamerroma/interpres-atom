@@ -25,7 +25,7 @@ const {chromium} = require('playwright');
   await page.fill('#terms', 'valve | valves = клапан | вентиль');
   await page.click('#go');
   await page.waitForSelector('#copy:not([hidden])');
-  for (const id of ['result', 'metrics', 'warnings', 'review']) seen[id] = await text(id);
+  for (const id of ['result', 'metrics', 'warnings', 'review', 'status']) seen[id] = await text(id);
   seen.terms = await text('term-counts');
 
   await page.click('#go');

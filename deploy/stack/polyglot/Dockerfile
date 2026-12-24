@@ -9,7 +9,7 @@ ENV NODE_ENV=production
 WORKDIR /app
 COPY polyglot_service/package.json polyglot_service/package-lock.json /app/
 RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund && rm -rf /root/.npm
-COPY polyglot_service/server.mjs polyglot_service/gateway.mjs polyglot_service/profiles.mjs /app/
+COPY polyglot_service/server.mjs polyglot_service/gateway.mjs polyglot_service/profiles.mjs polyglot_service/parts.mjs /app/
 
 USER node
 EXPOSE 8021

@@ -144,12 +144,6 @@ class ReportTests(unittest.TestCase):
         self.assertEqual((r["found"], r["in_prompt"], r["detected"], r["review"]), (0, 0, 0, []))
         self.assertGreater(r["loaded"], 100)
 
-    def test_abbreviations(self):
-        source = "RHR and HPCI; both MSIVs closed; pressure 12.5 MPa"
-        hits = pg.find(source, all_terms(), "en")
-        self.assertEqual(pg.missing_abbreviations(source, "RHR і САОЗ", hits), ["HPCI"])
-        self.assertEqual(pg.missing_abbreviations(source, "RHR і HPCI", hits), [])
-
 
 if __name__ == "__main__":
     unittest.main()

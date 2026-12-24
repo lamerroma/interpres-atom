@@ -3,8 +3,8 @@
 Experimental second engine for text, shown on ``/polyglot``.  The translation
 is returned exactly as Polyglot made it: no number restoring, emphasis fixes
 or other post-processing of Interpres-Atom, so that the engines can be
-compared.  Only the warnings are translated for the user, and one is added
-when paragraphs are missing.
+compared.  Only line boundaries are put back (``polyglot_layout``); the checks
+of ``polyglot_checks`` report and do not change the text.
 
 Transport is ``http.client``: no proxy from the environment, no redirects.
 The service sends an event at least once a second, so the caller gets control
@@ -158,15 +158,6 @@ def warnings_uk(warnings) -> list[str]:
     return list(dict.fromkeys(out))
 
 
-def _paragraphs(text: str) -> int:
-    return sum(1 for p in re.split(r"\n\s*\n", text) if p.strip())
-
-
-def paragraph_warning(source: str, translation: str) -> Optional[str]:
-    """Polyglot sends several paragraphs in one call and does not notice when
-    the model stops after the first one or joins them."""
-    before, after = _paragraphs(source), _paragraphs(translation)
-    if after < before:
-        return (f"Абзаців у перекладі менше, ніж в оригіналі ({after} замість {before}): "
-                "перевірте, чи текст не втрачено.")
-    return None
+def left_in_source(warnings) -> bool:
+    """Polyglot kept the source text of a part the model did not finish."""
+    return any("using source text" in str(w) for w in warnings or ())

@@ -8,6 +8,8 @@
  *        mode "auto": request by model profile (profiles.mjs), "forms" are the
  *        words of the text that stand for the term; mode "polyglot": Polyglot
  *        does everything itself, "forms" are not used
+ *        result in mode "auto": "parts" [{"source", "text", "status"}], status
+ *        "ok", "cut" or "empty"; for the last two "text" is the source
  *        events: start, chunk, delta, ping, then one result or error
  *
  * Only Interpres-Atom calls it.  It holds no token of its own: without the
@@ -38,6 +40,7 @@ const { translate, chunkText, getChunkSize } = await import("@mcptoolshop/polygl
 const { LANGUAGES, resolveLanguage } = await import("@mcptoolshop/polyglot-mcp/languages");
 const { buildGlossaryHint } = await import("@mcptoolshop/polyglot-mcp/glossary");
 const { buildRequest, profileFor } = await import("./profiles.mjs");
+const { splitText } = await import("./parts.mjs");
 const { Gateway, GatewayClient, ServiceError } = await import("./gateway.mjs");
 
 const VERSION = JSON.parse(readFileSync(
@@ -102,16 +105,22 @@ function parseJob(raw) {
   return { text, from, to, model, mode, glossary };
 }
 
+/** Polyglot puts the source text in place of a cut or empty answer. */
+function statusOf(result) {
+  if (result.warnings.some((w) => /hit the num_predict cap/.test(w))) return "cut";
+  return result.warnings.some((w) => /returned empty output/.test(w)) ? "empty" : "ok";
+}
+
 async function runJob(job, credential, signal, emit) {
   const target = resolveLanguage(job.to);
   const lang = target?.code.split("-")[0].toLowerCase();
   const glossary = job.glossary.map((g) => ({
     term: g.source.trim(), translations: { [lang]: g.target.trim() },
   }));
-  // the parts exactly as translate() is going to make them
-  const parts = chunkText(job.text.trim(), getChunkSize(job.model));
-  const total = parts.length;
   const profile = job.mode === "auto" ? profileFor(job.model) : null;
+  // without a profile: the parts exactly as translate() is going to make them
+  const parts = (profile ? splitText : chunkText)(job.text.trim(), getChunkSize(job.model));
+  const total = parts.length;
   const source = resolveLanguage(job.from);
   const terms = job.glossary.map((g, id) => ({ id, target: g.target.trim(), forms: g.forms }));
   const used = new Set();
@@ -126,21 +135,26 @@ async function runJob(job, credential, signal, emit) {
       return built.request;
     }),
   });
-  const result = await translate(job.text, job.from, job.to, {
+  const run = (text) => translate(text, job.from, job.to, {
     client,
     model: job.model,
     // with a profile the terms are added in prepare()
     glossary: profile ? [] : glossary,
-    onToken: (text) => emit({ type: "delta", text }),
+    onToken: (piece) => emit({ type: "delta", text: piece }),
   });
+  const started = Date.now();
+  const results = [];
+  // one by one: which translation belongs to which part stays known
+  for (const text of profile ? parts : [job.text]) results.push(await run(text));
   const s = client.stats;
   emit({
     type: "result",
-    text: result.translation,
-    warnings: result.warnings,
-    model: result.model,
-    chunks: result.chunks,
-    duration_ms: result.durationMs,
+    text: results.map((r) => r.translation).join("\n\n"),
+    parts: profile ? results.map((r, i) => ({ source: parts[i], text: r.translation, status: statusOf(r) })) : null,
+    warnings: results.flatMap((r) => r.warnings),
+    model: job.model,
+    chunks: total,
+    duration_ms: Date.now() - started,
     queue_ms: s.queueMs,
     output_tokens: s.outputTokens,
     eval_ms: s.evalMs,

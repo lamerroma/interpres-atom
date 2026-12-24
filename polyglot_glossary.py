@@ -170,15 +170,3 @@ def report(loaded: int, found: list[Found], in_prompt: set, translation: str,
               for i, f in enumerate(found) if f.term not in seen]
     return {"loaded": loaded, "found": len(found), "in_prompt": len(in_prompt),
             "detected": len(found) - len(review), "review": review}
-
-
-_ABBREVIATION = re.compile(r"(?<![\w-])[A-Z][A-Z0-9]*[A-Z][A-Z0-9]*(?=s?(?!\w))")
-
-
-def missing_abbreviations(source: str, translation: str, found: list[Found]) -> list[str]:
-    """Latin abbreviations of the source that are not in the translation,
-    except those a glossary term translates."""
-    covered = {a for f in found for s in f.surfaces for a in _ABBREVIATION.findall(s)}
-    kept = set(_ABBREVIATION.findall(translation))
-    return [a for a in dict.fromkeys(_ABBREVIATION.findall(source))
-            if a not in kept and a not in covered]

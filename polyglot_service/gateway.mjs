@@ -156,8 +156,10 @@ export class GatewayClient extends OllamaClient {
     return data.models.filter((m) => typeof m?.name === "string");
   }
 
+  /** Once per job: Polyglot asks before every part. */
   async isAvailable() {
-    await this.gateway.verify(this.credential.split(":")[0], this.signal);
+    this.verified ??= this.gateway.verify(this.credential.split(":")[0], this.signal);
+    await this.verified;
     return true;
   }
 
@@ -173,7 +175,8 @@ export class GatewayClient extends OllamaClient {
 
   /** Polyglot would download the model here. */
   async ensureModel(name) {
-    if (await this.hasModel(name)) return true;
+    this.found ??= this.hasModel(name); // one job, one model
+    if (await this.found) return true;
     throw new ServiceError("model_not_found");
   }
 
