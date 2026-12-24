@@ -1,0 +1,212 @@
+[
+ {
+  "before": 0,
+  "lead": "",
+  "en": "ENGINEERING REPORT",
+  "uk": "ІНЖЕНЕРНИЙ ЗВІТ"
+ },
+ {
+  "before": 1,
+  "lead": "",
+  "en": "Document ENG-2026/12-084, revision 2.4, issued on 14 December 2026.",
+  "uk": "Документ ENG-2026/12-084, редакція 2.4, виданий 14 грудня 2026 року."
+ },
+ {
+  "before": 2,
+  "lead": "",
+  "en": "1. EXECUTIVE SUMMARY",
+  "uk": "1. КОРОТКИЙ ОГЛЯД"
+ },
+ {
+  "before": 1,
+  "lead": "",
+  "en": "This synthetic report describes the condition of Unit 3 after the periodic safety review (PSR). The review covered 3,000 components and lasted 126 days.",
+  "uk": "Цей синтетичний звіт описує стан енергоблока 3 після періодичної переоцінки безпеки (PSR). Переоцінка охопила 3 000 компонентів і тривала 126 днів."
+ },
+ {
+  "before": 1,
+  "lead": "",
+  "en": "The pressure in the RCS remained at 15.7 MPa, and the ECCS was available at all times.",
+  "uk": "Тиск у першому контурі залишався на рівні 15,7 МПа, а САОЗ була постійно готова до роботи."
+ },
+ {
+  "before": 1,
+  "lead": "",
+  "en": "2. PERIODIC SAFETY REVIEW",
+  "uk": "2. ПЕРІОДИЧНА ПЕРЕОЦІНКА БЕЗПЕКИ"
+ },
+ {
+  "before": 1,
+  "lead": "",
+  "en": "2.1 Scope",
+  "uk": "2.1 Обсяг"
+ },
+ {
+  "before": 1,
+  "lead": "",
+  "en": "The review followed NP 306.2.141-08 and the internal specification TS-2026/04. Section 4.2.1 of the specification was not applied.",
+  "uk": "Переоцінку виконано за NP 306.2.141-08 та внутрішньою специфікацією TS-2026/04. Розділ 4.2.1 специфікації не застосовувався."
+ },
+ {
+  "before": 1,
+  "lead": "",
+  "en": "The following systems were reviewed:",
+  "uk": "Розглянуто такі системи:"
+ },
+ {
+  "before": 0,
+  "lead": "- ",
+  "en": "reactor coolant pumps RCP-1 to RCP-4;",
+  "uk": "головні циркуляційні насоси RCP-1 – RCP-4;"
+ },
+ {
+  "before": 0,
+  "lead": "- ",
+  "en": "emergency diesel generators (EDGs);",
+  "uk": "аварійні дизель-генератори (EDG);"
+ },
+ {
+  "before": 0,
+  "lead": "  - ",
+  "en": "fuel tanks with a capacity of 1,250.5 m3;",
+  "uk": "паливні баки місткістю 1 250,5 м³;"
+ },
+ {
+  "before": 0,
+  "lead": "  - ",
+  "en": "starting air compressors;",
+  "uk": "компресори пускового повітря;"
+ },
+ {
+  "before": 0,
+  "lead": "- ",
+  "en": "the feedwater distribution header.",
+  "uk": "колектор живильної води."
+ },
+ {
+  "before": 1,
+  "lead": "",
+  "en": "2.2 Exclusions",
+  "uk": "2.2 Винятки"
+ },
+ {
+  "before": 1,
+  "lead": "",
+  "en": "Civil structures were not part of the review. They are described in Section 7.3.",
+  "uk": "Будівельні конструкції не входили до обсягу переоцінки. Їх описано в розділі 7.3."
+ },
+ {
+  "before": 1,
+  "lead": "",
+  "en": "3. OPERATING PARAMETERS",
+  "uk": "3. ЕКСПЛУАТАЦІЙНІ ПАРАМЕТРИ"
+ },
+ {
+  "before": 1,
+  "lead": "",
+  "en": "The coolant temperature at the core inlet was 288.5 °C with a tolerance of ±0.025 °C.",
+  "uk": "Температура теплоносія на вході в активну зону становила 288,5 °C з допуском ±0,025 °C."
+ },
+ {
+  "before": 1,
+  "lead": "",
+  "en": "The reactivity coefficient was -0.096, and the safety margin did not fall below 12.5%.",
+  "uk": "Коефіцієнт реактивності становив -0,096, а запас безпеки не опускався нижче 12,5 %."
+ },
+ {
+  "before": 1,
+  "lead": "",
+  "en": "The flow was kept in the range of 2.5–3.8 m3/s. The unit produced 1000 MW at 50 Hz.",
+  "uk": "Витрату підтримували в діапазоні 2,5–3,8 м³/с. Енергоблок виробляв 1000 МВт за частоти 50 Гц."
+ },
+ {
+  "before": 1,
+  "lead": "",
+  "en": "4. EQUIPMENT TESTS",
+  "uk": "4. ВИПРОБУВАННЯ ОБЛАДНАННЯ"
+ },
+ {
+  "before": 1,
+  "lead": "",
+  "en": "1) A 48-hour run of each EDG was completed at 6.6 kV.",
+  "uk": "1) Завершено 48-годинний пробіг кожного EDG за напруги 6,6 кВ."
+ },
+ {
+  "before": 0,
+  "lead": "",
+  "en": "2) The vibration of RCP-2 reached 7.1 mm/s; the limit is 7.1 mm/s.",
+  "uk": "2) Вібрація RCP-2 досягла 7,1 мм/с; межа становить 7,1 мм/с."
+ },
+ {
+  "before": 0,
+  "lead": "",
+  "en": "3) Both MSIVs closed within 850 ms.",
+  "uk": "3) Обидва головні парові відсічні клапани закрилися за 850 мс."
+ },
+ {
+  "before": 1,
+  "lead": "",
+  "en": "The protection system uses 3-out-of-4 logic. During maintenance it is switched to 2-out-of-4 logic, and the interlock shall NOT be bypassed.",
+  "uk": "Система захисту використовує логіку 3 з 4. Під час технічного обслуговування її перемикають на логіку 2 з 4, а блокування НЕ можна обходити."
+ },
+ {
+  "before": 1,
+  "lead": "",
+  "en": "5. QUALITY ASSURANCE",
+  "uk": "5. ЗАБЕЗПЕЧЕННЯ ЯКОСТІ"
+ },
+ {
+  "before": 1,
+  "lead": "",
+  "en": "The NDE of 128 welds found no defects. Repeated NDE of 12 welds confirmed the result.",
+  "uk": "NDE 128 зварних швів не виявив дефектів. Повторний NDE 12 зварних швів підтвердив результат."
+ },
+ {
+  "before": 1,
+  "lead": "",
+  "en": "The I&C cabinets were inspected twice: 24 cabinets in March and 24 cabinets in October.",
+  "uk": "Шафи I&C оглянуто двічі: 24 шафи в березні та 24 шафи в жовтні."
+ },
+ {
+  "before": 1,
+  "lead": "",
+  "en": "6. CYBER SECURITY",
+  "uk": "6. КІБЕРБЕЗПЕКА"
+ },
+ {
+  "before": 1,
+  "lead": "",
+  "en": "Access is protected with MFA and RBAC, and events are collected by the SIEM. The RTO is 4 hours and the RPO is 15 minutes.",
+  "uk": "Доступ захищено за допомогою MFA та RBAC, а події збирає SIEM. RTO становить 4 години, RPO — 15 хвилин."
+ },
+ {
+  "before": 1,
+  "lead": "",
+  "en": "The gateway runs software version 3.12 and has the address 192.168.10.25.",
+  "uk": "Шлюз працює з програмним забезпеченням версії 3.12 і має адресу 192.168.10.25."
+ },
+ {
+  "before": 1,
+  "lead": "",
+  "en": "7. CONCLUSIONS",
+  "uk": "7. ВИСНОВКИ"
+ },
+ {
+  "before": 1,
+  "lead": "",
+  "en": "A LOCA was not considered credible: its frequency is below 10⁻⁶ per year.",
+  "uk": "LOCA не вважали ймовірною: її частота нижча за 10⁻⁶ на рік."
+ },
+ {
+  "before": 1,
+  "lead": "",
+  "en": "7.3 Follow-up",
+  "uk": "7.3 Подальші дії"
+ },
+ {
+  "before": 1,
+  "lead": "",
+  "en": "The Chief Shift Supervisor shall report on the open items every 30 days. The next PSR is planned for 2036.",
+  "uk": "Начальник зміни звітує про відкриті питання кожні 30 днів. Наступну PSR заплановано на 2036 рік."
+ }
+]

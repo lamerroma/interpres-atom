@@ -22,11 +22,13 @@ import httpx
 import pytest
 
 import polyglot_client
+import polyglot_layout
 import text_adapter
 import translate_server as server
 from ollama_gateway.app import create_app
 from ollama_gateway.config import Client, Settings
 from tests.gateway.servers import ServerThread, free_port
+from tests.test_polyglot_layout import REFERENCE as REPORT_UK, SOURCE as REPORT_EN
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SERVICE = os.path.join(HERE, "..", "..", "polyglot_service")
@@ -473,7 +475,6 @@ def test_npp_terms_reach_the_prompt(ia, ollama, model):
         assert result["terms"]["in_prompt"] == result["terms"]["found"] >= len(case["terms"])
         # the fake model only echoes the text: nothing is "detected", nothing is replaced
         assert result["terms"]["detected"] == 0 and result["text"] == "UK " + case["text"]
-        assert result["missing_abbreviations"] == []        # RCS, ECCS are kept
         if case["id"] == "no-match":
             assert result["terms"]["found"] == 0
             assert "Reference" not in prompt and "IMPORTANT" not in prompt
@@ -508,8 +509,10 @@ def test_hy_mt3_paragraphs_stop_and_broken_answer(ia, ollama):
     text = "First part.\n\nSecond part.\n\nThird part."
     result = translate(ia, request(text, model=HY)).of("result")[0]
     assert result["text"] == "UK " + text and result["warnings"] == []
-    ollama.answer = lambda t: t.replace("\n\n", " ")
-    assert "Абзаців" in translate(ia, request(text, model=HY)).of("result")[0]["warnings"][0]
+    ollama.answer = lambda t: "Перша частина. Друга частина. Третя частина."
+    joined = translate(ia, request(text, model=HY)).of("result")[0]
+    assert joined["text"] == "Перша частина. Друга частина. Третя частина." and joined["status"] == "check"
+    assert "Межі рядків" in joined["warnings"][0]
 
     ollama.reset()
     ollama.broken = True
@@ -540,21 +543,135 @@ def test_profile_by_model_name():
 @needs_node
 def test_validation_warnings(ia, ollama):
     ollama.answer = lambda text: text
-    assert "збігається з оригіналом" in translate(ia).of("result")[0]["warnings"][0]
-    ollama.answer = lambda text: "Так"
+    assert "збігається з оригіналом" in " ".join(translate(ia).of("result")[0]["warnings"])
+    ollama.answer = lambda text: "Так."
     long = "The steam generator is tested before start-up of the unit."
-    assert "втрачено" in translate(ia, request(long)).of("result")[0]["warnings"][0]
+    result = translate(ia, request(long)).of("result")[0]
+    assert "втрачено" in result["warnings"][0] and result["status"] == "check"
     ollama.answer = lambda text: "Перший абзац."
-    warnings = translate(ia, request("First part.\n\nSecond.")).of("result")[0]["warnings"]
-    assert warnings == [polyglot_client.paragraph_warning("a\n\nb", "a")]
+    result = translate(ia, request("First part.\n\nThe second part of the text.")).of("result")[0]
+    assert result["status"] == "check" and "пропущено зміст" in result["warnings"][0]
     # cut by num_predict, or empty: Polyglot keeps the source text and says so
     ollama.done_reason = "length"
     result = translate(ia).of("result")[0]
     assert result["text"] == SOURCE and "ОРИГІНАЛ" in result["warnings"][0]
+    assert result["status"] == "partial"
+    assert translate(ia, request(mode="polyglot")).of("result")[0]["status"] == "partial"
     ollama.reset()
     ollama.answer = lambda text: ""
     result = translate(ia).of("result")[0]
-    assert result["text"] == SOURCE and "порожню" in result["warnings"][0]
+    assert result["text"] == SOURCE and "порожню" in " ".join(result["warnings"])
+    assert result["status"] == "partial"
+
+
+# ── layout and checks ───────────────────────────────────────────────────────
+class Report:
+    """The synthetic report in several parts, "translated" line by line."""
+
+    def __init__(self, copies=3):
+        pairs = [(line_en, line_uk) for line_en, line_uk in zip(REPORT_EN.split("\n"),
+                                                                REPORT_UK.split("\n"))]
+        self.lines = {a.strip(): b.strip() for a, b in pairs if a.strip()}
+        self.source = "\n\n\n".join([REPORT_EN] * copies)
+        self.target = "\n\n\n".join([REPORT_UK] * copies)
+
+    def flat(self, text):
+        """What TranslateGemma does: complete, but without blank lines."""
+        return "\n".join(self.lines[x.strip()] for x in text.split("\n") if x.strip())
+
+
+@needs_node
+@pytest.mark.parametrize("model", [MODEL, HY])
+def test_layout_of_a_long_text_is_restored(ia, ollama, model):
+    report = Report()
+    ollama.answer = report.flat
+    result = translate(ia, request(report.source, model=model)).of("result")[0]
+    assert result["chunks"] == len(ollama.calls()) > 1
+    assert result["text"] == report.target
+    assert (result["status"], result["warnings"], result["checks"]) == ("complete", [], [])
+    n = polyglot_layout.paragraph_count(report.source)
+    assert (result["structure"]["source"], result["structure"]["result"]) == (n, n)
+    assert result["structure"]["model"] == result["chunks"] and result["structure"]["restored"] > n / 2
+    # a part does not end with a heading or before the list it announces
+    for call in ollama.calls()[:-1]:
+        assert ollama.text_of(call["prompt"]).endswith((".", ";"))
+
+
+@needs_node
+def test_control_mode_keeps_the_text_and_only_reports(ia, ollama):
+    report = Report()
+    ollama.answer = report.flat
+    result = translate(ia, request(report.source, mode="polyglot")).of("result")[0]
+    parts = [report.flat(ollama.text_of(c["prompt"])) for c in ollama.calls()]
+    assert result["text"] == "\n\n".join(parts)
+    assert result["structure"]["restored"] == 0
+    assert result["structure"]["result"] == len(parts) < result["structure"]["source"]
+
+
+@needs_node
+def test_one_unfinished_part_is_a_partial_translation(ia, ollama):
+    report = Report()
+
+    def answer(text):
+        return "" if ollama.text_of(ollama.calls()[1]["prompt"] if len(ollama.calls()) > 1 else "") == text \
+            else report.flat(text)
+    ollama.answer = answer
+    result = translate(ia, request(report.source)).of("result")[0]
+    left = ollama.text_of(ollama.calls()[1]["prompt"])
+    assert result["status"] == "partial" and left in result["text"]
+    assert "Переклад неповний" in result["warnings"][0] and "абзаци" in result["warnings"][0]
+    assert result["text"].startswith(report.target[:500])
+
+
+@needs_node
+def test_changed_values_are_reported(ia, ollama):
+    ollama.answer = lambda text: "Тиск у першому контурі становить 17,9 кПа."
+    result = translate(ia).of("result")[0]
+    assert result["text"].endswith("17,9 кПа.")                    # nothing is corrected
+    assert result["status"] == "check"
+    assert result["checks"] == [{"kind": "numbers", "text": "абзац 1: 17.6 → 17,9"}]
+
+
+@needs_node
+def test_a_failed_check_does_not_lose_the_translation(ia):
+    with patch.object(server.polyglot_checks, "review", side_effect=RuntimeError):
+        result = translate(ia).of("result")[0]
+    assert result["text"] == "UK " + SOURCE and "не виконано" in result["warnings"][-1]
+
+
+@needs_node
+def test_stop_between_parts(ia, ollama):
+    report = Report()
+    ollama.answer, ollama.delay = report.flat, 0.002
+    client = session(ia)
+    run = Run(client, request(report.source))
+    wait_until(lambda: len(run.of("progress")) == 2, "the second part did not start")
+    client.post("/stop/" + run.wait_for("id")["text"])
+    assert not run.join().of("result") and not run.of("error")
+    wait_until(lambda: ollama.active == 0, "the model still works")
+    assert len(ollama.calls()) == 2
+
+
+@needs_node
+def test_parts_are_pieces_of_the_text():
+    code = ("const {splitText} = await import('./parts.mjs'); const {readFileSync} = await import('fs');"
+            "const {texts, max} = JSON.parse(readFileSync(0, 'utf8'));"
+            "console.log(JSON.stringify(texts.map(t => splitText(t, max))))")
+    line = "The pump is stopped and the valve is closed. "
+    texts = [REPORT_EN, "  short\n", line * 40, "x" * 1000, "😀" * 400, "word " * 300,
+             "\r\n\r\n".join([line.strip()] * 20), "- item\n" * 200, "Title\n\n" * 100,
+             "\n".join([line.strip()] * 12 + ["HEADING", ""] + [line.strip()] * 12)]
+    out = subprocess.run([NODE, "--input-type=module", "-e", code], cwd=SERVICE, text=True,
+                         input=json.dumps({"texts": texts, "max": 600}), capture_output=True, timeout=20)
+    for text, parts in zip(texts, json.loads(out.stdout), strict=True):
+        pos = 0
+        for part in parts:
+            at = text.index(part, pos)
+            assert not text[pos:at].strip() and 0 < len(part) and part == part.strip()
+            assert len(part.encode("utf-16-le")) // 2 <= 600
+            pos = at + len(part)
+        assert not text[pos:].strip()
+    assert not any(p.endswith("HEADING") for p in json.loads(out.stdout)[-1])
 
 
 # ── queue ───────────────────────────────────────────────────────────────────
@@ -700,7 +817,8 @@ def test_page_in_a_browser(ia, ollama):
     assert "рядок 1" in seen["bad_glossary"]
     assert seen["result"] == "Тиск 17,6 МПа, клапан <b>K-101</b>."      # text, not HTML
     assert "Час перекладу" in seen["metrics"] and MODEL in seen["metrics"]
-    assert "Абзаців" in seen["warnings"]
+    assert "Абревіатури, MSIV" in seen["warnings"] and "абзаців:" in seen["metrics"]
+    assert seen["status"] == "Готово, є попередження"
     assert "знайдено в оригіналі" in seen["terms"] and "K-101" not in seen["terms"]
     assert "valve → клапан" not in seen["review"] and "MSIV →" in seen["review"]
     assert seen["stopped"] == "Зупинено"

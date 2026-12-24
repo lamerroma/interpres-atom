@@ -75,7 +75,7 @@
   </header>
 
   <div class="note"><strong>Експериментальна сторінка.</strong> Текст перекладає рушій Polyglot
-    <span id="version"></span>. Результат показано без обробки Interpres-Atom: числа й терміни не виправляються,
+    <span id="version"></span>. Interpres-Atom відновлює лише межі рядків і маркери списків: числа й терміни не виправляються,
     тому перевіряйте їх уважно. Тексти й глосарій із цієї сторінки не зберігаються.</div>
 
   <div class="card">
@@ -207,12 +207,14 @@ function working(on) {
 
 const PROFILES = {'control': 'Polyglot без змін', 'polyglot': 'Polyglot', 'hy-mt3': 'шаблон Tencent Hy-MT3'};
 
-function showTerms(t, abbreviations) {
+const CHECKS = {numbers: 'Числа, ', units: 'Одиниці, ', designations: 'Позначення, ',
+                abbreviations: 'Абревіатури, ', more: 'І '};
+
+function showTerms(t) {
   $('term-counts').textContent = `Глосарій: завантажено ${t.loaded} · знайдено в оригіналі ${t.found}`
     + ` · передано моделі ${t.in_prompt} · виявлено в перекладі ${t.detected} · перевірити ${t.review.length}`;
   const lines = t.review.map(r => `${r.source} → ${r.target}: `
     + (r.in_prompt ? 'не виявлено в перекладі' : 'не передано моделі й не виявлено в перекладі'));
-  lines.push(...abbreviations.map(a => `${a}: абревіатури немає в перекладі`));
   $('review').replaceChildren(...lines.map(text => {
     const li = document.createElement('li'); li.textContent = text; return li;
   }));
@@ -221,22 +223,25 @@ function showTerms(t, abbreviations) {
 }
 
 function showResult(e) {
-  showTerms(e.terms, e.missing_abbreviations);
+  showTerms(e.terms);
   $('result').className = '';
   $('result').textContent = e.text;
   $('copy').hidden = false;
   const own = Math.max(0, e.duration_ms - e.queue_ms);
   const parts = [`очікування в черзі: ${sec(e.queue_ms)}`, `частин: ${e.chunks}`,
                  `модель: ${e.model}`, `запит: ${PROFILES[e.profile] || e.profile}`];
+  const s = e.structure;
+  if (s) parts.push(`абзаців: ${s.result} з ${s.source}` + (s.restored ? `, меж відновлено: ${s.restored}` : ''));
   if (e.ctx_used) parts.push(`контекст: ${e.ctx_used} з ${e.num_ctx} токенів`);
   if (e.eval_ms > 0) parts.unshift(`${(e.output_tokens / e.eval_ms * 1000).toFixed(0)} токенів/с`);
   const strong = document.createElement('strong');
   strong.textContent = 'Час перекладу: ' + sec(own);
   $('metrics').replaceChildren(strong, ' · ' + parts.join(' · '));
-  $('warnings').replaceChildren(...e.warnings.map(w => {
+  $('warnings').replaceChildren(...[...e.warnings, ...e.checks.map(c => CHECKS[c.kind] + c.text)].map(w => {
     const li = document.createElement('li'); li.textContent = w; return li;
   }));
-  setStatus(e.warnings.length ? 'Готово, є попередження' : 'Готово', 'success');
+  if (e.status === 'partial') setStatus('Переклад неповний, перевірте попередження', 'error');
+  else setStatus(e.status === 'check' ? 'Готово, є попередження' : 'Готово', 'success');
 }
 
 async function run() {

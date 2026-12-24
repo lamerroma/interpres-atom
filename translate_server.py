@@ -74,8 +74,10 @@ import glossary as glossary_mod
 import postprocess
 import request_limits
 import ooxml_limits
+import polyglot_checks
 import polyglot_client
 import polyglot_glossary
+import polyglot_layout
 from job_stream import JobStream
 from ollama_gateway.budget import BudgetExceeded, MemoryBudget
 import error_codes
@@ -4988,6 +4990,38 @@ def _polyglot_terms(req: "PolyglotRequest"):
     return len(terms), found, entries
 
 
+def _polyglot_result(req: "PolyglotRequest", event: dict) -> dict:
+    """The text with the line boundaries of the source, and what to check.
+    In the control mode the text stays exactly as Polyglot returned it."""
+    lang_from, lang_to = LANG_MAP[req.lang_from], LANG_MAP[req.lang_to]
+    warnings = polyglot_client.warnings_uk(event["warnings"])
+    partial = polyglot_client.left_in_source(event["warnings"])
+    try:
+        if event.get("parts"):
+            layout = polyglot_layout.restore(req.text, event["parts"], lang_from, lang_to)
+        else:
+            layout = polyglot_layout.inspect(req.text, event["text"], lang_from, lang_to)
+        # every known equivalent counts, also of a glossary that is switched off
+        own = [polyglot_glossary.Term(t.source.strip(), t.target.strip(),
+                                      tuple(t.source_variants), tuple(t.target_variants))
+               for t in req.glossary]
+        shared = [polyglot_glossary.Term(e.en, e.uk, origin=polyglot_glossary.SHARED)
+                  for e in GLOSSARY.entries]
+        report = polyglot_checks.review(
+            layout, lang_from, lang_to,
+            polyglot_glossary.combine(own, _NPP_TERMS, shared, lang_from, lang_to))
+    except Exception as e:          # a finished translation is not lost for a check
+        log.error("Polyglot result not checked: %s", error_codes.describe(e))
+        return {"text": event["text"], "status": "partial" if partial else "check",
+                "warnings": warnings + ["Автоматичну перевірку не виконано: перевірте весь текст."],
+                "checks": [], "structure": None}
+    return {"text": layout.text, "status": "partial" if partial else
+            "check" if warnings and report.status == "complete" else report.status,
+            "warnings": report.warnings + warnings, "checks": report.checks,
+            "structure": {"source": layout.paragraphs, "model": layout.model_paragraphs,
+                          "result": layout.result_paragraphs, "restored": layout.restored}}
+
+
 def _polyglot_in_prompt(found, entries, indexes) -> set:
     """Indexes into ``found`` of the terms the service put into a prompt."""
     sent = {entries[i]["source"].lower() for i in indexes}
@@ -5036,7 +5070,8 @@ def polyglot_info():
 @app.post("/polyglot/translate")
 def polyglot_translate(req: PolyglotRequest, request: Request):
     """SSE: id, queue, progress, delta, then result or error, then done.
-    The result is Polyglot's own, without post-processing.  Logs carry no text."""
+    The words are Polyglot's own; only line boundaries are put back
+    (``_polyglot_result``).  Logs carry no text."""
     if not _polyglot_enabled():
         return JSONResponse({"error": "not found"}, status_code=404)
     request_id, stop_event, rejected = _start_job(request, KIND_TEXT)
@@ -5100,18 +5135,13 @@ def polyglot_translate(req: PolyglotRequest, request: Request):
                             yield sse({"type": "delta", "text": event["text"]})
                         elif kind == "result":
                             final_status = "success"
-                            warnings = polyglot_client.warnings_uk(event["warnings"])
-                            lost = polyglot_client.paragraph_warning(req.text, event["text"])
+                            result = _polyglot_result(req, event)
                             yield sse({
-                                "type": "result", "text": event["text"],
-                                "warnings": warnings + ([lost] if lost else []),
+                                "type": "result", **result,
                                 "terms": polyglot_glossary.report(
                                     loaded, found, _polyglot_in_prompt(
                                         found, entries, event["terms_in_prompt"]),
-                                    event["text"], LANG_MAP[req.lang_to]),
-                                "missing_abbreviations":
-                                    polyglot_glossary.missing_abbreviations(
-                                        req.text, event["text"], found),
+                                    result["text"], LANG_MAP[req.lang_to]),
                                 **{k: event[k] for k in (
                                     "model", "chunks", "duration_ms", "queue_ms",
                                     "output_tokens", "eval_ms", "ctx_used", "num_ctx",

@@ -4,3 +4,4 @@
 !polyglot_service/server.mjs
 !polyglot_service/gateway.mjs
 !polyglot_service/profiles.mjs
+!polyglot_service/parts.mjs
