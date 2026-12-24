@@ -1,12 +1,21 @@
 en,uk,domain,note,en_variants,uk_variants
 coolant,теплоносій,nuclear,,,
-feedwater,живильна вода,nuclear,,feed water,
+feedwater,живильна вода,nuclear,не питна вода,feed water,
 feedwater distribution header,колектор живильної води,nuclear,,feed water distribution header|feedwater header,
-runback,розвантаження,nuclear,,run-back|run back,
-MSIV,головний паровий відсічний клапан,nuclear,,main steam isolation valve,
+runback,розвантаження,nuclear,,run-back|run back,зниження потужності
+MSIV,головний паровий відсічний клапан,nuclear,,main steam isolation valve,відсічна арматура|відсічний клапан
+isolation valve,відсічна арматура,nuclear,не запобіжна арматура,,відсічний клапан
+safety valve,запобіжний клапан,nuclear,не відсічна арматура,,запобіжна арматура
 interlock,блокування,nuclear,,,
 Chief Shift Supervisor,начальник зміни,nuclear,,,
 spent fuel pool,басейн витримки відпрацьованого ядерного палива,nuclear,,,
-suspension of permit,призупинення дії дозволу,nuclear,,suspension of the permit|permit suspension,
+suspension of permit,призупинення дії дозволу,nuclear,не скасування дозволу,suspension of the permit|permit suspension,призупинення дозволу
 RCS,перший контур,nuclear,,reactor coolant system,система теплоносія реактора
-ECCS,САОЗ,nuclear,повна назва є в nuclear_en_uk.csv,,система аварійного охолодження активної зони
+ECCS,САОЗ,nuclear,,,система аварійного охолодження активної зони
+emergency core cooling system,система аварійного охолодження активної зони (САОЗ),nuclear,,,система аварійного охолодження активної зони|САОЗ
+small-break LOCA,аварія з малою течею теплоносія,nuclear,,SBLOCA|small-break loss-of-coolant accident,
+NDE,неруйнівний контроль,nuclear,НК,non-destructive examination|nondestructive examination,НК
+I&C,КВПіА,nuclear,залежно від контексту: див. I&C system,I&amp;C,АСУ ТП|контрольно-вимірювальні прилади й автоматика
+I&C system,АСУ ТП,nuclear,,I&amp;C system|instrumentation and control system,КВПіА
+scheduled outage,планова зупинка,nuclear,,planned outage,
+fuel reload,перевантаження палива,nuclear,,fuel reloading|refuelling|refueling,

@@ -145,7 +145,10 @@ async function runJob(job, credential, signal, emit) {
   const started = Date.now();
   const results = [];
   // one by one: which translation belongs to which part stays known
-  for (const text of profile ? parts : [job.text]) results.push(await run(text));
+  for (const text of profile ? parts : [job.text]) {
+    if (signal.aborted) throw new ServiceError("cancelled");     // no next part after a stop
+    results.push(await run(text));
+  }
   const s = client.stats;
   emit({
     type: "result",

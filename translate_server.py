@@ -96,7 +96,8 @@ CONFIG_FILE = os.environ.get("INTERPRES_CONFIG_FILE") or os.path.join(
 
 DEFAULTS = {
     "base_url":        "http://127.0.0.1:11434/v1",
-    "model":           "rinex20/translategemma3:12b",
+    "model":           "rinex20/translategemma3:12b",         # documents
+    "polyglot_model":  "hf.co/tencent/Hy-MT3-7B-GGUF:Q8_0",   # text, chosen first on the page
     "max_tokens":      4096,
     "llm_timeout":     180,
     "chunk_size":      3000,
@@ -2416,8 +2417,7 @@ USER_HTML = r"""<!DOCTYPE html>
 
   <div class="card">
     <div class="tabs">
-      <button class="tab active" onclick="showTab('text')">Текст</button>
-      <button class="tab" onclick="showTab('file')">Файл</button><!--POLYGLOT_TAB-->
+      <!--TEXT_AND_FILE_TABS-->
     </div>
 
     <div id="panel-text" class="panel active">
@@ -3520,8 +3520,12 @@ ADMIN_HTML = r"""<!DOCTYPE html>
             <input type="text" id="cfg_base_url" placeholder="http://127.0.0.1:11434/v1" required>
           </div>
           <div class="full">
-            <label>Модель</label>
+            <label>Модель для документів</label>
             <input type="text" id="cfg_model" placeholder="назва моделі" required>
+          </div>
+          <div class="full">
+            <label>Модель за замовчуванням для тексту (Polyglot)</label>
+            <input type="text" id="cfg_polyglot_model" placeholder="назва моделі" required>
           </div>
           <div>
             <label>Макс. токенів</label>
@@ -3890,6 +3894,7 @@ function collectCfg() {
   return {
     base_url:      document.getElementById('cfg_base_url').value.trim(),
     model:         document.getElementById('cfg_model').value.trim(),
+    polyglot_model: document.getElementById('cfg_polyglot_model').value.trim(),
     max_tokens:    parseInt(document.getElementById('cfg_max_tokens').value),
     llm_timeout:   parseInt(document.getElementById('cfg_llm_timeout').value),
     chunk_size:    parseInt(document.getElementById('cfg_chunk_size').value),
@@ -4102,6 +4107,7 @@ function switchFormatTab(tab, btn) {
 function applyCfg(cfg) {
   document.getElementById('cfg_base_url').value      = cfg.base_url      ?? '';
   document.getElementById('cfg_model').value         = cfg.model         ?? '';
+  document.getElementById('cfg_polyglot_model').value = cfg.polyglot_model ?? '';
   document.getElementById('cfg_max_tokens').value    = cfg.max_tokens    ?? 4096;
   document.getElementById('cfg_llm_timeout').value   = cfg.llm_timeout   ?? 180;
   document.getElementById('cfg_chunk_size').value    = cfg.chunk_size    ?? 3000;
@@ -4280,6 +4286,8 @@ class ConfigUpdate(BaseModel):
 
     base_url: str = Field(min_length=1, max_length=2048)
     model: str = Field(min_length=1, max_length=256)
+    # left out by older clients: the value stays as it is
+    polyglot_model: str = Field(default="", max_length=256)
     max_tokens: int = Field(ge=128, le=32000)
     llm_timeout: int = Field(ge=10, le=600)
     chunk_size: int = Field(ge=500, le=20000)
@@ -4310,9 +4318,11 @@ def static_file(name: str):
 
 @app.get("/", response_class=HTMLResponse)
 def index():
-    # the experimental page opens in its own browser tab: the text and the
-    # finished files of this page stay, and the engines can be compared
-    return USER_HTML.replace("<!--POLYGLOT_TAB-->", _POLYGLOT_TAB if _polyglot_enabled() else "")
+    if not _polyglot_enabled():
+        return USER_HTML.replace("<!--TEXT_AND_FILE_TABS-->", _TABS)
+    return (USER_HTML.replace("<!--TEXT_AND_FILE_TABS-->", _POLYGLOT_TABS)
+            .replace('id="panel-text" class="panel active"', 'id="panel-text" class="panel"')
+            .replace('id="panel-file" class="panel"', 'id="panel-file" class="panel active"'))
 
 
 @app.get("/admin", response_class=HTMLResponse)
@@ -4538,6 +4548,7 @@ def get_defaults():
 def post_config(data: ConfigUpdate):
     global CFG
     updates = data.model_dump()
+    updates["polyglot_model"] = data.polyglot_model.strip() or CFG.get("polyglot_model", "")
     CFG = {**CFG, **updates}
     try:
         save_config(CFG)
@@ -4887,23 +4898,26 @@ def translate(req: TranslateRequest, request: Request):
     return JobStream(generate())
 
 
-# ── Experimental Polyglot engine (docs/v2/adapters/POLYGLOT.md) ─────────────
-# A second text engine for comparison: Polyglot MCP as a library inside the
-# internal Node.js service ``polyglot_service/``.  Its page and API exist only
-# while the switch is on.  Every model call goes through the Ollama Gateway
+# ── Polyglot: the text engine of 2.0 (docs/v2/adapters/POLYGLOT.md) ─────────
+# Polyglot MCP as a library inside the internal Node.js service
+# ``polyglot_service/``.  Every model call goes through the Ollama Gateway
 # with a credential made here for each job; without a gateway it refuses.
-_POLYGLOT_TAB = ('\n      <a class="tab" href="/polyglot" target="interpres-polyglot">'
-                 'Polyglot (експеримент)</a>')
+_TABS = """<button class="tab active" onclick="showTab('text')">Текст</button>
+      <button class="tab" onclick="showTab('file')">Файл</button>"""
+# the text page opens in a browser tab of its own: finished files stay here
+_POLYGLOT_TABS = """<a class="tab" href="/polyglot" target="interpres-polyglot">Текст</a>
+      <button class="tab active" onclick="showTab('file')">Файл</button>"""
 _POLYGLOT_HEADERS = {"Cache-Control": "no-store"}
 
 
 def _polyglot_enabled() -> bool:
     """INTERPRES_POLYGLOT overrides ``polyglot_enabled`` in
-    translator_config.json; off by default."""
+    translator_config.json.  Default: on wherever the gateway is set up; if
+    the service does not answer, the page says so and nothing takes its place."""
     value = os.environ.get("INTERPRES_POLYGLOT", "").strip().lower()
     if value:
         return value in ("1", "true", "yes", "on")
-    return CFG.get("polyglot_enabled") is True
+    return CFG.get("polyglot_enabled", _GATEWAY_CONFIGURED) is True
 
 
 def _load_polyglot():
@@ -4997,29 +5011,30 @@ def _polyglot_result(req: "PolyglotRequest", event: dict) -> dict:
     warnings = polyglot_client.warnings_uk(event["warnings"])
     partial = polyglot_client.left_in_source(event["warnings"])
     try:
-        if event.get("parts"):
-            layout = polyglot_layout.restore(req.text, event["parts"], lang_from, lang_to)
-        else:
-            layout = polyglot_layout.inspect(req.text, event["text"], lang_from, lang_to)
         # every known equivalent counts, also of a glossary that is switched off
         own = [polyglot_glossary.Term(t.source.strip(), t.target.strip(),
                                       tuple(t.source_variants), tuple(t.target_variants))
                for t in req.glossary]
         shared = [polyglot_glossary.Term(e.en, e.uk, origin=polyglot_glossary.SHARED)
                   for e in GLOSSARY.entries]
-        report = polyglot_checks.review(
-            layout, lang_from, lang_to,
-            polyglot_glossary.combine(own, _NPP_TERMS, shared, lang_from, lang_to))
+        reference = polyglot_glossary.combine(own, _NPP_TERMS, shared, lang_from, lang_to)
+        if event.get("parts"):
+            layout = polyglot_layout.restore(req.text, event["parts"], lang_from, lang_to, reference)
+        else:
+            layout = polyglot_layout.inspect(req.text, event["text"], lang_from, lang_to, reference)
+        report = polyglot_checks.review(layout, lang_from, lang_to, reference)
     except Exception as e:          # a finished translation is not lost for a check
         log.error("Polyglot result not checked: %s", error_codes.describe(e))
         return {"text": event["text"], "status": "partial" if partial else "check",
                 "warnings": warnings + ["Автоматичну перевірку не виконано: перевірте весь текст."],
-                "checks": [], "structure": None}
+                "checks": [], "structure": None, "completeness": "lost" if partial else "unconfirmed"}
     return {"text": layout.text, "status": "partial" if partial else
             "check" if warnings and report.status == "complete" else report.status,
+            "completeness": "lost" if partial else report.completeness,
             "warnings": report.warnings + warnings, "checks": report.checks,
             "structure": {"source": layout.paragraphs, "model": layout.model_paragraphs,
-                          "result": layout.result_paragraphs, "restored": layout.restored}}
+                          "result": layout.result_paragraphs, "restored": layout.restored,
+                          "lost": report.lost_lines}}
 
 
 def _polyglot_in_prompt(found, entries, indexes) -> set:
@@ -5043,7 +5058,7 @@ def polyglot_info():
     if not _polyglot_enabled():
         return JSONResponse({"error": "not found"}, status_code=404)
     body = {"ok": False, "version": None, "languages": [], "models": [],
-            "current": CFG.get("model", ""), "max_chars": int(CFG.get("max_chars", 30000)),
+            "current": CFG.get("polyglot_model", ""), "max_chars": int(CFG.get("max_chars", 30000)),
             "shared_glossary": len(GLOSSARY) if GLOSSARY_ENABLED else 0,
             "npp_glossary": len(_NPP_TERMS), "error": None}
     try:

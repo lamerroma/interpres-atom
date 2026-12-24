@@ -22,7 +22,7 @@ with open("secrets/docutranslate_gateway_token", "w") as f:
 with open("secrets/polyglot_gateway_token", "w") as f:
     f.write(pg + "\n")
 # Interpres-Atom: text + its v1 document engines (PDF, TXT...); DocuTranslate:
-# documents only; Polyglot (experimental, compose.polyglot.yaml): text only
+# documents only; Polyglot: text only
 with open("secrets/gateway_clients.json", "w") as f:
     json.dump([{"name": "interpres", "token": ia, "kinds": ["text", "file"]},
                {"name": "docutranslate", "token": dt, "kinds": ["file"]},

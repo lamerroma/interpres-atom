@@ -1,4 +1,4 @@
-"""Experimental Polyglot engine, end to end (docs/v2/adapters/POLYGLOT.md).
+"""Polyglot text engine, end to end (docs/v2/adapters/POLYGLOT.md).
 
 Real processes on 127.0.0.1: a fake Ollama, the real gateway, the real Node.js
 service with the real Polyglot 1.14.0, and Interpres-Atom.  Synthetic texts
@@ -27,6 +27,7 @@ import text_adapter
 import translate_server as server
 from ollama_gateway.app import create_app
 from ollama_gateway.config import Client, Settings
+from tests import test_polyglot_checks
 from tests.gateway.servers import ServerThread, free_port
 from tests.test_polyglot_layout import REFERENCE as REPORT_UK, SOURCE as REPORT_EN
 
@@ -272,15 +273,24 @@ def error_of(run: Run) -> str:
 
 
 # ── switch ──────────────────────────────────────────────────────────────────
-def test_page_is_off_by_default(monkeypatch):
+def test_text_engine_wherever_the_gateway_is_set_up(monkeypatch):
     from starlette.testclient import TestClient
     monkeypatch.delenv("INTERPRES_POLYGLOT", raising=False)
     client = TestClient(server.app)
-    assert "polyglot_enabled" not in server.DEFAULTS
-    assert client.get("/polyglot").status_code == 404
-    assert client.get("/polyglot/info").status_code == 404
-    assert client.post("/polyglot/translate", json=request()).status_code == 404
-    assert 'href="/polyglot"' not in client.get("/").text
+    with patch.object(server, "_GATEWAY_CONFIGURED", False):
+        assert client.get("/polyglot").status_code == 404
+        assert client.get("/polyglot/info").status_code == 404
+        assert client.post("/polyglot/translate", json=request()).status_code == 404
+        page = client.get("/").text
+        assert 'href="/polyglot"' not in page and "showTab('text')" in page
+        assert 'id="panel-text" class="panel active"' in page
+    with patch.object(server, "_GATEWAY_CONFIGURED", True):
+        assert "Переклад тексту" in client.get("/polyglot").text
+        page = client.get("/").text
+        # the page of the documents: the former text engine has no tab there
+        assert 'href="/polyglot"' in page and "onclick=\"showTab('text')" not in page
+        assert 'id="panel-text" class="panel"' in page
+        assert 'id="panel-file" class="panel active"' in page
 
 
 def test_switch_in_config_and_environment(monkeypatch):
@@ -289,9 +299,24 @@ def test_switch_in_config_and_environment(monkeypatch):
     client = TestClient(server.app)
     with patch.dict(server.CFG, {"polyglot_enabled": True}):
         assert 'href="/polyglot"' in client.get("/").text
-        assert "Експериментальна сторінка" in client.get("/polyglot").text
         monkeypatch.setenv("INTERPRES_POLYGLOT", "0")       # the environment wins
         assert client.get("/polyglot").status_code == 404
+
+
+def test_default_model_is_a_setting_of_its_own(monkeypatch):
+    from starlette.testclient import TestClient
+    assert server.DEFAULTS["polyglot_model"] == HY
+    assert server.DEFAULTS["model"] == "rinex20/translategemma3:12b"       # documents
+    monkeypatch.setenv("INTERPRES_POLYGLOT", "1")
+    values = {k: server.DEFAULTS[k] for k in server.ConfigUpdate.model_fields}
+    client = TestClient(server.app)
+    with patch.object(server, "CFG", dict(server.DEFAULTS)), patch.object(server, "save_config") as save:
+        assert client.get("/polyglot/info").json()["current"] == HY
+        server.post_config(server.ConfigUpdate(**{**values, "polyglot_model": MODEL}))
+        assert client.get("/polyglot/info").json()["current"] == MODEL
+        del values["polyglot_model"]                        # an older client
+        server.post_config(server.ConfigUpdate(**values))
+        assert server.CFG["polyglot_model"] == MODEL and save.call_count == 2
 
 
 def test_without_gateway_it_refuses(monkeypatch):
@@ -512,7 +537,7 @@ def test_hy_mt3_paragraphs_stop_and_broken_answer(ia, ollama):
     ollama.answer = lambda t: "Перша частина. Друга частина. Третя частина."
     joined = translate(ia, request(text, model=HY)).of("result")[0]
     assert joined["text"] == "Перша частина. Друга частина. Третя частина." and joined["status"] == "check"
-    assert "Межі рядків" in joined["warnings"][0]
+    assert "об'єднала" in joined["warnings"][0]
 
     ollama.reset()
     ollama.broken = True
@@ -550,7 +575,7 @@ def test_validation_warnings(ia, ollama):
     assert "втрачено" in result["warnings"][0] and result["status"] == "check"
     ollama.answer = lambda text: "Перший абзац."
     result = translate(ia, request("First part.\n\nThe second part of the text.")).of("result")[0]
-    assert result["status"] == "check" and "пропущено зміст" in result["warnings"][0]
+    assert result["status"] == "partial" and "The second part" in result["warnings"][0]
     # cut by num_predict, or empty: Polyglot keeps the source text and says so
     ollama.done_reason = "length"
     result = translate(ia).of("result")[0]
@@ -650,6 +675,38 @@ def test_stop_between_parts(ia, ollama):
     assert not run.join().of("result") and not run.of("error")
     wait_until(lambda: ollama.active == 0, "the model still works")
     assert len(ollama.calls()) == 2
+    # the queue is free: the next job of another user gets its turn
+    ollama.delay, ollama.answer = 0.0, lambda text: "Насос зупинено."
+    assert translate(ia, request("The pump is stopped.")).of("result")[0]["status"] == "complete"
+    assert len(ollama.calls()) == 3
+
+
+@needs_node
+def test_stopped_job_lets_the_waiting_one_start(ia, ollama):
+    ollama.delay = 0.1
+    client = session(ia)
+    first = Run(client, request("Valve " * 100))
+    first.wait_for("delta")
+    second = Run(session(ia), request("Pump"))
+    assert second.wait_for("queue")["ahead"] >= 1
+    client.post("/stop/" + first.wait_for("id")["text"])
+    assert not first.join().of("result")
+    assert second.join().of("result")[0]["text"] == "UK Pump"
+    assert ollama.disconnects == 1
+    wait_until(lambda: len(server._active) == 0, "a job is still registered")
+
+
+@needs_node
+@pytest.mark.parametrize("model", [MODEL, HY])
+def test_lost_list_item_is_a_partial_translation(ia, ollama, model):
+    source, text = test_polyglot_checks.LostListItemTests.texts(drop=(2,))
+    ollama.answer = lambda _: text
+    result = translate(ia, request(source, model=model)).of("result")[0]
+    assert (result["status"], result["completeness"]) == ("partial", "lost")
+    assert "Non-Destructive Examination (NDE)" in result["warnings"][0]
+    assert result["structure"]["lost"] == 1
+    assert result["text"].split() == text.split()                  # nothing is filled in
+    assert len(ollama.calls("/api/generate") + ollama.calls("/api/chat")) == 1      # nothing is repeated
 
 
 @needs_node
@@ -776,7 +833,10 @@ def test_address_that_is_not_the_gateway_gets_nothing(ollama, gateway):
     ollama.reset()
     with polyglot_service(ollama.url) as svc, app(gateway.url, svc) as srv:
         assert "справжність" in error_of(translate(srv))
-    assert [p for _, p, _, _ in ollama.requests] == ["/gateway/v1/identity"]
+    # a status request through the real gateway may arrive in the meantime
+    assert [p for _, p, _, _ in ollama.requests
+            if p not in ("/api/ps", "/api/version")] == ["/gateway/v1/identity"]
+    assert ollama.calls() == ollama.calls("/api/chat") == []
     assert PG not in json.dumps(ollama.requests)
 
 
@@ -809,19 +869,25 @@ def test_service_dies_during_a_job(ollama, gateway):
                     reason="playwright not installed")
 def test_page_in_a_browser(ia, ollama):
     ollama.delay = 0.05
-    ollama.answer = lambda text: "Тиск 17,6 МПа, клапан <b>K-101</b>."
+    source, lost = test_polyglot_checks.LostListItemTests.texts(drop=(2,))
+    ollama.answer = lambda text: lost if "NDE" in text else "Тиск 17,6 МПа, клапан <b>K-101</b>."
     script = os.path.join(HERE, "..", "ui", "polyglot_ui_check.cjs")
-    run = subprocess.run([NODE, script, ia.url], capture_output=True, text=True, timeout=90)
+    banner = {"active": True, "id": "1", "text": "<b>Планові роботи</b>", "level": "info", "dismissible": True}
+    with patch.object(server.ANNOUNCEMENT, "public", return_value=banner):
+        run = subprocess.run([NODE, script, ia.url, source, MODEL], capture_output=True, text=True, timeout=90)
     assert run.returncode == 0, run.stderr[-2000:]
     seen = json.loads(run.stdout.strip().splitlines()[-1])
     assert "рядок 1" in seen["bad_glossary"]
     assert seen["result"] == "Тиск 17,6 МПа, клапан <b>K-101</b>."      # text, not HTML
     assert "Час перекладу" in seen["metrics"] and MODEL in seen["metrics"]
     assert "Абревіатури, MSIV" in seen["warnings"] and "абзаців:" in seen["metrics"]
-    assert seen["status"] == "Готово, є попередження"
+    assert seen["status"] == "Перекладено, але повноту не підтверджено: перевірте попередження"
     assert "знайдено в оригіналі" in seen["terms"] and "K-101" not in seen["terms"]
     assert "valve → клапан" not in seen["review"] and "MSIV →" in seen["review"]
-    assert seen["stopped"] == "Зупинено"
+    assert seen["stopped"] == "Зупинено: показано лише частину перекладу, без перевірок"
+    assert seen["default_model"] == HY
+    assert seen["lost"] == ["Переклад неповний, перевірте попередження", "error"]
+    assert seen["announcement"] == "<b>Планові роботи</b>"
     assert seen["stored"] == 0 and seen["errors"] == []
 
 

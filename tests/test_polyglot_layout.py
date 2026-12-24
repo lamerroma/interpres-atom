@@ -64,12 +64,15 @@ class RestoreTests(unittest.TestCase):
         self.assertEqual(layout.result_paragraphs, 28)
         self.assertEqual([u.paragraph for u in layout.units if not u.matched], [9])
 
-    def test_without_anchors_nothing_is_guessed(self):
+    def test_a_joined_line_is_not_split_but_the_gaps_are_right(self):
         source = "The pump runs.\n\nThe valve is open.\n\nThe tank is full."
         text = "Насос працює. Клапан відкрито.\nБак повний."
         layout = restore(source, text)
-        self.assertEqual((layout.text, layout.restored), (text, 0))
+        self.assertEqual((layout.text, layout.restored), ("Насос працює. Клапан відкрито.\n\nБак повний.", 1))
         self.assertFalse(layout.units[0].matched)
+        # different gaps: it is not known which one belongs here
+        mixed = source.replace("\n\nThe tank", "\nThe tank")
+        self.assertEqual((restore(mixed, text).text, restore(mixed, text).restored), (text, 0))
 
     def test_same_number_of_lines_but_shifted(self):
         """Two lines joined and another one split: the figures give it away."""

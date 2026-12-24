@@ -28,6 +28,7 @@ from polyglot_layout import Layout, Unit
 from text_adapter import quantities
 
 COMPLETE, CHECK, PARTIAL = "complete", "check", "partial"
+UNCONFIRMED, LOST = "unconfirmed", "lost"
 MAX_CHECKS = 60
 
 # Cyrillic letters that look like Latin ones
@@ -39,6 +40,10 @@ _CYRILLIC = frozenset(("uk", "ru", "bg", "sr", "mk", "be"))
 @dataclass
 class Report:
     status: str = COMPLETE
+    # "complete", "unconfirmed" (it cannot be told) or "lost"; the first only
+    # means that no loss was found
+    completeness: str = COMPLETE
+    lost_lines: int = 0                 # confirmed: lines of the source without a translation
     warnings: list[str] = field(default_factory=list)   # completeness, layout
     checks: list[dict] = field(default_factory=list)    # {"kind", "text"}
 
@@ -133,6 +138,9 @@ _ISO_DATE = re.compile(r"(?<![\w.\-])(\d{4})-(\d\d)-(\d\d)(?![\w\-])")
 _DATE = re.compile(r"(?<![\w.])(\d\d?)\.(\d\d?)\.(\d{4})(?![\w]|\.\d)")
 
 
+_MARKS = str.maketrans("", "", "., \u00a0\u2009\u202f")
+
+
 def _date(day: str, month: str, year: str) -> str:
     return f" {int(day)} ; {int(month)} ; {year} "
 
@@ -160,10 +168,15 @@ def _plain_numbers(text: str) -> str:
 
 def _pairs(missing: list[str], extra: list[str]) -> str:
     if len(missing) == len(extra) == 1:
-        return f"{missing[0]} → {extra[0]}"
+        a, b = missing[0], extra[0]
+        note = ""
+        if a != b and a.translate(_MARKS) == b.translate(_MARKS):
+            # "1,248" and "1.248": thousands or a decimal fraction
+            note = " (неоднозначно: ті самі цифри, інший розділювач)"
+        return f"{a} → {b}{note}"
     out = []
     if missing:
-        out.append("немає " + ", ".join(missing))
+        out.append("немає " + ", ".join(missing) + ("" if extra else " (точне число втрачено)"))
     if extra:
         out.append("зайве " + ", ".join(extra))
     return "; ".join(out)
@@ -177,11 +190,45 @@ def _blank(pattern: re.Pattern, text: str) -> str:
     return text
 
 
+# units ``quantities`` does not know; that module also serves the documents
+_DATA_UNITS = {
+    "B": "B Б", "kB": "kB KB кБ КБ", "MB": "MB МБ", "GB": "GB ГБ", "TB": "TB ТБ", "PB": "PB ПБ",
+    "KiB": "KiB КіБ", "MiB": "MiB МіБ", "GiB": "GiB ГіБ", "TiB": "TiB ТіБ",
+    "kbit/s": "kbit/s kbps Kbps кбіт/с Кбіт/с", "Mbit/s": "Mbit/s Mbps Мбіт/с",
+    "Gbit/s": "Gbit/s Gbps Гбіт/с", "MB/s": "MB/s МБ/с", "GB/s": "GB/s ГБ/с",
+    "VA": "VA ВА", "kVA": "kVA кВА", "MVA": "MVA МВА", "var": "var вар", "kvar": "kvar квар",
+    "Mvar": "Mvar MVAr Мвар", "dB": "dB дБ", "GWd/t": "GWd/t ГВт·доб/т",
+}
+_DATA_UNIT = {name: unit for unit, names in _DATA_UNITS.items() for name in names.split()}
+_DATA = re.compile(rf"({quantities.NUM.pattern})[ \u00a0\u202f-]?"
+                   rf"({'|'.join(sorted(map(re.escape, _DATA_UNIT), key=len, reverse=True))})(?![\w/·])")
+
+
+def _check_data_units(src: str, out: str, where: str, lang_from: str, lang_to: str, add) -> tuple[str, str]:
+    """Compare "32 GB" and "32 ГБ"; returns the texts without these units."""
+    def units(text: str, lang: str) -> dict[str, list[str]]:
+        found: dict[str, list[str]] = {}
+        for m in _DATA.finditer(text):
+            key = quantities.value_key(m[1], quantities.comma_style(text, lang))
+            found.setdefault(key, []).append(_DATA_UNIT[m[2]])
+        return found
+    mine, theirs = units(src, lang_from), units(out, lang_to)
+    values = {q.key.lstrip("-±") for q in quantities.find(out, lang_to)}
+    for key, names in mine.items():
+        gone = Counter(names) - Counter(theirs.get(key, []))
+        came = Counter(theirs.get(key, [])) - Counter(names)
+        for a in gone:
+            if key in values:           # a changed number is reported as a number
+                add("units", f"{where}: {key} {a} → {next(iter(came), 'без одиниці')}")
+    return tuple(_DATA.sub(lambda m: m[1] + " ¦ ", t) for t in (src, out))
+
+
 def _check_numbers(unit: Unit, lang_from: str, lang_to: str, add) -> None:
     src, out = _plain_powers(unit.source), _plain_powers(unit.text)
     if not re.search(r"\d", src + out):
         return
     where = _where(unit)
+    src, out = _check_data_units(src, out, where, lang_from, lang_to, add)
     bare_src, bare_out = quantities.blank_units(src), quantities.blank_units(out)
     lost = []
     for token, n in Counter(_designations(bare_src)).items():
@@ -251,7 +298,7 @@ _WORDS = frozenset(
 
 def _abbreviations(line: str) -> list[str]:
     """Words in capitals of one line, with "EDGs" as "EDG"."""
-    line = _NAMED.sub("¦", quantities.blank_units(line))        # "NP 306.2.141-08" is checked as a whole
+    line = _DATA.sub("¦", _NAMED.sub("¦", quantities.blank_units(line)))      # "NP 306.2.141-08" is checked as a whole
     return [m.group(1).replace("&amp;", "&") for m in _ABBREVIATION.finditer(line)
             if not _ROMAN.fullmatch(m.group(1))]
 
@@ -328,7 +375,8 @@ def _check_abbreviations(units, reference, lang_from: str, lang_to: str, add) ->
             terms = [f.term for f in found if any(t in _abbreviations(s) for s in f.surfaces)]
             if not any(id(term) in approved for term in terms):
                 gone.append(t)
-        allowed = {form for f in found for form in (f.term.target, *f.term.target_variants)}
+        allowed = {t for f in found for form in (f.term.target, *f.term.target_variants)
+                   for t in (form, *_abbreviations(form))}
         # emphasis in the source ("shall NOT") is emphasis in the translation
         emphasis = any(t not in wanted for line in unit.source.split("\n") for t in _abbreviations(line))
         fresh = [t for line in unit.text.split("\n") for t in in_text.of(line)
@@ -355,8 +403,34 @@ def _check_abbreviations(units, reference, lang_from: str, lang_to: str, add) ->
         add("abbreviations", f"{t}: немає в оригіналі{foreign(t)}: {_paragraphs(where)}")
 
 
+# ── terms that must not be mixed up ─────────────────────────────────────────
+# (words of the source, equivalents of the *other* term); candidates of the
+# laboratory list, English to Ukrainian
+_MIXED_UP = (
+    (r"feed[ -]?water", r"питн\w+ вод\w+", r"(?:potable|drinking) water", "живильна вода"),
+    (r"(?:potable|drinking) water", r"живильн\w+ вод\w+", r"feed[ -]?water", "питна вода"),
+    (r"isolation valves?|MSIVs?", r"запобіжн\w+ (?:арматур|клапан)\w*", r"safety valves?|relief valves?",
+     "відсічна арматура"),
+    (r"(?:safety|relief) valves?", r"відсічн\w+ (?:арматур|клапан)\w*", r"isolation valves?|MSIVs?",
+     "запобіжна арматура"),
+    (r"suspen(?:sion|ded?|ds|ding)", r"(?:скасу|анул|відклик)\w+", r"revo[ck]\w+|cancel\w+|annul\w+|withdr\w+",
+     "призупинення"),
+    (r"revo[ck]\w+|cancel\w+", r"призупин\w+", r"suspen\w+|paus\w+", "скасування"),
+)
+_MIXED_UP = tuple((*(re.compile(rf"(?<!\w)(?:{p})(?!\w)", re.IGNORECASE) for p in row[:3]), row[3])
+                  for row in _MIXED_UP)
+
+
+def _check_mixed_up(unit: Unit, add) -> None:
+    for term, wrong, reason, expected in _MIXED_UP:
+        m, n = term.search(unit.source), wrong.search(unit.text)
+        if m and n and not reason.search(unit.source):
+            add("terms", f"{_where(unit)}: {m.group()} → {n.group()}: очікувалося «{expected}»")
+
+
 # ── completeness ────────────────────────────────────────────────────────────
 _LETTERS = re.compile(r"[^\W\d_]")
+_SENTENCE = re.compile(r"[.!?…][\"'»”)]*(?=\s+[\"'«“(]*[A-ZА-ЯІЇЄҐ0-9]|\s*$)")
 _CLOSED = re.compile(r"[.!?…。！？][\"'»”’)\]]*\s*$")
 _BROKEN = re.compile(r"(?:[,(–—-]|(?<!\w)(?:і|й|та|або|в|у|на|з|із|до|для|від|при|що|and|or|of|the|to|in))\s*$",
                      re.IGNORECASE)
@@ -379,29 +453,56 @@ def _untranslated(unit: Unit, lang_from: str, lang_to: str) -> bool:
     return unit.text.split() == unit.source.split()
 
 
+def _lines(text: str) -> int:
+    return sum(1 for x in text.split("\n") if x.strip())
+
+
+def _fewer_sentences(unit: Unit) -> bool:
+    """A long paragraph that is shorter by a sentence and in length."""
+    return len(unit.source) >= 120 and len(unit.text) < 0.75 * len(unit.source) \
+        and len(_SENTENCE.findall(unit.text)) < len(_SENTENCE.findall(unit.source))
+
+
+def _missing_lines(missing: dict) -> str:
+    shown = []
+    for (n, text), named in list(missing.items())[:10]:
+        quote = f"«{text[:80]}{'…' if len(text) > 80 else ''}»"
+        shown.append(f"абзац {n}: {quote}" if named
+                     else f"який саме, не певно; найімовірніше абзац {n}: {quote}")
+    more = f"; ще {len(missing) - 10}" if len(missing) > 10 else ""
+    return (f"Переклад неповний: немає відповідника для рядків оригіналу: {len(missing)} "
+            f"({'; '.join(shown)}{more}).")
+
+
 def _check_completeness(layout: Layout, lang_from: str, lang_to: str, report: Report) -> None:
     dense = lang_from in _DENSE or lang_to in _DENSE
     units = layout.units
     failed = [u for u in units if u.failed]
-    cut, lost, short, foreign, loose, added = [], [], [], [], [], []
-    for i, u in enumerate(units):
+    cut, lost, short, foreign, loose, added, unsure = [], [], [], [], [], [], []
+    missing: dict[tuple, bool] = {}         # (paragraph, line) -> it is certain which line
+    for u, after in zip(units, [*units[1:], None]):
         if u.failed:
             continue
         a, b = len(u.source), len(u.text)
-        if not u.text.strip():
-            # joined to the line before or after it?
-            near = [n for n in units[max(0, i - 1):i + 2] if n is not u and not n.failed]
-            joined = any(len(n.text) >= 0.75 * (len(n.source) + a) for n in near)
-            (loose if joined or not _LETTERS.search(u.source) else lost).append(u)
+        words = [x for x in u.lost if _LETTERS.search(x[1])]
+        if words:
+            missing.update((x, u.named) for x in words)
+        elif not dense and not u.matched and a >= 200 and b < 0.5 * a:
+            lost.append(u)              # the model stopped after the first lines
+        elif not u.certain:
+            unsure.append(u)
+        elif not u.text.strip():
+            loose.append(u)
         elif not u.source.strip():
             added.append(u)
         elif _breaks_off(u):
-            cut.append(u)
+            # the rest may be the next line, or this block lost a line to its neighbour
+            goes_on = after and (not after.matched or after.text[:1].islower() > after.source[:1].islower())
+            (loose if goes_on or not u.matched and after else cut).append(u)
         elif _untranslated(u, lang_from, lang_to):
             foreign.append(u)
-        elif not dense and not u.matched and a >= 200 and b < 0.5 * a:
-            lost.append(u)              # the model stopped after the first lines
-        elif not dense and (a >= 80 and b < 0.45 * a if u.matched else a >= 30 and b < 0.6 * a):
+        elif not dense and (a >= 80 and b < 0.45 * a or _fewer_sentences(u) if u.matched
+                            else a >= 30 and b < 0.6 * a):
             short.append(u)
         elif not u.matched:
             loose.append(u)
@@ -411,8 +512,16 @@ def _check_completeness(layout: Layout, lang_from: str, lang_to: str, report: Re
             f"({_paragraphs(failed)}).")
     if lost:
         say(f"Переклад неповний: у перекладі немає відповідника для частини тексту ({_paragraphs(lost)}).")
+    report.lost_lines = len(missing)
+    if missing:
+        say(_missing_lines(missing))
     if cut:
         say(f"Переклад неповний: текст обривається ({_paragraphs(cut)}).")
+    if unsure:
+        say("Повноту не підтверджено: рядків у перекладі не стільки, скільки в оригіналі, і не можна "
+            "визначити, чи текст втрачено, чи об'єднано: " + "; ".join(
+                f"{_where(u)}: в оригіналі {_lines(u.source)}, у перекладі {_lines(u.text)}"
+                for u in unsure[:10]) + ". Звірте ці місця з оригіналом.")
     if foreign:
         say(f"Схоже, частина тексту залишилася без перекладу ({_paragraphs(foreign)}).")
     if short:
@@ -421,8 +530,7 @@ def _check_completeness(layout: Layout, lang_from: str, lang_to: str, report: Re
         say(f"У перекладі є рядки, яких немає в оригіналі: {len(added)}, біля "
             + _paragraphs(added).replace("абзаци", "абзаців").replace("абзац ", "абзацу ") + ".")
     if loose:
-        say(f"Межі рядків не вдалося зіставити з оригіналом, їх залишено як у моделі ({_paragraphs(loose)}). "
-            "Перевірте розбивку на абзаци.")
+        say(f"Модель об'єднала або розділила рядки ({_paragraphs(loose)}): перевірте розбивку на абзаци.")
     ours = Counter(x.strip() for u in units for x in u.source.split("\n"))
     theirs = Counter(x.strip() for u in units if not u.failed for x in u.text.split("\n"))
     limit = max(ours.values(), default=1)
@@ -430,8 +538,10 @@ def _check_completeness(layout: Layout, lang_from: str, lang_to: str, report: Re
     if repeated:
         say(f"Можливо, модель повторила текст: однакових рядків {len(repeated)}, перший: "
             f"«{repeated[0][:60]}…».")
-    if failed or lost or cut:
-        report.status = PARTIAL
+    if failed or lost or cut or missing:
+        report.status, report.completeness = PARTIAL, LOST
+    elif unsure or short or foreign:
+        report.completeness = UNCONFIRMED
 
 
 def review(layout: Layout, lang_from: str, lang_to: str, reference=()) -> Report:
@@ -445,6 +555,8 @@ def review(layout: Layout, lang_from: str, lang_to: str, reference=()) -> Report
     units = [u for u in layout.units if not u.failed and u.source.strip() and u.text.strip()]
     for unit in units:
         _check_numbers(unit, lang_from, lang_to, add)
+        if (lang_from, lang_to) == ("en", "uk"):
+            _check_mixed_up(unit, add)
     _check_abbreviations(units, list(reference), lang_from, lang_to, add)
     if len(report.checks) > MAX_CHECKS:
         more = len(report.checks) - MAX_CHECKS

@@ -5,8 +5,7 @@ Runs tests/corpus/polyglot_npp_cases.json, or one long text, through the web add
 through the same gateway and queue as the users, and prints the translations
 side by side with the measurements.  Nothing is written to disk.
 
-    python tools/polyglot_compare.py http://127.0.0.1:7862 \
-        --model rinex20/translategemma3:12b --model hf.co/tencent/Hy-MT3-7B-GGUF:Q8_0
+    python tools/polyglot_compare.py http://127.0.0.1:7862 --glossary both
 
 A long text for the acceptance test (docs/v2/adapters/POLYGLOT.md): --report
 takes tests/corpus/polyglot_report.json, --text FILE your own UTF-8 file.  With
@@ -28,8 +27,12 @@ import sys
 
 import requests
 
+MODELS = ["hf.co/tencent/Hy-MT3-7B-GGUF:Q8_0", "rinex20/translategemma3:12b"]
 CASES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tests", "corpus",
                      "polyglot_npp_cases.json")
+
+
+COMPLETENESS = {"complete": "втрат не виявлено", "unconfirmed": "не підтверджено", "lost": "НЕПОВНИЙ"}
 
 
 def report_text() -> str:
@@ -55,7 +58,7 @@ def translate(session, url: str, text: str, model: str, mode: str, glossary: boo
 
 def run_cases(session, url, cases, model, mode, glossary, repeat, name) -> bool:
     print(f"\n--- {name}")
-    total = {"found": 0, "in_prompt": 0, "detected": 0, "ms": 0, "notes": 0, "partial": 0}
+    total = {"found": 0, "in_prompt": 0, "detected": 0, "ms": 0, "notes": 0, "partial": 0, "unconfirmed": 0, "lost": 0}
     failed = False
     for case in cases:
         print(f"\n[{case['id']}] {case['text']}")
@@ -74,7 +77,7 @@ def run_cases(session, url, cases, model, mode, glossary, repeat, name) -> bool:
                 print(f"     абзаців: в оригіналі {layout['source']}, від моделі {layout['model']}, "
                       f"у результаті {layout['result']}")
             notes = r["warnings"] + [f"[{c['kind']}] {c['text']}" for c in r["checks"]]
-            print(f"     стан: {r['status']}, зауважень: {len(notes)}")
+            print(f"     стан: {r['status']}, повнота: {COMPLETENESS[r['completeness']]}, зауважень: {len(notes)}")
             for note in notes + [f"[terms] {t['source']} → {t['target']}" for t in terms["review"]]:
                 print("       ·", note)
             for key in ("found", "in_prompt", "detected"):
@@ -82,9 +85,12 @@ def run_cases(session, url, cases, model, mode, glossary, repeat, name) -> bool:
             total["ms"] += ms
             total["notes"] += len(notes)
             total["partial"] += r["status"] == "partial"
+            total["unconfirmed"] += r["completeness"] == "unconfirmed"
+            total["lost"] += (layout or {}).get("lost", 0)
     print(f"\nРазом ({name}): {total['ms'] / 1000:.1f} с; терміни: знайдено {total['found']}, "
           f"передано {total['in_prompt']}, виявлено {total['detected']}; "
-          f"зауважень: {total['notes']}, неповних перекладів: {total['partial']}")
+          f"зауважень: {total['notes']}, неповних перекладів: {total['partial']} "
+          f"(утрачених рядків {total['lost']}), повноту не підтверджено: {total['unconfirmed']}")
     return failed
 
 
@@ -92,13 +98,15 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("url")
-    ap.add_argument("--model", action="append", required=True)
+    ap.add_argument("--model", action="append",
+                    help="default: Hy-MT3-7B Q8_0 and TranslateGemma 12B")
     ap.add_argument("--repeat", type=int, default=1)
     ap.add_argument("--control", action="store_true", help="also Polyglot's own request")
     ap.add_argument("--glossary", choices=("on", "off", "both"), default="on")
     ap.add_argument("--report", action="store_true", help="the synthetic report as one text")
     ap.add_argument("--text", metavar="FILE", help="this file as one text")
     args = ap.parse_args()
+    args.model = args.model or MODELS
     url = args.url.rstrip("/")
     if args.report:
         cases = [{"id": "report", "text": report_text()}]
