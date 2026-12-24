@@ -452,13 +452,14 @@ class DocuTranslateAdapter(DocumentAdapter):
             return sum(1 for j in self._jobs.values() if not j.state.terminal)
 
     def _build_payload(self, fmt: str, options: Mapping[str, Any],
-                       llm_api_key: Optional[str] = None) -> Dict[str, Any]:
+                       llm_api_key: Optional[str] = None,
+                       model: Optional[str] = None) -> Dict[str, Any]:
         cfg = self.cfg
         payload: Dict[str, Any] = {
             "workflow_type": fmt,
             "base_url": cfg.llm_base_url,
             "api_key": llm_api_key or cfg.llm_api_key or "xx",
-            "model_id": cfg.model,
+            "model_id": model or cfg.model,
             "to_lang": options.get("to_lang") or cfg.to_lang,
             "concurrent": cfg.concurrent,
             "timeout": cfg.llm_timeout,
@@ -484,11 +485,16 @@ class DocuTranslateAdapter(DocumentAdapter):
 
     def start(self, data: bytes, filename: str,
               options: Optional[Mapping[str, Any]] = None, *,
-              llm_api_key: Optional[str] = None) -> str:
+              llm_api_key: Optional[str] = None,
+              model: Optional[str] = None) -> str:
         """``llm_api_key`` is set by the server only (never from the caller's
         options): the per-job Ollama Gateway credential
         ``<token>:<owner>:<job>:file``, so the engine's model calls wait in the
-        shared gateway queue under this user's and job's labels."""
+        shared gateway queue under this user's and job's labels.
+
+        ``model`` (server only too) is the model of this job, ``cfg.model`` by
+        default.  The engine gets it once, with the job, so a later change of
+        the setting does not touch running jobs."""
         options = dict(options or {})
         unknown = set(options) - ALLOWED_OPTIONS
         if unknown:
@@ -507,7 +513,7 @@ class DocuTranslateAdapter(DocumentAdapter):
             log.error("docutranslate: llm_base_url is not this Ollama Gateway "
                       "(or it does not answer); document refused")
             raise EngineNotConfigured()
-        payload = self._build_payload(fmt, options, llm_api_key)
+        payload = self._build_payload(fmt, options, llm_api_key, model)
         with self._bulk:
             return self._start(data, filename, fmt, options, payload)
 
@@ -756,6 +762,7 @@ class DocuTranslateAdapter(DocumentAdapter):
         if tree is None or tree > 2 * job.tree + _TREE_MARGIN:
             raise EngineRejected(MSG_RESULT_TOO_LARGE)
         warnings: Tuple[str, ...] = ()
+        verdict = "complete"
         if job.fmt in ooxml_merge.FORMATS:
             source = job.source
             if source is None:                 # released or cancelled meanwhile
@@ -765,11 +772,11 @@ class DocuTranslateAdapter(DocumentAdapter):
             except ooxml_merge.Mismatch:
                 log.warning("docutranslate result: structure differs from the source")
                 raise EngineRejected(MSG_STRUCTURE) from None
-            data, warnings = merged.data, merged.warnings
+            data, warnings, verdict = merged.data, merged.warnings, merged.status
             if len(data) > self.cfg.max_result_bytes:
                 raise EngineRejected(MSG_RESULT_TOO_LARGE)
         return JobResult(data=data, mime=MIME_TYPES[job.fmt], filename=job.out_name,
-                         warnings=warnings)
+                         warnings=warnings, status=verdict)
 
     def cancel(self, job_id: str) -> None:
         """Request cancellation. Idempotent; never raises for engine errors.

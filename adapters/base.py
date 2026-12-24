@@ -65,6 +65,9 @@ class JobResult:
     filename: str
     # Messages for the document's owner only (they may quote its numbers).
     warnings: Tuple[str, ...] = field(default=(), repr=False)
+    # "complete", "check" (remarks to look at) or "partial": content was lost
+    # or changed, so this is not a finished translation.
+    status: str = "complete"
 
 
 @dataclass(frozen=True)
