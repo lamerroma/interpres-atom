@@ -2898,7 +2898,7 @@ async function doTranslateFile() {
           tid.classList.add('visible');
         }
         else if (evt.type === 'log') {
-          fileLog(evt.text);
+          fileLog(evt.text, evt.level === 'partial' ? 'log-error' : '');
           // Parse meta from log text
           const segsM = evt.text.match(/(\d+)\s+сегмент/);
           const charsM = evt.text.match(/(\d+)\s+симв/);
@@ -2917,10 +2917,13 @@ async function doTranslateFile() {
         }
         else if (evt.type === 'download') {
           const elapsed = (Date.now() - _fileStartTime) / 1000;
-          fileLog('Переклад завершено! Тривалість ' + elapsed.toFixed(2) + ' сек.', 'log-done');
+          const took = ' Тривалість ' + elapsed.toFixed(2) + ' сек.';
+          if (evt.status === 'partial') fileLog('Документ перекладено НЕПОВНІСТЮ. Обов\'язково перевірте місця, названі нижче.' + took, 'log-error');
+          else if (evt.status === 'check') fileLog('Переклад завершено, є зауваження. Перевірте місця, названі нижче.' + took, 'log-done');
+          else fileLog('Переклад завершено!' + took, 'log-done');
           _progressFinished = true;
           stopProgressPolling();
-          setProgress(100, 'Завершено · 100%');
+          setProgress(100, evt.status === 'partial' ? 'Потрібна перевірка' : 'Завершено · 100%');
           document.getElementById('file-progress-timing').textContent = 'Тривалість: ' + durationLabel(elapsed);
           showStats({ ...statsAccum, elapsed });
           const link = document.getElementById('download-link');
@@ -5591,7 +5594,7 @@ def _load_doc_engine():
             # the address DocuTranslate itself uses to reach the gateway
             "llm_base_url": os.environ.get("INTERPRES_DOCUTRANSLATE_LLM_URL")
                             or link.base_url + "/v1",
-            "model": os.environ.get("INTERPRES_DOCUTRANSLATE_MODEL") or CFG["model"],
+            "model": CFG["model"],              # every job gets the current one, see below
             "formats": raw,
             "max_upload_bytes": int(CFG.get("max_upload_mb", 50)) * 1024 * 1024,
             "max_active_jobs": _env_int("INTERPRES_DOCUTRANSLATE_MAX_JOBS", 4, minimum=1),
@@ -5617,6 +5620,35 @@ def _doc_engine_for(ext: str):
     if _DOC_ADAPTER is not None and ext in _DOC_ADAPTER.cfg.formats:
         return _DOC_ADAPTER
     return None
+
+
+# DocuTranslate looks for a term anywhere in the text, also inside other words:
+# "NDE" is in "under" and "independent".  The full term stays in the list.
+_DOC_GLOSSARY_SKIP = frozenset(("nde",))
+
+
+def _doc_glossary(lang_from: str, lang_to: str) -> dict:
+    """Terms for DocuTranslate's own glossary (``glossary_dict``), which puts
+    those that occur in a chunk into its prompt.  Entries of the administrator
+    win over the NPP list and the built-in ones.  Off: INTERPRES_GLOSSARY=0 or,
+    for documents only, INTERPRES_DOCUTRANSLATE_GLOSSARY=0."""
+    if not GLOSSARY_ENABLED or os.environ.get("INTERPRES_DOCUTRANSLATE_GLOSSARY", "1") == "0":
+        return {}
+    dst = LANG_MAP.get(lang_to, "")
+    src = LANG_MAP.get(lang_from) or {"uk": "en", "en": "uk"}.get(dst, "")
+    if (src, dst) not in (("en", "uk"), ("uk", "en")):
+        return {}
+    custom = [polyglot_glossary.Term(e.en, e.uk) for e in _custom_glossary_entries()]
+    if src == "uk":
+        custom = [t.reversed() for t in custom]
+    shared = [polyglot_glossary.Term(e.en, e.uk, origin=polyglot_glossary.SHARED)
+              for e in GLOSSARY.entries]
+    terms: dict[str, str] = {}
+    for t in polyglot_glossary.combine(custom, _NPP_TERMS, shared, src, dst):
+        for source in (t.source, *t.source_variants):
+            if source.lower() not in _DOC_GLOSSARY_SKIP:
+                terms.setdefault(source.lower(), t.target)
+    return terms
 
 
 def _doc_sweeper() -> None:
@@ -5665,7 +5697,8 @@ def _translate_file_docutranslate(request: Request, content: bytes, filename: st
     def sse(data: dict) -> str:
         return f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
 
-    state = {"status": "error", "error": None, "job_id": None, "content": content}
+    state = {"status": "error", "error": None, "job_id": None, "content": content,
+             "finished": False}
     del content
 
     def run():
@@ -5674,8 +5707,12 @@ def _translate_file_docutranslate(request: Request, content: bytes, filename: st
         yield sse({"type": "progress", "text": "Надсилаю документ на переклад", "pct": 0})
         try:
             st_["job_id"] = adapter.start(
-                st_["content"], filename, {"to_lang": lang_to, "from_lang": lang_from},
-                llm_api_key=link.api_key(owner, request_id, KIND_FILE))
+                st_["content"], filename,
+                {"to_lang": lang_to, "from_lang": lang_from,
+                 "glossary": _doc_glossary(lang_from, lang_to)},
+                llm_api_key=link.api_key(owner, request_id, KIND_FILE),
+                # as set in the admin panel now; a running job keeps its own
+                model=CFG["model"])
         except AdapterError as e:
             st_["error"] = e.code
             yield sse({"type": "error", "text": e.message})
@@ -5737,11 +5774,16 @@ def _translate_file_docutranslate(request: Request, content: bytes, filename: st
             st_["error"] = "result_quota"
             yield sse({"type": "error", "text": error_codes.message("result_quota")})
             return
-        st_["status"] = "success"
+        # a document with lost or changed content is given out, but not as a success
+        st_["finished"] = True
+        if res.status == "partial":
+            st_["error"] = "doc_needs_review"
+        else:
+            st_["status"] = "success"
         yield sse({"type": "download", "url": f"/download/{file_id}",
-                   "filename": res.filename, "result_id": file_id})
+                   "filename": res.filename, "result_id": file_id, "status": res.status})
         for text in res.warnings:              # shown to the owner, not logged
-            yield sse({"type": "log", "text": text})
+            yield sse({"type": "log", "text": text, "level": res.status})
         if ext == "docx":
             url = _docx_preview(file_id, owner, res.data)
             if url:
@@ -5762,12 +5804,12 @@ def _translate_file_docutranslate(request: Request, content: bytes, filename: st
             state["content"] = b""
             job_id = state["job_id"]
             if job_id is not None:
-                if state["status"] != "success":
+                if not state["finished"]:
                     adapter.cancel(job_id)
                 # the engine deletes its temporary files on release; if it
                 # does not confirm, the sweeper retries
                 adapter.release(job_id)
-            if state["status"] != "success":
+            if not state["finished"]:
                 _gateway_cancel(request_id, link)
             _active.finish(request_id)
             log_stat(ip=client_ip, kind="file", filename=filename, file_ext=ext,

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import os
 import shutil
 import socket
@@ -100,6 +101,8 @@ def ia(gateway, docutranslate, ollama):
     ollama.delay = ollama.doc_delay = 0
     ollama.prompts.clear()
     ollama.doc_prompts.clear()
+    ollama.doc_models.clear()
+    ollama.doc_answer = None
     ollama.calls.clear()
     text_link = text_adapter.GatewayLink(gateway.url, IA, queue_timeout=60)
     doc_link = text_adapter.GatewayLink(gateway.url, DT, queue_timeout=60)
@@ -343,3 +346,105 @@ def test_model_backend_down(ia, docutranslate):
 def test_unsupported_format_keeps_legacy_path(ia):
     assert server._doc_engine_for("pdf") is None
     assert server._doc_engine_for("docx") is ia.adapter
+
+
+# ── lost and changed content, model and glossary (PR 24) ────────────────────
+OTHER = "hf.co/tencent/Hy-MT3-7B-GGUF:Q8_0"
+ITEMS = [f"W-{n:03}. Check valve {n} and record the result in the log." for n in range(40, 50)]
+GAP = "The minimum wall thickness is 5.75 mm."
+
+
+def items_docx() -> bytes:
+    doc = Document()
+    for text in [*ITEMS, GAP]:
+        doc.add_paragraph(text)
+    buf = io.BytesIO()
+    doc.save(buf)
+    return buf.getvalue()
+
+
+def spoiled(prompt):
+    """What Hy-MT3 did in the laboratory: every id is there, so DocuTranslate
+    sees nothing wrong."""
+    data = json.loads(re.search(r"<input>\s*```json\s*\n(.*)\n```\s*</input>", prompt, re.S)[1])
+    out = {k: "[UK] " + v.replace("5.75", "6.00") for k, v in data.items()}
+    for k, v in data.items():
+        if v.startswith("W-046"):
+            out[k] = "Вимоги до персоналу"
+    return json.dumps([{"id": k, "t": v} for k, v in out.items()], ensure_ascii=False), "stop"
+
+
+def test_lost_item_and_changed_number_are_not_a_success(ia, ollama):
+    ollama.doc_answer = spoiled
+    client = session(ia)
+    with patch.object(server, "log_stat") as stat:
+        run = Stream(client, doc=items_docx()).join()
+    assert not run.of("error"), run.events
+    dl = run.of("download")[0]
+    assert dl["status"] == "partial"
+    said = " ".join(e["text"] for e in run.of("log") if e.get("level") == "partial")
+    assert "W-046" in said and "5.75 → 6.00" in said
+    text = doc_text(client.get(dl["url"]).content)
+    assert ITEMS[6] in text and GAP in text and "Вимоги" not in text and "6.00" not in text
+    assert "[UK] W-045" in text and "[UK] W-047" in text
+    assert (stat.call_args.kwargs["status"], stat.call_args.kwargs["error"]) == \
+        ("error", "doc_needs_review")
+
+
+def test_cut_answer_that_the_engine_does_not_count(ia, ollama):
+    """1.7.11 keeps the source text and reports no unresolved error."""
+    answers = iter([('[{"id": "0", "t": "[UK] W-040', "length"), ("no json at all", "stop")])
+    ollama.doc_answer = lambda prompt: next(answers)
+    run = Stream(session(ia), doc=items_docx()).join()
+    assert run.of("download"), run.events
+    assert run.of("download")[0]["status"] == "partial", run.events
+
+
+def test_model_changes_without_restart_and_active_job_keeps_its_own(ia, ollama):
+    ollama.doc_delay = 0.5
+    text = "Close the isolation valve before the inspection. " * 60       # several calls
+    doc = Document()
+    for n in range(6):
+        doc.add_paragraph(f"Part {n}. {text}")
+    buf = io.BytesIO()
+    doc.save(buf)
+    first = Stream(session(ia), doc=buf.getvalue())
+    assert wait_until(lambda: ollama.doc_models, 20)
+    config = {k: server.CFG.get(k, server.DEFAULTS[k]) for k in server.ConfigUpdate.model_fields}
+    with patch.object(server, "save_config"), patch.object(server, "CFG", dict(server.CFG)):
+        polyglot = server.CFG.get("polyglot_model")
+        server.post_config(server.ConfigUpdate(**{**config, "model": OTHER}))
+        assert server.CFG.get("polyglot_model") == polyglot
+        seen = len(ollama.doc_models)
+        first.join()
+        assert first.of("download"), first.events
+        assert len(ollama.doc_models) > seen and set(ollama.doc_models) == {MODEL}
+        ollama.doc_delay = 0
+        ollama.doc_models.clear()
+        assert Stream(session(ia), doc=short_docx()).join().of("download")
+        assert set(ollama.doc_models) == {OTHER}
+
+
+def test_native_glossary_gets_only_the_terms_of_the_document(ia, ollama):
+    doc = Document()
+    doc.add_paragraph("The MSIV closes independently of the spent fuel pool.")
+    buf = io.BytesIO()
+    doc.save(buf)
+    assert Stream(session(ia), doc=buf.getvalue()).join().of("download")
+    prompt = ollama.doc_prompts[0]
+    assert "msiv=>головний паровий відсічний клапан" in prompt
+    assert "spent fuel pool=>" in prompt
+    assert "feedwater=>" not in prompt and "nde=>" not in prompt
+    ollama.doc_prompts.clear()
+    with patch.dict("os.environ", {"INTERPRES_DOCUTRANSLATE_GLOSSARY": "0"}):
+        assert Stream(session(ia), doc=buf.getvalue()).join().of("download")
+    assert "=>" not in ollama.doc_prompts[0]
+
+
+def test_glossary_direction_and_priority():
+    custom = [server.glossary_mod.Entry("MSIV", "ГПВК")]
+    with patch.object(server, "_custom_glossary_entries", return_value=custom):
+        assert server._doc_glossary("English", "Ukrainian")["msiv"] == "ГПВК"
+        assert server._doc_glossary("auto", "Ukrainian")["msiv"] == "ГПВК"
+        assert server._doc_glossary("Ukrainian", "English")["гпвк"] == "MSIV"
+    assert server._doc_glossary("English", "German") == {}

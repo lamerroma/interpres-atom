@@ -4,6 +4,8 @@ import io
 
 from docx import Document
 from docx.shared import Pt
+from openpyxl import Workbook, load_workbook
+from pptx import Presentation
 
 NUMBERS = ["1 234", "15,7", "0.35", "DN 300", "C30/37", "A500C", "REI 120",
            "2026-12-17", "12.5"]
@@ -58,3 +60,38 @@ def _save(doc) -> bytes:
     buf = io.BytesIO()
     doc.save(buf)
     return buf.getvalue()
+
+
+# ── a list where a lost item or a changed value shows ───────────────────────
+_TASKS = ("Check the isolation valve on the feedwater line; the set point is {v} MPa.",
+          "Measure the wall thickness of the nozzle: at least {v} mm.",
+          "Record the leak rate of the relief valve, limit {v} l/h, in the shift log.",
+          "Verify the interlock of the reactor coolant pump at {v} bar.")
+ITEMS = [f"W-{n:03d}. " + _TASKS[n % len(_TASKS)].format(v=f"{n}.75") for n in range(1, 61)]
+
+
+def items_document(fmt: str) -> bytes:
+    if fmt == "docx":
+        doc = Document()
+        for text in ITEMS:
+            doc.add_paragraph(text)
+    elif fmt == "xlsx":
+        doc = Workbook()
+        for text in ITEMS:
+            doc.active.append([text])
+    else:
+        doc = Presentation()
+        for start in range(0, len(ITEMS), 10):
+            slide = doc.slides.add_slide(doc.slide_layouts[6])
+            frame = slide.shapes.add_textbox(0, 0, 9000000, 5000000).text_frame
+            frame.text = "\n".join(ITEMS[start:start + 10])
+    return _save(doc)
+
+
+def items_texts(data: bytes, fmt: str) -> list[str]:
+    if fmt == "docx":
+        return [p.text for p in Document(io.BytesIO(data)).paragraphs]
+    if fmt == "xlsx":
+        return [row[0].value for row in load_workbook(io.BytesIO(data)).active.iter_rows()]
+    return [p.text for slide in Presentation(io.BytesIO(data)).slides
+            for shape in slide.shapes for p in shape.text_frame.paragraphs]

@@ -28,7 +28,8 @@ import pytest
 
 from tests.integration.office_checks import check_docx, check_pptx, check_xlsx
 from tests.integration.stack import Stack, docutranslate_bin
-from tests.integration.synthetic_docs import NUMBERS, long_docx, short_docx, structure
+from tests.integration.synthetic_docs import (
+    ITEMS, NUMBERS, items_document, items_texts, long_docx, short_docx, structure)
 from tests.integration.synthetic_office import rich_pptx, rich_xlsx
 from tests.integration.test_shared_queue import Stream, wait_until
 
@@ -144,6 +145,28 @@ def test_document(stack, fmt, make):
     check_document(fmt, source, result)
     assert gw.calls >= 1, "the document was translated past the gateway"
     assert "text" not in gw.kinds
+
+
+@up
+@pytest.mark.parametrize("fmt", FORMATS)
+def test_every_item_and_value_survives(stack, fmt):
+    """Whatever the model did: each of the 60 items is in its place with its id
+    and values, and a document with refused translations is not a success."""
+    client = session(stack)
+    run = Stream(client, doc=items_document(fmt), name=f"items.{fmt}").join(TIMEOUT)
+    assert not run.of("error"), run.events
+    done = run.of("download")[0]
+    result = items_texts(client.get(done["url"]).content, fmt)
+    assert len(result) == len(ITEMS)
+    kept = [src for src, out in zip(ITEMS, result) if src == out]
+    print(f"\n{fmt}: {done['status']}, left in the source language: {len(kept)} of {len(ITEMS)}")
+    for event in run.of("log"):
+        print("  " + event["text"])
+    wrong = [out for n, out in enumerate(result, 1)
+             if f"W-{n:03d}" not in out or f"{n}.75" not in out]
+    assert not wrong
+    assert not kept or done["status"] == "partial"
+    assert len(kept) < len(ITEMS)
 
 
 @up

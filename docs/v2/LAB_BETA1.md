@@ -40,7 +40,7 @@ export INTERPRES_IT_GATEWAY_MONITOR_TOKEN="$(cat deploy/stack/secrets/gateway_mo
 python -m pytest -v -s tests/integration/test_full_stack.py
 ```
 
-Очікувано: 6 passed, 1 skipped. Під час перевірки стеком не має користуватися ніхто інший, бо тест читає загальні лічильники шлюзу.
+Очікувано: 9 passed, 1 skipped (три з них — список із 60 пунктів, [`LAB_DOCUTRANSLATE.md`](LAB_DOCUTRANSLATE.md)). Під час перевірки стеком не має користуватися ніхто інший, бо тест читає загальні лічильники шлюзу.
 
 | Тест | Що доводить |
 |---|---|
@@ -59,7 +59,7 @@ INTERPRES_IT_GATEWAY_DOWN=1 python -m pytest -v tests/integration/test_full_stac
 (cd deploy/stack && docker compose -f compose.yaml -f compose.lab.yaml start ollama-gateway)
 ```
 
-Очікувано: 1 passed, 6 skipped. Текст і всі документи отримують помилку, а Ollama не отримує жодного запиту (`journalctl -u ollama` або її журнал).
+Очікувано: 1 passed, 9 skipped. Текст і всі документи отримують помилку, а Ollama не отримує жодного запиту (`journalctl -u ollama` або її журнал).
 
 Неправильна основна адреса: задайте `INTERPRES_GATEWAY_URL=http://<ollama>:11434` і повторіть переклад тексту. Очікувано: «Шлюз мовної моделі не підтвердив свою справжність, текст не надіслано». Поверніть правильну адресу.
 

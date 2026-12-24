@@ -55,6 +55,9 @@ class FakeOllama:
         self.headers: list[dict] = []   # request headers of every /api/chat call
         self.doc_delay = 0.0
         self.doc_prompts: list[str] = []
+        self.doc_models: list[str] = []
+        # prompt -> (answer, finish_reason); None: like fake_llm_server
+        self.doc_answer = None
         self.calls: list[tuple] = []     # (path, started, ended)
         self.disconnects = 0
         self.active = 0
@@ -152,13 +155,15 @@ class FakeOllama:
                     for m in req.get("messages", []))
                 owner.doc_prompts.append(prompt)
                 owner.headers.append({k.lower(): v for k, v in self.headers.items()})
-                answer = fake_translate(prompt)
+                owner.doc_models.append(req.get("model"))
+                answer, finish = owner.doc_answer(prompt) if owner.doc_answer else \
+                    (fake_translate(prompt), "stop")
                 owner.active += 1
                 started = time.monotonic()
                 try:
                     time.sleep(owner.doc_delay)
                     msg = {"id": "x", "object": "chat.completion", "model": req.get("model"),
-                           "choices": [{"index": 0, "finish_reason": "stop",
+                           "choices": [{"index": 0, "finish_reason": finish,
                                         "message": {"role": "assistant", "content": answer}}],
                            "usage": {"prompt_tokens": 1, "completion_tokens": 1,
                                      "total_tokens": 2}}
@@ -171,7 +176,7 @@ class FakeOllama:
                                  "choices": [{"index": 0, "delta": {"content": answer},
                                               "finish_reason": None}]}
                         end = {"id": "x", "object": "chat.completion.chunk",
-                               "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                               "choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
                                "usage": msg["usage"]}
                         for obj in (chunk, end):
                             self.wfile.write(b"data: " + json.dumps(obj, ensure_ascii=False)

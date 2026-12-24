@@ -76,7 +76,7 @@ class FakeDocAdapter:
         self.cfg = type("Cfg", (), {"formats": ("docx",)})()
         self.released = []
 
-    def start(self, data, filename, options=None, *, llm_api_key=None):
+    def start(self, data, filename, options=None, *, llm_api_key=None, model=None):
         return "job1"
 
     def status(self, job_id):

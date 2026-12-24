@@ -81,6 +81,8 @@ services:
       INTERPRES_DOCUTRANSLATE_LLM_URL: http://ollama-gateway:11435/v1
       # after the lab acceptance: INTERPRES_DOCUTRANSLATE_FORMATS=docx,xlsx,pptx
       INTERPRES_DOCUTRANSLATE_FORMATS: ${INTERPRES_DOCUTRANSLATE_FORMATS:-docx}
+      # DocuTranslate's own glossary gets our terms; 0 = translate without them
+      INTERPRES_DOCUTRANSLATE_GLOSSARY: ${INTERPRES_DOCUTRANSLATE_GLOSSARY:-1}
       INTERPRES_GATEWAY_DOC_TOKEN_FILE: /run/secrets/docutranslate_gateway_token
       # writable data outside the read-only code
       INTERPRES_STATS_DB: /data/stats.db

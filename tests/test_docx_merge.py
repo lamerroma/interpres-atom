@@ -91,10 +91,17 @@ class NumberTests(unittest.TestCase):
             with self.subTest(source):
                 self.assertEqual(self.one(source, answer), (expected, ()))
 
-    def test_changed_values_are_kept_visible_and_reported(self):
-        for answer, words in (("Тиск 12,6 МПа.", "12.5"), ("Тиск високий.", "12.5"),
-                              ("Тиск 12,5 МПа за 20 °C.", "20"), ("Тиск 12,5 кПа.", "kPa"),
-                              ("Тиск 12,5.", "без одиниці"), ("Тиск 125 бар.", "125")):
+    def test_changed_values_never_replace_the_source(self):
+        for answer, words in (("Тиск 12,6 МПа.", "12.5 → 12,6"), ("Тиск високий.", "12.5"),
+                              ("Тиск 12,5 кПа.", "kPa"), ("Тиск 125 бар.", "125")):
+            with self.subTest(answer):
+                text, warnings = self.one("Pressure 12.5 MPa.", answer)
+                self.assertEqual(text, "Pressure 12.5 MPa.")
+                self.assertIn(words, " ".join(warnings))
+                self.assertIn("ОРИГІНАЛУ", warnings[0])
+
+    def test_doubtful_values_are_kept_visible_and_reported(self):
+        for answer, words in (("Тиск 12,5 МПа за 20 °C.", "20"), ("Тиск 12,5.", "без одиниці")):
             with self.subTest(answer):
                 text, warnings = self.one("Pressure 12.5 MPa.", answer)
                 self.assertEqual(text, answer.replace("12,5", "12.5"))

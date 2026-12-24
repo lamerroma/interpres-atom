@@ -41,12 +41,13 @@ import posixpath
 import re
 import zipfile
 from dataclasses import dataclass, field
+from difflib import SequenceMatcher
 from itertools import zip_longest
 from typing import Callable, Iterable, Iterator, Optional
 
 from lxml import etree
 
-from adapters import xlsx_formulas
+from adapters import integrity, xlsx_formulas
 from postprocess import restore_numbers
 from text_adapter import checks, quantities
 
@@ -87,18 +88,42 @@ class Merged:
     lost: int = 0                 # empty in the engine's file, source kept
     unchecked: int = 0            # too long for the number check
     issues: list = field(default_factory=list, repr=False)   # checks.Issues
+    # (source text, what is wrong): the translation was refused, source kept
+    damaged: list = field(default_factory=list, repr=False)
+    doubtful: list = field(default_factory=list, repr=False)  # source texts
+
+    @property
+    def status(self) -> str:
+        """"complete" only if no loss, change or doubt was found."""
+        if self.damaged or self.lost:
+            return integrity.PARTIAL
+        if self.issues or self.doubtful or self.unchecked or self.segments and not self.changed:
+            return integrity.CHECK
+        return integrity.COMPLETE
 
     @property
     def warnings(self) -> tuple:
         """Messages for the document's owner; they may quote its numbers."""
         from text_adapter.engine import number_warnings
         out = []
+        if self.damaged:
+            shown = [f"{integrity.quote(text)} ({what})" for text, what in self.damaged[:10]]
+            more = len(self.damaged) - len(shown)
+            out.append("Модель змінила або втратила числа чи позначення. Там залишено текст "
+                       f"ОРИГІНАЛУ, фрагментів: {len(self.damaged)}: " + "; ".join(shown)
+                       + (f" та ще {more}" if more else "") + ".")
         if self.kept_for_formulas:
             out.append("Залишено як в оригіналі, бо на ці тексти посилаються формули "
                        f"або списки: {self.kept_for_formulas}.")
         if self.lost:
             out.append(f"Не перекладено (залишено оригінал), фрагментів: {self.lost}.")
-        if self.segments and not self.changed:
+        if self.doubtful:
+            shown = "; ".join(map(integrity.quote, self.doubtful[:10]))
+            more = len(self.doubtful) - 10
+            out.append("Можлива втрата змісту: переклад надто короткий або такий самий, як в іншого "
+                       f"тексту. Звірте з оригіналом: {shown}" + (f" та ще {more}" if more > 0 else "")
+                       + ".")
+        if self.segments and not self.changed and not self.damaged:
             out.append("Жоден текст документа не змінився: перевірте мову перекладу.")
         if self.unchecked:
             out.append("Числа не перевірено, бо абзац надто довгий, абзаців: "
@@ -255,10 +280,30 @@ class _Report:
     def __init__(self, lang_from: str, lang_to: str):
         self.langs = (lang_from, lang_to)
         self.m = Merged(b"")
+        self._seen: dict[str, str] = {}               # translation -> its source
+
+    def refuse(self, src: str, new: str) -> bool:
+        """True if the translation is damaged: the source text must stay."""
+        if _fixed(src) or len(src) > MAX_COMPARED:
+            return False
+        what = integrity.damage(src, new, self.langs)
+        if what:
+            self.m.segments += 1
+            self.m.damaged.append((src, what))
+        return bool(what)
+
+    def _doubt(self, src: str, new: str) -> bool:
+        first = self._seen.setdefault(_norm(new), src)
+        return integrity.much_shorter(src, new) or len(src) >= 40 and _norm(first) != _norm(src) \
+            and SequenceMatcher(None, _norm(first)[:500], _norm(src)[:500], autojunk=False).ratio() < 0.6
 
     def text(self, src: str, new: str, lost: int = 0) -> None:
         if _fixed(src):
             return
+        if not lost and integrity.untranslated(src, new, self.langs[1]):
+            lost = 1
+        if src != new and self._doubt(src, new):
+            self.m.doubtful.append(src)
         self.m.segments += 1
         self.m.changed += src != new
         self.m.lost += lost
@@ -713,7 +758,7 @@ def _merge_xlsx(source: bytes, result: bytes, report: _Report) -> bytes:
             raise Mismatch("parts")
         scan = _scan_workbook(a)
         used = scan.used
-        roots, cells = {}, []                    # cells: (nodes, source, new, lost)
+        roots, cells = {}, []         # cells: (nodes, source, new, lost; None: refused)
         groups, where = {}, {}
         for number, n in enumerate(scan.strings):
             roots[n] = _parse(a, n)
@@ -728,6 +773,8 @@ def _merge_xlsx(source: bytes, result: bytes, report: _Report) -> bytes:
                     new, lost = old, 0
                 else:
                     new, lost = _merge_texts(old, _texts(translated), langs=report.langs)
+                    if report.refuse(whole, "".join(new)):
+                        new, lost = old, None
                 cells.append((nodes, old, new, lost))
         _same_cells(a, b, scan.sheets, groups, where)
 
@@ -740,6 +787,8 @@ def _merge_xlsx(source: bytes, result: bytes, report: _Report) -> bytes:
 
         for nodes, old, new, lost in cells:
             whole = "".join(old)
+            if lost is None:
+                continue
             if not _fixed(whole) and whole in used:
                 report.m.kept_for_formulas += 1
                 continue
@@ -824,6 +873,8 @@ def _merge_drawing(src, out, prefix: str, report: _Report) -> Optional[bytes]:
             _must_be_blank(translated)
             continue
         new, lost = _merge_texts(old, _texts(translated), _joined(nodes), report.langs)
+        if report.refuse(whole, "".join(new)):
+            continue
         report.text(whole, "".join(new), lost)
         for node, other, before, after in zip(nodes, translated, old, new):
             if before != after:

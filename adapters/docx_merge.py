@@ -24,7 +24,9 @@ used; otherwise the segments are.  No part ever loses its look.
 Numbers are written as in the source.  Word often cuts a number in several
 runs; if the parts look the same they are one segment.  If they do not (a bold
 "12" and a plain ".5"), the parts are kept out of the text for the model and
-stay as they are.  Values and units are compared for the whole paragraph.
+stay as they are.  Values and units are compared for the whole paragraph; if
+content was lost or a value changed for certain (``integrity``), the whole
+paragraph keeps the source text.
 """
 
 from __future__ import annotations
@@ -316,6 +318,8 @@ def merge(source: bytes, result: bytes, report: "m._Report") -> bytes:
                         lost += missed
                 after = "".join(p if isinstance(p, str) else new.get(id(p), p.text)
                                 for p in paragraph.parts)
+                if report.refuse(paragraph.whole, after):
+                    continue
                 report.text(paragraph.whole, after, lost)
                 for seg in paragraph.segments:
                     if new.get(id(seg), seg.text) != seg.text:
