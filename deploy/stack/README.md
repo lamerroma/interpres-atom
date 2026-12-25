@@ -65,6 +65,20 @@ docker compose up -d --build --force-recreate
 
 `compose.polyglot.yaml` більше не потрібен; стара команда з ним теж працює. `interpres-atom` і `polyglot` оновлюйте разом.
 
+## Резервна копія
+
+Налаштування, власний глосарій і оголошення: `/admin`, розділ «Журнал і копія». Пароля й токенів у цьому файлі немає.
+
+Усі дані разом зі статистикою й журналом (архів містить хеш пароля та IP-адреси, зберігайте його як секрет). Замість `interpres` вкажіть назву проєкту Compose, якщо запускаєте з `-p`:
+
+```bash
+docker compose stop interpres-atom
+docker run --rm -v interpres_interpres-data:/data --entrypoint tar \
+    interpres/interpres-atom:2.0.0-beta.1 -cf - -C /data . > interpres-data.tar
+chmod 600 interpres-data.tar
+docker compose start interpres-atom
+```
+
 ## Відкат
 
 * Лише DOCX через DocuTranslate (XLSX/PPTX — старим рушієм): `INTERPRES_DOCUTRANSLATE_FORMATS=docx docker compose up -d interpres-atom`.

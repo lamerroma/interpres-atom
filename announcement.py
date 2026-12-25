@@ -63,6 +63,8 @@ class AnnouncementUpdate(BaseModel):
     dismissible: bool = True
     starts_at: str | None = Field(default=None, max_length=32)
     ends_at: str | None = Field(default=None, max_length=32)
+    # updated_at of the announcement that was edited; left out: no check
+    seen: str | None = Field(default=None, max_length=40)
 
     @field_validator("text")
     @classmethod
@@ -78,6 +80,10 @@ class AnnouncementUpdate(BaseModel):
             return None
         _parse_local(value)  # raises ValueError on bad input
         return value
+
+
+class AnnouncementConflict(ValueError):
+    pass
 
 
 class AnnouncementStore:
@@ -102,7 +108,7 @@ class AnnouncementStore:
             return dict(self._data)
 
     def update(self, update: AnnouncementUpdate, now: datetime.datetime | None = None) -> dict:
-        values = update.model_dump()
+        values = update.model_dump(exclude={"seen"})
         if values["enabled"] and not values["text"]:
             raise ValueError("Текст оголошення порожній")
         starts, ends = _parse_local(values["starts_at"]), _parse_local(values["ends_at"])
@@ -110,14 +116,17 @@ class AnnouncementStore:
             raise ValueError("Час завершення має бути пізніше за час початку")
         if values["level"] == "critical":
             values["dismissible"] = False
-        values["updated_at"] = _aware(now).isoformat(timespec="seconds")
+        values["updated_at"] = _aware(now).isoformat()
         with self._lock:
-            self._data = {**DEFAULT, **values}
+            if "seen" in update.model_fields_set and update.seen != self._data["updated_at"]:
+                raise AnnouncementConflict("Інший адміністратор уже змінив оголошення")
+            data = {**DEFAULT, **values}
             tmp = self.path + ".tmp"
             with open(tmp, "w", encoding="utf-8") as fh:
-                json.dump(self._data, fh, ensure_ascii=False, indent=2)
+                json.dump(data, fh, ensure_ascii=False, indent=2)
             os.replace(tmp, self.path)
-            return dict(self._data)
+            self._data = data
+            return dict(data)
 
     def public(self, now: datetime.datetime | None = None) -> dict:
         """What the main page may see: only an active announcement."""

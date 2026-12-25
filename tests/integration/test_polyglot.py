@@ -306,10 +306,10 @@ def test_default_model_is_a_setting_of_its_own(monkeypatch):
     client = TestClient(server.app)
     with patch.object(server, "CFG", dict(server.DEFAULTS)), patch.object(server, "save_config") as save:
         assert client.get("/polyglot/info").json()["current"] == HY
-        server.post_config(server.ConfigUpdate(**{**values, "polyglot_model": MODEL}))
+        server._apply_settings(server.ConfigUpdate(**{**values, "polyglot_model": MODEL}).model_dump())
         assert client.get("/polyglot/info").json()["current"] == MODEL
         del values["polyglot_model"]                        # an older client
-        server.post_config(server.ConfigUpdate(**values))
+        server._apply_settings(server.ConfigUpdate(**values).model_dump())
         assert server.CFG["polyglot_model"] == MODEL and save.call_count == 2
 
 

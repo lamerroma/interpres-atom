@@ -61,8 +61,8 @@ def parse_csv(data: bytes) -> list[Entry]:
         i = idx.get(name)
         return row[i].strip() if i is not None and i < len(row) else ""
 
-    return _validated(Entry(col(r, "en"), col(r, "uk"), col(r, "domain"), col(r, "note"))
-                      for r in body)
+    return validated(Entry(col(r, "en"), col(r, "uk"), col(r, "domain"), col(r, "note"))
+                     for r in body)
 
 
 def parse_tbx(data: bytes) -> list[Entry]:
@@ -102,7 +102,7 @@ def parse_tbx(data: bytes) -> list[Entry]:
                 domain = (el.text or "").strip()
         if "en" in terms and "uk" in terms:
             entries.append(Entry(terms["en"], terms["uk"], domain, ""))
-    return _validated(entries)
+    return validated(entries)
 
 
 def parse_file(filename: str, data: bytes) -> list[Entry]:
@@ -123,7 +123,7 @@ def to_csv(entries) -> bytes:
     return out.getvalue().encode("utf-8")
 
 
-def _validated(entries) -> list[Entry]:
+def validated(entries) -> list[Entry]:
     out = []
     for e in entries:
         if not e.en or not e.uk:

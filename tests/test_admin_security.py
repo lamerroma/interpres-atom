@@ -85,9 +85,9 @@ class AdminAuthTests(unittest.TestCase):
             self.assertNotIn("auth_pass_hash", data)
 
     def test_brute_force_lockout(self):
-        for _ in range(3):
+        for n in range(3):
             self.assertEqual(
-                self.client.get("/admin", headers=basic("admin", "bad")).status_code, 401)
+                self.client.get("/admin", headers=basic("admin", f"bad{n}")).status_code, 401)
         resp = self.client.get("/admin", headers=self.ok)
         self.assertEqual(resp.status_code, 429)
         self.assertIn("Retry-After", resp.headers)
