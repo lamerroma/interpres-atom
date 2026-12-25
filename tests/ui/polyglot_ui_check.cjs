@@ -1,45 +1,62 @@
-// Browser check of /polyglot; run by tests/integration/test_polyglot.py.
-// Prints one JSON line with what the user would see.
+// Browser check of the text section with Polyglot; run by
+// tests/integration/test_polyglot.py.  Prints one JSON line with what the user sees.
 const {chromium} = require('playwright');
 
 (async () => {
   const browser = await chromium.launch();
-  const context = await browser.newContext();
+  const page = await (await browser.newContext()).newPage();
   const errors = [];
-  context.on('page', (p) => {
-    p.on('pageerror', (e) => errors.push(e.message));
-    p.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
-  });
-  const main = await context.newPage();
-  await main.goto(process.argv[2]);
-  const [page] = await Promise.all([context.waitForEvent('page'), main.click('a.tab')]);
-  await page.waitForSelector('#go:not([disabled])');
+  page.on('pageerror', (e) => errors.push(e.message));
+  page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
+  await page.goto(process.argv[2] + '/polyglot');       // the former address
   const text = (id) => page.textContent('#' + id);
-  const seen = {default_model: await page.inputValue('#model')};
+  const outcome = () => page.$eval('#text-outcome', (e) => [e.className, e.querySelector('strong').textContent]);
+  const finished = async () => {
+    await page.click('#text-go');
+    await page.waitForSelector('#text-outcome:not([hidden]) #text-details', {state: 'attached'});
+  };
+  await page.waitForSelector('#text-model option', {state: 'attached'});
+  const seen = {default_model: await page.inputValue('#text-model')};
   await page.waitForSelector('#announce:not([hidden])');
-  seen.announcement = await text('announce');
-  await page.selectOption('#model', process.argv[4]);
+  seen.announcement = await text('announce-text');
+  await page.click('#text-more');
+  await page.selectOption('#text-model', process.argv[4]);
 
-  await page.fill('#input', 'Pressure 17.6 MPa.\n\nCheck valve K-101 and the MSIV.');
-  await page.fill('#terms', 'no equals sign');
-  await page.click('#go');
-  seen.bad_glossary = await text('status');
+  // the source language is left to the detection
+  await page.fill('#text-input', 'Pressure 17.6 MPa.\n\nCheck valve K-101 and the MSIV.');
+  seen.detected = await text('text-detected');
+  await page.fill('#text-terms', 'no equals sign');
+  await page.click('#text-go');
+  seen.bad_glossary = await text('text-outcome');
 
-  await page.fill('#terms', 'valve | valves = клапан | вентиль');
-  await page.click('#go');
-  await page.waitForSelector('#copy:not([hidden])');
-  for (const id of ['result', 'metrics', 'warnings', 'review', 'status']) seen[id] = await text(id);
-  seen.terms = await text('term-counts');
+  await page.fill('#text-terms', 'valve | valves = клапан | вентиль');
+  await finished();
+  seen.result = await page.inputValue('#text-result');
+  seen.outcome = await outcome();
+  seen.notes = await page.textContent('#text-outcome > ul');
+  seen.review = await text('text-review');
+  seen.details = await text('text-details');
+  await page.click('#text-copy');
+  seen.copy = await text('text-copy');
+  await page.fill('#text-terms', '');
+  await page.click('#text-terms');
+  await page.keyboard.press('Control+V');
+  seen.copied = await page.inputValue('#text-terms');
+  await page.fill('#text-terms', 'valve = клапан');
 
-  await page.click('#go');
-  await page.waitForFunction(() => document.getElementById('result').textContent.length > 5);
-  await page.click('#stop');
-  await page.waitForFunction(() => !document.getElementById('go').disabled);
-  seen.stopped = await text('status');
-  await page.fill('#input', process.argv[3]);
-  await page.click('#go');
-  await page.waitForSelector('#copy:not([hidden])');
-  seen.lost = await page.$eval('#status', (e) => [e.textContent, e.className]);
+  await page.uncheck('#text-glossary');
+  await finished();
+  seen.without_glossary = await text('text-details');
+  await page.check('#text-glossary');
+
+  await page.click('#text-go');
+  await page.waitForFunction(() => document.getElementById('text-result').value.length > 5);
+  await page.click('#text-stop');
+  await page.waitForSelector('#text-go:not([disabled])');
+  seen.stopped = await text('text-outcome');
+  await page.fill('#text-input', process.argv[3]);
+  await finished();
+  seen.lost = await outcome();
   seen.stored = await page.evaluate(() => localStorage.length + sessionStorage.length);
   seen.errors = errors;
   console.log(JSON.stringify(seen));

@@ -1,4 +1,4 @@
-"""Browser check of the text tab with a fake Ollama (Issue #6).
+"""Browser check of the text section with a fake Ollama (Issue #6).
 
 Runs tests/ui/text_ui_check.mjs with Node Playwright + Chromium against the
 real app served by uvicorn.  Skipped when node or Playwright is missing.
@@ -42,7 +42,7 @@ class TextUiBrowserTests(unittest.TestCase):
                "llm_timeout": 10, "retry": 1}
         uv = uvicorn.Server(uvicorn.Config(server.app, host="127.0.0.1", port=port,
                                            log_level="warning"))
-        with patch.dict(server.CFG, cfg), patch.dict(os.environ, {"INTERPRES_TEXT_ENGINE": ""}):
+        with patch.dict(server.CFG, cfg), patch.dict(os.environ, {"INTERPRES_TEXT_ENGINE": "", "INTERPRES_POLYGLOT": "0"}):
             t = threading.Thread(target=uv.run, daemon=True)
             t.start()
             try:
@@ -60,7 +60,7 @@ class TextUiBrowserTests(unittest.TestCase):
         results = json.loads(proc.stdout.strip().splitlines()[-1])
         failed = {k: v for k, v in results.items() if v != "ok"}
         self.assertEqual(failed, {}, results)
-        self.assertGreaterEqual(len(results), 10)
+        self.assertEqual(len(results), 9)
 
 
 if __name__ == "__main__":

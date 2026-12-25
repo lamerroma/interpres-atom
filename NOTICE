@@ -16,9 +16,7 @@ Code copied or adapted from other projects keeps its original copyright
 notice and license. Record each borrowed component here: project, source
 URL, license, and the files it appears in.
 
-- static/marked.min.js — marked v15.0.12, https://github.com/markedjs/marked
-  Copyright (c) 2011-2025, Christopher Jeffrey. MIT License (header kept in
-  the file). Bundled unchanged so the UI works without internet access.
+Nothing is bundled at the moment.
 
 Optional component, installed by npm, not bundled (polyglot_service/)
 ---------------------------------------------------------------------

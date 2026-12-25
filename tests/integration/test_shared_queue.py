@@ -62,7 +62,7 @@ def ollama():
 @pytest.fixture(scope="module")
 def gateway(ollama):
     s = Settings(ollama_url=ollama.url,
-                 clients=(Client("interpres", IA, ("text",)),
+                 clients=(Client("interpres", IA, ("text", "file")),
                           Client("docutranslate", DT, ("file",))),
                  gpu_metrics="off", status_cache_seconds=0, abort_grace=0.1,
                  connect_timeout=2.0, read_timeout=20.0).validate()
@@ -150,7 +150,7 @@ def wait_until(pred, timeout=5.0):
 class Stream:
     """One streamed request (text or document) in a background thread."""
 
-    def __init__(self, client, *, text=None, doc=None, name="test.docx"):
+    def __init__(self, client, *, text=None, doc=None, name="test.docx", **form):
         self.client = client
         self.events: list[dict] = []
         self.finished_at = None
@@ -160,7 +160,7 @@ class Stream:
         else:
             self.args = dict(method="POST", url="/translate-file",
                              files={"file": (name, doc, DOCX)},
-                             data={"lang_from": "English", "lang_to": "Ukrainian"})
+                             data={"lang_from": "English", "lang_to": "Ukrainian", **form})
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
 
@@ -439,6 +439,27 @@ def test_native_glossary_gets_only_the_terms_of_the_document(ia, ollama):
     with patch.dict("os.environ", {"INTERPRES_DOCUTRANSLATE_GLOSSARY": "0"}):
         assert Stream(session(ia), doc=buf.getvalue()).join().of("download")
     assert "=>" not in ollama.doc_prompts[0]
+    # the switch on the page: for one document
+    ollama.doc_prompts.clear()
+    assert Stream(session(ia), doc=buf.getvalue(), use_glossary="false").join().of("download")
+    assert "=>" not in ollama.doc_prompts[0]
+
+
+def test_queue_position_of_a_built_in_engine(ia, ollama, monkeypatch):
+    """TXT and PDF wait at the gateway too, and the user sees it."""
+    # as at a start with the gateway: the local scheduler never makes one wait
+    monkeypatch.setattr(server, "_llm", server.LLMScheduler(slots=1_000_000))
+    ollama.delay = 0.05
+    text = Stream(session(ia), text="SLOW long text that holds the only GPU slot. " * 3)
+    assert text.wait_for(lambda e: e["type"] == "partial")
+    client = session(ia)
+    doc = Stream(client, doc=b"Close the valve.", name="note.txt")
+    progress = lambda: client.get(f"/jobs/{doc.id}/progress").json()
+    assert wait_until(lambda: progress().get("state") == "waiting", 10), progress()
+    assert progress()["ahead"] >= 1
+    client.post(f"/stop/{doc.id}")
+    doc.join(20)
+    text.join(60)
 
 
 def test_glossary_direction_and_priority():

@@ -1,6 +1,6 @@
 """Client of the internal Polyglot service (``polyglot_service/``).
 
-Experimental second engine for text, shown on ``/polyglot``.  The translation
+The text engine of 2.0 (section "Текст" of the page).  The translation
 is returned exactly as Polyglot made it: no number restoring, emphasis fixes
 or other post-processing of Interpres-Atom, so that the engines can be
 compared.  Only line boundaries are put back (``polyglot_layout``); the checks

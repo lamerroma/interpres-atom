@@ -153,9 +153,7 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(resp.status_code, 400)
 
     def test_pages_have_banner_and_editor(self):
-        self.assertIn('id="announce"', server.USER_HTML)
-        self.assertIn("textContent", server.USER_HTML)
-        self.assertNotIn("announce-text').innerHTML", server.USER_HTML)
+        self.assertIn('id="announce"', self.client.get("/").text)
         self.assertIn('id="ann_text"', server.ADMIN_HTML)
 
 

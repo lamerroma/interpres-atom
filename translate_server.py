@@ -58,7 +58,7 @@ if _missing_opt:
 import requests as req_lib
 from starlette.concurrency import run_in_threadpool
 from fastapi import FastAPI, UploadFile, File, Form, Request
-from fastapi.responses import HTMLResponse, StreamingResponse, JSONResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from admin_auth import (
@@ -1957,1257 +1957,6 @@ def translate_xlsx_bytes(content, base_name, lang_from, lang_to, stop_event):
            translated_bytes)
 
 
-USER_HTML = r"""<!DOCTYPE html>
-<html lang="uk">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Interpres-Atom</title>
-<script src="/static/marked.min.js"></script>
-<style>
-  * { box-sizing: border-box; margin: 0; padding: 0; }
-  :root {
-    --bg: #f8fafc;
-    --card: #ffffff;
-    --border: #e2e8f0;
-    --text: #1e293b;
-    --muted: #64748b;
-    --primary: #2563eb;
-    --primary-hover: #1d4ed8;
-    --primary-light: #dbeafe;
-    --danger: #dc2626;
-    --danger-hover: #b91c1c;
-    --success: #16a34a;
-    --success-hover: #15803d;
-    --shadow: 0 1px 3px rgba(0,0,0,0.04), 0 1px 2px rgba(0,0,0,0.06);
-  }
-  body {
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    background: var(--bg);
-    color: var(--text);
-    padding: 32px 20px;
-    min-height: 100vh;
-    line-height: 1.5;
-  }
-  .container { width: 80%; max-width: 100%; margin: 0 auto; }
-  .announce { display: none; align-items: flex-start; gap: 10px; margin: -12px 0 20px;
-    padding: 10px 14px; border-radius: 10px; border: 1px solid; font-size: 0.92rem; }
-  .announce.visible { display: flex; }
-  .announce-icon { flex-shrink: 0; font-weight: 700; }
-  .announce-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
-  .announce-text a { color: inherit; text-decoration: underline; }
-  .announce-close { background: none; border: none; cursor: pointer; color: inherit;
-    font-size: 1.1rem; line-height: 1; padding: 0 2px; opacity: .7; }
-  .announce-close:hover { opacity: 1; }
-  .announce.info { background: #eff6ff; border-color: #bfdbfe; color: #1e3a8a; }
-  .announce.warning { background: #fffbeb; border-color: #fde68a; color: #92400e; }
-  .announce.critical { background: #fef2f2; border-color: #fecaca; color: #991b1b; }
-  header { display: flex; align-items: flex-start; justify-content: space-between; margin-bottom: 32px; }
-  header > div { text-align: left; }
-  header h1 { font-size: 1.75rem; font-weight: 600; color: var(--text); }
-  header p { color: var(--muted); font-size: 0.95rem; margin-top: 4px; }
-
-  .card {
-    background: var(--card);
-    border: 1px solid var(--border);
-    border-radius: 12px;
-    padding: 24px;
-    box-shadow: var(--shadow);
-    margin-bottom: 16px;
-  }
-
-  .lang-bar {
-    display: grid;
-    grid-template-columns: 1fr auto 1fr;
-    gap: 12px;
-    align-items: end;
-  }
-  .lang-bar label { display: block; font-size: 0.8rem; color: var(--muted); margin-bottom: 6px; font-weight: 500; }
-  .lang-bar select {
-    width: 100%; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px;
-    font-size: 0.95rem; background: var(--card); cursor: pointer;
-  }
-  .lang-bar select:focus { outline: none; border-color: var(--primary); box-shadow: 0 0 0 3px var(--primary-light); }
-  .swap-btn {
-    width: 40px; height: 40px; border-radius: 8px; border: 1px solid var(--border);
-    background: var(--card); cursor: pointer; font-size: 1.1rem; color: var(--muted);
-    display: flex; align-items: center; justify-content: center;
-    transition: all 0.15s;
-  }
-  .swap-btn:hover { border-color: var(--primary); color: var(--primary); }
-
-  .tabs { display: flex; gap: 4px; margin-bottom: 16px; background: var(--border); padding: 4px; border-radius: 10px; }
-  .tab {
-    flex: 1; padding: 10px; border: none; background: transparent; cursor: pointer;
-    border-radius: 7px; font-size: 0.95rem; font-weight: 500; color: var(--muted);
-    transition: all 0.15s;
-  }
-  a.tab { text-align: center; text-decoration: none; }
-  .tab.active { background: var(--card); color: var(--text); box-shadow: var(--shadow); }
-
-  .panel { display: none; }
-  .panel.active { display: block; }
-
-  textarea {
-    width: 100%; padding: 14px; border: 1px solid var(--border); border-radius: 8px;
-    font-size: 0.95rem; font-family: inherit; resize: vertical; min-height: 140px;
-    line-height: 1.6; background: var(--card); color: var(--text);
-  }
-  textarea:focus { outline: none; border-color: var(--primary); box-shadow: 0 0 0 3px var(--primary-light); }
-  textarea[readonly] { background: #f1f5f9; }
-
-  .rich-editor {
-    width: 100%; padding: 14px; border: 1px solid var(--border); border-radius: 8px;
-    font-size: 0.95rem; font-family: inherit; min-height: 140px; max-height: 400px;
-    line-height: 1.6; background: var(--card); color: var(--text);
-    overflow-y: auto; overflow-x: hidden; box-sizing: border-box; outline: none;
-    word-break: break-word; overflow-wrap: break-word;
-  }
-  .rich-editor:focus { border-color: var(--primary); box-shadow: 0 0 0 3px var(--primary-light); }
-  .rich-editor[contenteditable]:empty:before {
-    content: attr(data-placeholder); color: #aaa; pointer-events: none;
-  }
-  .rich-editor b, .rich-editor strong { font-weight: bold; }
-  .rich-editor i, .rich-editor em { font-style: italic; }
-  .rich-editor u { text-decoration: underline; }
-  .rich-editor h1, .rich-editor h2, .rich-editor h3 { margin: 0.3em 0; font-weight: bold; }
-  .rich-editor h1 { font-size: 1.4em; }
-  .rich-editor h2 { font-size: 1.2em; }
-  .rich-editor h3 { font-size: 1.05em; }
-  .rich-editor ul, .rich-editor ol { margin: 4px 0 4px 20px; padding: 0; }
-  .rich-editor table { border-collapse: collapse; width: 100%; margin: 4px 0; }
-  .rich-editor td, .rich-editor th { border: 1px solid var(--border); padding: 4px 8px; }
-
-  .result-content {
-    width: 100%; padding: 14px; border: 1px solid var(--border); border-radius: 8px;
-    font-size: 0.95rem; font-family: inherit; min-height: 80px;
-    line-height: 1.6; background: #f1f5f9; color: var(--text);
-    box-sizing: border-box; overflow-y: auto; overflow-x: hidden;
-    word-break: break-word; overflow-wrap: break-word;
-  }
-  .result-content.plain { white-space: pre-wrap; tab-size: 4; }
-  .result-content b, .result-content strong { font-weight: bold; }
-  .result-content i, .result-content em { font-style: italic; }
-  .result-content u { text-decoration: underline; }
-  .result-content h1, .result-content h2, .result-content h3 { margin: 0.3em 0; font-weight: bold; }
-  .result-content h1 { font-size: 1.4em; }
-  .result-content h2 { font-size: 1.2em; }
-  .result-content h3 { font-size: 1.05em; }
-  .result-content ul, .result-content ol { margin: 4px 0 4px 20px; padding: 0; }
-  .result-content p { margin: 0 0 0.8em; }
-  .result-content p:last-child { margin-bottom: 0; }
-  .result-content table { border-collapse: collapse; width: 100%; margin: 4px 0; }
-  .result-content td, .result-content th { border: 1px solid var(--border); padding: 4px 8px; }
-
-  /* ── Drop zone ─────────────────────────────────────────────────────────── */
-  .drop-zone {
-    border: 2px dashed var(--border); border-radius: 10px; padding: 40px 20px;
-    text-align: center; cursor: pointer; transition: all 0.15s; background: var(--card);
-  }
-  .drop-zone:hover, .drop-zone.drag-over { border-color: var(--primary); background: var(--primary-light); }
-  .drop-zone.has-file { border-color: var(--success); background: #f0fdf4; padding: 18px 20px; }
-  .drop-zone-icon { font-size: 2rem; margin-bottom: 8px; }
-  .drop-zone-text { color: var(--muted); font-size: 0.95rem; }
-  .drop-zone-hint { color: var(--muted); font-size: 0.8rem; margin-top: 4px; }
-  .drop-zone input { display: none; }
-  .drop-zone-selected { display: none; align-items: center; gap: 12px; }
-  .drop-zone.has-file .drop-zone-empty { display: none; }
-  .drop-zone.has-file .drop-zone-selected { display: flex; }
-  .dz-check { width: 40px; height: 40px; border-radius: 50%; background: var(--success);
-    display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
-  .dz-check svg { width: 20px; height: 20px; stroke: white; fill: none; stroke-width: 2.5; }
-  .dz-file-info { text-align: left; flex: 1; min-width: 0; }
-  .dz-file-name { font-weight: 600; font-size: 0.95rem; color: var(--text);
-    white-space: normal; overflow-wrap: anywhere; word-break: break-word; }
-  .dz-file-meta { font-size: 0.8rem; color: var(--muted); margin-top: 2px; }
-  .dz-clear { background: none; border: none; cursor: pointer; color: var(--muted);
-    font-size: 1.2rem; padding: 4px; line-height: 1; flex-shrink: 0; }
-  .dz-clear:hover { color: var(--danger); }
-
-  /* ── File task area ─────────────────────────────────────────────────────── */
-  .file-task-id { font-size: 0.78rem; color: var(--muted); margin-top: 10px;
-    display: none; padding: 4px 8px; background: var(--bg); border-radius: 6px;
-    border: 1px solid var(--border); }
-  .file-task-id.visible { display: block; }
-  .file-task-id span { font-family: monospace; color: var(--primary); }
-
-  .file-log-box {
-    display: none; margin-top: 12px; padding: 12px 14px; background: var(--bg);
-    border: 1px solid var(--border); border-radius: 8px;
-    max-height: 180px; overflow-y: auto; font-size: 0.78rem; line-height: 1.6;
-    color: var(--text); font-family: monospace; white-space: pre-wrap; word-break: break-word;
-  }
-  .file-log-box.visible { display: block; }
-  .file-log-box .log-done { color: #d97706; font-weight: 600; }
-  .file-log-box .log-error { color: var(--danger); }
-
-  .file-progress-wrap { display: none; margin-top: 10px; }
-  .file-progress-wrap.visible { display: block; }
-  .file-progress-bar { height: 4px; background: var(--border); border-radius: 2px; overflow: hidden; }
-  .file-progress-fill { height: 100%; background: var(--primary); border-radius: 2px;
-    transition: width 0.3s; width: 0%; }
-  .file-progress-timing { font-size: 0.78rem; color: var(--muted); margin-top: 4px; }
-  .rich-editor { white-space: pre-wrap; }
-  .server-load { font-size: 0.82rem; color: var(--muted); margin-top: 6px; }
-  .server-load.free { color: #16803c; }
-  .server-load.busy { color: #b7791f; }
-  .server-load.offline { color: #dc2626; }
-  .file-progress-label { font-size: 0.78rem; color: var(--muted); margin-top: 4px; }
-
-  .file-stats { display: none; margin-top: 12px; }
-  .file-stats.visible { display: flex; gap: 0; }
-  .stat-cell { flex: 1; text-align: center; padding: 8px 4px;
-    border: 1px solid var(--border); border-right: none; background: var(--card); }
-  .stat-cell:first-child { border-radius: 8px 0 0 8px; }
-  .stat-cell:last-child { border-right: 1px solid var(--border); border-radius: 0 8px 8px 0; }
-  .stat-label { font-size: 0.68rem; color: var(--muted); text-transform: uppercase;
-    letter-spacing: 0.05em; font-weight: 600; }
-  .stat-value { font-size: 0.9rem; font-weight: 600; color: var(--text); margin-top: 2px; }
-
-  .file-actions { display: flex; gap: 10px; margin-top: 14px; align-items: center; flex-wrap: wrap; }
-
-  /* ── Generic buttons ────────────────────────────────────────────────────── */
-  .actions { display: flex; gap: 10px; margin-top: 14px; align-items: center; flex-wrap: wrap; }
-  button.primary, .download-link {
-    background: var(--primary); color: white; border: none; border-radius: 8px;
-    padding: 11px 22px; font-size: 0.95rem; font-weight: 500; cursor: pointer;
-    transition: background 0.15s; text-decoration: none; display: inline-flex; align-items: center; gap: 6px;
-  }
-  button.primary:hover { background: var(--primary-hover); }
-  button.primary:disabled { background: #93c5fd; cursor: not-allowed; }
-  button.secondary {
-    background: var(--card); color: var(--text); border: 1px solid var(--border); border-radius: 8px;
-    padding: 10px 18px; font-size: 0.95rem; font-weight: 500; cursor: pointer;
-    transition: background 0.15s; display: none; align-items: center; gap: 6px;
-  }
-  button.secondary:hover { background: var(--bg); }
-  button.secondary.visible { display: inline-flex; }
-  button.stop {
-    background: var(--danger); color: white; border: none; border-radius: 8px;
-    padding: 11px 22px; font-size: 0.95rem; font-weight: 500; cursor: pointer;
-    transition: background 0.15s; display: none;
-  }
-  button.stop:hover { background: var(--danger-hover); }
-  button.stop.visible { display: inline-block; }
-  .download-link { background: var(--success); display: none; }
-  .download-link:hover { background: var(--success-hover); }
-  .download-link.visible { display: inline-flex; }
-  button.preview-btn {
-    background: #7c3aed; color: white; border: none; border-radius: 8px;
-    padding: 11px 22px; font-size: 0.95rem; font-weight: 500; cursor: pointer;
-    transition: background 0.15s; display: none; align-items: center; gap: 6px;
-  }
-  button.preview-btn:hover { background: #6d28d9; }
-  button.preview-btn.visible { display: inline-flex; }
-
-  /* Preview modal */
-  #preview-modal {
-    display: none; position: fixed; inset: 0; z-index: 1000;
-    background: rgba(0,0,0,.55); flex-direction: column;
-  }
-  #preview-modal.open { display: flex; }
-  #preview-toolbar {
-    background: #1e293b; color: white; display: flex; align-items: center;
-    gap: 10px; padding: 8px 16px; flex-shrink: 0;
-  }
-  #preview-toolbar span { font-size: .9rem; flex: 1; opacity: .7; }
-  #preview-toolbar button {
-    padding: 6px 16px; font-size: .85rem; border-radius: 6px;
-    border: none; cursor: pointer; font-family: inherit;
-  }
-  #btn-preview-pdf { background: #2563eb; color: white; }
-  #btn-preview-pdf:hover { background: #1d4ed8; }
-  #btn-preview-close { background: #475569; color: white; }
-  #btn-preview-close:hover { background: #334155; }
-  #preview-iframe {
-    flex: 1; border: none; background: white;
-    margin: 12px; border-radius: 8px; overflow: hidden;
-  }
-
-  .status { font-size: 0.85rem; color: var(--muted); display: flex; align-items: center; gap: 8px; }
-  .status.error { color: var(--danger); }
-  .status.success { color: var(--success); }
-  .status.warning { color: #b45309; }
-  .spinner {
-    width: 14px; height: 14px; border: 2px solid var(--border); border-top-color: var(--primary);
-    border-radius: 50%; animation: spin 0.8s linear infinite; display: none;
-  }
-  .spinner.visible { display: inline-block; }
-  @keyframes spin { to { transform: rotate(360deg); } }
-
-  .result-label { font-size: 0.85rem; color: var(--muted); margin-bottom: 8px; font-weight: 500; }
-  .footer { text-align: center; margin-top: 24px; font-size: 0.8rem; color: var(--muted); }
-  .footer a { color: var(--muted); text-decoration: none; }
-  .footer a:hover { color: var(--primary); }
-
-  /* Side-by-side text translation layout */
-  .split-layout {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 16px;
-    align-items: start;
-  }
-  @media (max-width: 640px) {
-    .split-layout { grid-template-columns: 1fr; }
-  }
-  .split-panel { display: flex; flex-direction: column; min-width: 0; overflow: hidden; }
-  .panel-label {
-    font-size: 0.8rem; color: var(--muted); font-weight: 500;
-    margin-bottom: 8px; display: flex; align-items: center; gap: 8px; min-height: 22px;
-  }
-  .rich-editor { min-height: 320px; max-height: 70vh; }
-  .result-content { min-height: 320px; max-height: 70vh; }
-  .result-content.streaming { color: var(--muted); font-style: italic; white-space: pre-wrap; }
-  .result-placeholder { color: #aaa; font-size: 0.9rem; padding: 14px; }
-
-  .model-bar { display: flex; align-items: center; gap: 16px; margin-top: 12px; flex-wrap: wrap; }
-  .conn-status { display: flex; align-items: center; gap: 6px; font-size: 0.82rem; color: var(--muted); white-space: nowrap; }
-  .conn-dot { width: 9px; height: 9px; border-radius: 50%; flex-shrink: 0; background: #94a3b8; transition: background 0.3s; }
-  .conn-dot.ok { background: var(--success); }
-  .conn-dot.err { background: var(--danger); }
-
-  .online-badge {
-    display: inline-flex; align-items: center; gap: 5px;
-    font-size: 0.78rem; color: var(--muted);
-    background: var(--bg); border: 1px solid var(--border);
-    border-radius: 999px; padding: 2px 10px 2px 6px;
-  }
-  .online-dot {
-    width: 7px; height: 7px; border-radius: 50%;
-    background: var(--success); flex-shrink: 0;
-    animation: pulse 2s ease-in-out infinite;
-  }
-  @keyframes pulse {
-    0%, 100% { opacity: 1; } 50% { opacity: .4; }
-  }
-  .btn-help {
-    width: 28px; height: 28px; border-radius: 50%;
-    border: 2px solid var(--border); background: var(--bg);
-    color: var(--muted); font-size: 0.95rem; font-weight: 700;
-    cursor: pointer; display: flex; align-items: center; justify-content: center;
-    transition: border-color .15s, color .15s;
-  }
-  .btn-help:hover { border-color: var(--primary); color: var(--primary); }
-  .help-modal {
-    display: none; position: fixed; inset: 0;
-    background: rgba(0,0,0,.45); z-index: 1000;
-    align-items: center; justify-content: center;
-  }
-  .help-modal.open { display: flex; }
-  .help-box {
-    background: var(--card); border-radius: 14px;
-    padding: 28px 32px; max-width: 810px; width: 90%;
-    box-shadow: 0 8px 32px rgba(0,0,0,.18);
-    position: relative; max-height: 80vh; overflow-y: auto;
-  }
-  .help-box h2 { font-size: 1.1rem; font-weight: 600; margin-bottom: 16px; }
-  .help-box p, .help-box li { font-size: 0.92rem; color: var(--muted); line-height: 1.6; }
-  .help-box ul { padding-left: 18px; margin: 8px 0; }
-  .help-box li { margin-bottom: 6px; }
-  .help-box .close-help {
-    position: absolute; top: 14px; right: 16px;
-    background: none; border: none; font-size: 1.3rem;
-    cursor: pointer; color: var(--muted);
-  }
-  .help-box .close-help:hover { color: var(--text); }
-  .help-section { margin-bottom: 18px; }
-  .help-section h3 { font-size: 0.85rem; font-weight: 600; color: var(--text); margin-bottom: 6px; text-transform: uppercase; letter-spacing: .04em; }
-</style>
-</head>
-<body>
-<div class="container">
-  <header>
-    <div>
-      <h1>Interpres-Atom</h1>
-      <p>Автономний переклад текстів та документів</p>
-    </div>
-    <div style="display:flex;align-items:center;gap:10px;">
-      <button class="btn-help" onclick="openHelp()" title="Довідка">?</button>
-      <span class="online-badge" id="online-badge" title="Користувачів онлайн">
-        <span class="online-dot"></span>
-        <span id="online-count">—</span>
-      </span>
-    </div>
-  </header>
-
-  <div id="announce" class="announce" role="status" aria-live="polite">
-    <span class="announce-icon" id="announce-icon" aria-hidden="true"></span>
-    <div class="announce-text" id="announce-text"></div>
-    <button class="announce-close" id="announce-close" title="Сховати" aria-label="Сховати оголошення">&#x2715;</button>
-  </div>
-
-  <div id="help-modal" class="help-modal" onclick="if(event.target===this)this.classList.remove('open')">
-    <div class="help-box">
-      <button class="close-help" onclick="document.getElementById('help-modal').classList.remove('open')">&#x2715;</button>
-      <h2>Як користуватись Interpres-Atom</h2>
-      <div style="background:#fef3c7;border:1px solid #f59e0b;border-radius:8px;padding:10px 14px;margin-bottom:18px;font-size:0.88rem;color:#92400e;">
-        &#9888;&#65039; <strong>Бета-версія.</strong> Система перебуває в тестуванні та може містити помилки. Будь ласка, перевіряйте результати перекладу перед використанням.
-      </div>
-      <div class="help-section">
-        <h3>Переклад тексту</h3>
-        <ul>
-          <li>Вставте або введіть текст у ліве поле.</li>
-          <li>Оберіть мову перекладу. За потреби вкажіть мову оригіналу.</li>
-          <li>Натисніть <strong>Перекласти</strong> — результат з'явиться праворуч.</li>
-          <li>Кнопка <strong>Очистити</strong> скидає обидва поля.</li>
-        </ul>
-      </div>
-      <div class="help-section">
-        <h3>Переклад файлів</h3>
-        <ul>
-          <li>Підтримуються формати: <strong>DOCX, PDF, PPTX, XLSX, TXT</strong>.</li>
-          <li>Перетягніть файл на зону завантаження або натисніть щоб обрати.</li>
-          <li>Після завершення з'явиться кнопка <strong>Завантажити</strong>.</li>
-          <li>Для DOCX також доступна кнопка <strong>Переглянути</strong> — перегляд у браузері та збереження як PDF.</li>
-          <li>Переклад тексту, DOCX та PDF використовують різні механізми обробки — якість і стиль результату можуть відрізнятись залежно від формату.</li>
-        </ul>
-      </div>
-      <div class="help-section">
-        <h3>Зупинка перекладу</h3>
-        <ul>
-          <li>Натисніть <strong>Зупинити</strong> під час обробки щоб перервати переклад.</li>
-        </ul>
-      </div>
-      <div class="help-section">
-        <h3>Обмеження</h3>
-        <ul>
-          <li>PDF — максимум <strong><span id="help-limit-pages">10</span> сторінок</strong> за один запит.</li>
-          <li>Текст / файли — максимум <strong><span id="help-limit-chars">30 000</span> символів</strong>.</li>
-          <li>Розмір завантаження — максимум <strong><span id="help-limit-upload">50</span> MB</strong>.</li>
-        </ul>
-      </div>
-      <div class="help-section">
-        <h3>Якість перекладу</h3>
-        <ul>
-          <li>Переклад виконується за допомогою штучного інтелекту. Результат може містити неточності, особливо у технічних, юридичних або спеціалізованих текстах.</li>
-          <li>Завжди перевіряйте перекладений текст перед використанням.</li>
-        </ul>
-      </div>
-      <div class="help-section">
-        <h3>Конфіденційність</h3>
-        <ul>
-          <li>Всі документи та тексти обробляються <strong>локально</strong> на сервері організації.</li>
-          <li>Жодні дані не передаються в інтернет або на зовнішні сервери.</li>
-        </ul>
-      </div>
-    </div>
-  </div>
-
-  <div class="card">
-    <div class="lang-bar">
-      <div>
-        <label>З мови</label>
-        <select id="lang_from"></select>
-      </div>
-      <button class="swap-btn" onclick="swapLangs()" title="Поміняти мови місцями">⇄</button>
-      <div>
-        <label>На мову</label>
-        <select id="lang_to"></select>
-      </div>
-    </div>
-    <div class="model-bar">
-      <div class="conn-status">
-        <span class="conn-dot" id="conn-dot"></span>
-        <span id="conn-text">Перевірка...</span>
-        <span id="model-name" style="display:none;">· використовується мовна модель <strong id="model-name-val"></strong></span>
-      </div>
-      <div id="server-load" class="server-load" aria-live="polite">Перевіряємо навантаження сервера...</div>
-    </div>
-  </div>
-
-  <div class="card">
-    <div class="tabs">
-      <!--TEXT_AND_FILE_TABS-->
-    </div>
-
-    <div id="panel-text" class="panel active">
-      <div class="split-layout">
-        <div class="split-panel">
-          <div class="panel-label">Оригінал</div>
-          <div id="input" class="rich-editor" contenteditable="plaintext-only" spellcheck="false"
-               data-gramm="false" data-placeholder="Введіть текст для перекладу..."></div>
-          <div id="char-counter" style="font-size:0.78rem;color:var(--muted);text-align:right;margin-top:4px;min-height:1.2em;line-height:1.2;"></div>
-          <div class="actions">
-            <button id="btn-translate" class="primary" onclick="doTranslate()">Перекласти</button>
-            <button id="btn-stop" class="stop" onclick="doStop()">Зупинити</button>
-            <button class="secondary" style="display:inline-flex;" onclick="clearInput()">Очистити</button>
-            <span class="spinner" id="text-spinner"></span>
-            <span class="status" id="text-status"></span>
-          </div>
-        </div>
-        <div class="split-panel">
-          <div class="panel-label" id="result-label">Переклад</div>
-          <div id="result" class="result-content">
-            <div class="result-placeholder">Переклад з'явиться тут...</div>
-          </div>
-        </div>
-      </div>
-    </div>
-
-    <div id="panel-file" class="panel">
-      <!-- Drop zone -->
-      <div class="drop-zone" id="drop-zone" onclick="dzClick()">
-        <input type="file" id="file-input" accept=".pdf,.docx,.pptx,.xlsx,.txt" onchange="fileSelected(this.files[0])">
-        <div class="drop-zone-empty">
-          <div class="drop-zone-icon">📄</div>
-          <div class="drop-zone-text">Натисніть або перетягніть файл</div>
-          <div class="drop-zone-hint">Підтримуються DOCX, PDF, TXT</div>
-        </div>
-        <div class="drop-zone-selected">
-          <div class="dz-check">
-            <svg viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"/></svg>
-          </div>
-          <div class="dz-file-info">
-            <div class="dz-file-name" id="dz-file-name"></div>
-            <div class="dz-file-meta" id="dz-file-meta">Файл обрано</div>
-          </div>
-          <button class="dz-clear" onclick="clearFile(event)" title="Видалити">&#x2715;</button>
-        </div>
-      </div>
-
-      <!-- Task ID -->
-      <div class="file-task-id" id="file-task-id">ID завдання: <span id="file-task-id-val"></span></div>
-
-      <!-- Progress bar -->
-      <div class="file-progress-wrap" id="file-progress-wrap">
-        <div class="file-progress-bar"><div class="file-progress-fill" id="file-progress-fill"></div></div>
-        <div class="file-progress-label" id="file-progress-label" aria-live="polite"></div>
-        <div class="file-progress-timing" id="file-progress-timing" aria-live="polite"></div>
-      </div>
-
-      <!-- Log box -->
-      <div class="file-log-box" id="file-log-box"></div>
-
-      <!-- Stats -->
-      <div class="file-stats" id="file-stats">
-        <div class="stat-cell"><div class="stat-label">Сегменти</div><div class="stat-value" id="stat-segs">—</div></div>
-        <div class="stat-cell"><div class="stat-label">Символи</div><div class="stat-value" id="stat-chars">—</div></div>
-        <div class="stat-cell"><div class="stat-label">Запити</div><div class="stat-value" id="stat-batches">—</div></div>
-        <div class="stat-cell"><div class="stat-label">Токени in</div><div class="stat-value" id="stat-tok-in">—</div></div>
-        <div class="stat-cell"><div class="stat-label">Токени out</div><div class="stat-value" id="stat-tok-out">—</div></div>
-        <div class="stat-cell"><div class="stat-label">Час</div><div class="stat-value" id="stat-time">—</div></div>
-      </div>
-
-      <!-- Actions -->
-      <div class="file-actions">
-        <button id="btn-file" class="primary" onclick="doTranslateFile()">Перекласти файл</button>
-        <button id="btn-file-stop" class="stop" onclick="doFileStop()">Зупинити</button>
-        <a id="download-link" class="download-link">↓ Завантажити</a>
-        <button id="btn-preview" class="preview-btn" onclick="openPreview()">&#128065; Переглянути</button>
-        <button id="btn-file-retry" class="secondary" onclick="doTranslateFile()">↺ Перекласти знову</button>
-        <span class="spinner" id="file-spinner"></span>
-      </div>
-    </div>
-  </div>
-
-  <div class="footer">
-    <a href="/admin">Адміністрування</a>
-    <span style="margin: 0 12px; color: var(--border);">|</span>
-    <span>Interpres-Atom v__APP_VERSION__</span>
-  </div>
-</div>
-
-<!-- Preview modal — must be in DOM before <script> runs -->
-<div id="preview-modal">
-  <div id="preview-toolbar">
-    <span id="preview-title">Перегляд перекладу</span>
-    <button id="btn-preview-pdf" onclick="savePdf()">&#128438; Зберегти PDF</button>
-    <button id="btn-preview-close" onclick="closePreview()">&#10005; Закрити</button>
-  </div>
-  <iframe id="preview-iframe" sandbox="allow-same-origin allow-modals" referrerpolicy="no-referrer"></iframe>
-</div>
-
-<script>
-// ── Tabs ──────────────────────────────────────────────────────────────
-function showTab(name) {
-  document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
-  document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
-  event.target.classList.add('active');
-  document.getElementById('panel-' + name).classList.add('active');
-}
-
-// ── Languages ─────────────────────────────────────────────────────────
-async function initLangs() {
-  const r = await fetch('/languages');
-  const langs = await r.json();
-  const from = document.getElementById('lang_from');
-  const to = document.getElementById('lang_to');
-  from.appendChild(new Option('Автовизначення', 'auto'));
-  langs.forEach(({label, value}) => {
-    from.appendChild(new Option(label, value));
-    to.appendChild(new Option(label, value));
-  });
-  to.value = 'Ukrainian';
-}
-
-function swapLangs() {
-  const from = document.getElementById('lang_from');
-  const to = document.getElementById('lang_to');
-  if (from.value === 'auto') return;
-  const tmp = from.value;
-  from.value = to.value;
-  to.value = tmp;
-}
-
-// ── Status helpers ────────────────────────────────────────────────────
-function setStatus(id, text, type='') {
-  const el = document.getElementById(id);
-  el.textContent = text;
-  el.className = 'status' + (type ? ' ' + type : '');
-}
-function setSpinner(id, on) {
-  document.getElementById(id).classList.toggle('visible', on);
-}
-function setWorking(prefix, on) {
-  document.getElementById('btn-' + (prefix === 'text' ? 'translate' : 'file')).disabled = on;
-  document.getElementById('btn-' + (prefix === 'text' ? 'stop' : 'file-stop')).classList.toggle('visible', on);
-  setSpinner(prefix + '-spinner', on);
-}
-
-// ── Text translation ──────────────────────────────────────────────────
-let _textController = null;
-let _textRequestId = null;
-let _textTokens = '';
-
-// Text of the editor with its line structure.  innerText is not used:
-// Chromium stores pasted lines as <div> blocks and innerText reports an
-// extra newline for every blank line.
-function editorPlainText(root) {
-  let out = '';
-  const walk = (node) => {
-    for (const n of node.childNodes) {
-      if (n.nodeType === Node.TEXT_NODE) { out += n.nodeValue; continue; }
-      if (n.nodeName === 'BR') { out += '\n'; continue; }
-      if (n.nodeType !== Node.ELEMENT_NODE) continue;
-      const block = /^(DIV|P|LI|TR|H[1-6]|PRE|BLOCKQUOTE)$/.test(n.nodeName);
-      if (block && out && !out.endsWith('\n')) out += '\n';
-      walk(n);
-      if (block && !out.endsWith('\n')) out += '\n';
-    }
-  };
-  walk(root);
-  return out;
-}
-
-async function doTranslate() {
-  const inputEl = document.getElementById('input');
-  if (_textController) return;
-  // Plain text only: the editor is plaintext-only and paste/drop insert
-  // text/plain, so no HTML or images reach the server.
-  const text = editorPlainText(inputEl).replace(/\u00a0/g, ' ').replace(/^\n+|\s+$/g, '');
-
-  if (!text.trim()) { setStatus('text-status', 'Введіть текст', 'error'); return; }
-
-  setWorking('text', true);
-  setStatus('text-status', 'Перекладаю...');
-  document.getElementById('result').innerHTML = '';
-  _textTokens = '';
-  _textController = new AbortController();
-
-  try {
-    const resp = await fetch('/translate', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      signal: _textController.signal,
-      body: JSON.stringify({
-        text,
-        lang_from: document.getElementById('lang_from').value,
-        lang_to: document.getElementById('lang_to').value,
-      }),
-    });
-    const reader = resp.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
-    while (true) {
-      const {done, value} = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, {stream: true});
-      const lines = buffer.split('\n');
-      buffer = lines.pop();
-      for (const line of lines) {
-        if (!line.startsWith('data: ')) continue;
-        let evt; try { evt = JSON.parse(line.slice(6)); } catch { continue; }
-        if (evt.type === 'id') _textRequestId = evt.text;
-        else if (evt.type === 'queue' && evt.ahead > 0) setStatus('text-status', `У черзі: попереду ${evt.ahead}`);
-        else if (evt.type === 'queue' && evt.ahead === 0) setStatus('text-status', 'Перекладаю...');
-        else if (evt.type === 'progress' && evt.total > 1) {
-          setStatus('text-status', `Перекладаю... частина ${Math.min(evt.done + 1, evt.total)} з ${evt.total}`);
-        }
-        else if (evt.type === 'partial') {
-          const resultEl = document.getElementById('result');
-          resultEl.classList.add('streaming', 'plain');
-          resultEl.textContent = evt.text;
-        }
-        else if (evt.type === 'token') {
-          // Stream tokens into result as plain text (fast visual feedback)
-          _textTokens += evt.text;
-          const resultEl = document.getElementById('result');
-          resultEl.classList.add('streaming');
-          resultEl.textContent = _textTokens;
-        }
-        else if (evt.type === 'result') {
-          showResult(evt.text, evt.format);
-          if (evt.warnings && evt.warnings.length) setStatus('text-status', 'Готово. ' + evt.warnings.join(' '), 'warning');
-          else setStatus('text-status', 'Готово', 'success');
-        }
-        else if (evt.type === 'error') {
-          setStatus('text-status', 'Помилка: ' + (evt.text || 'невідома'), 'error');
-        }
-      }
-    }
-  } catch (e) {
-    if (e.name !== 'AbortError') setStatus('text-status', 'Помилка з\'єднання', 'error');
-  }
-  setWorking('text', false);
-  _textController = null;
-  _textRequestId = null;
-}
-
-function showResult(text, format) {
-  const resultEl = document.getElementById('result');
-  resultEl.classList.remove('streaming');
-  if (format === 'markdown' && typeof marked !== 'undefined') {
-    resultEl.classList.remove('plain');
-    resultEl.innerHTML = marked.parse(text);
-  } else {
-    // Plain text: never interpreted as HTML or Markdown.
-    resultEl.classList.add('plain');
-    resultEl.textContent = text;
-  }
-}
-
-document.getElementById('input').addEventListener('keydown', function(e) {
-  if (e.ctrlKey && e.key === 'Enter') doTranslate();
-});
-
-function clearInput() {
-  const el = document.getElementById('input');
-  el.innerHTML = '';
-  updateCharCounter();
-  el.focus();
-  const result = document.getElementById('result');
-  result.innerHTML = '<div class="result-placeholder">Переклад з\'явиться тут...</div>';
-}
-
-async function doStop() {
-  if (_textController) { _textController.abort(); _textController = null; }
-  if (_textRequestId) {
-    await fetch('/stop/' + _textRequestId, {method: 'POST'}).catch(() => {});
-    _textRequestId = null;
-  }
-  setStatus('text-status', 'Зупинено');
-  setWorking('text', false);
-}
-
-// ── File translation ──────────────────────────────────────────────────────
-let _fileController = null;
-let _fileRequestId = null;
-let _selectedFile = null;
-let _fileStartTime = null;
-let _previewUrl = null;
-let _myResultIds = [];
-
-// Ask the server to drop our finished results from memory.
-function releaseResults(useBeacon) {
-  if (!_myResultIds.length) return;
-  const body = JSON.stringify({ids: _myResultIds});
-  _myResultIds = [];
-  if (useBeacon && navigator.sendBeacon) {
-    navigator.sendBeacon('/results/release', body);
-  } else {
-    fetch('/results/release', {method: 'POST', body}).catch(() => {});
-  }
-}
-
-function dzClick() {
-  if (!_selectedFile) document.getElementById('file-input').click();
-}
-
-function fileSelected(f) {
-  if (_fileController) return;
-  const maxUploadMb = _cfg ? (_cfg.max_upload_mb ?? 50) : 50;
-  if (f && f.size > maxUploadMb * 1024 * 1024) {
-    _selectedFile = null;
-    document.getElementById('file-input').value = '';
-    document.getElementById('drop-zone').classList.remove('has-file');
-    fileResetResult();
-    fileLog(`Файл завеликий: максимум ${maxUploadMb} MB`, 'log-error');
-    return;
-  }
-  _selectedFile = f;
-  const dz = document.getElementById('drop-zone');
-  if (f) {
-    dz.classList.add('has-file');
-    document.getElementById('dz-file-name').textContent = f.name;
-    document.getElementById('dz-file-name').title = f.name;
-    document.getElementById('dz-file-meta').textContent =
-      (f.size / 1024).toFixed(1) + ' KB · ' + (f.name.split('.').pop().toUpperCase());
-  } else {
-    dz.classList.remove('has-file');
-  }
-  fileResetResult();
-}
-
-function clearFile(e) {
-  e.stopPropagation();
-  if (_fileController) return;
-  _selectedFile = null;
-  document.getElementById('file-input').value = '';
-  fileSelected(null);
-}
-
-function fileResetResult() {
-  releaseResults(false);
-  _previewUrl = null;
-  document.getElementById('download-link').classList.remove('visible');
-  document.getElementById('btn-preview').classList.remove('visible');
-  document.getElementById('btn-file-retry').classList.remove('visible');
-  document.getElementById('file-task-id').classList.remove('visible');
-  document.getElementById('file-log-box').classList.remove('visible');
-  document.getElementById('file-log-box').innerHTML = '';
-  document.getElementById('file-progress-wrap').classList.remove('visible');
-  document.getElementById('file-stats').classList.remove('visible');
-  setProgress(0, '');
-  document.getElementById('file-progress-timing').textContent = '';
-}
-
-function fileLog(msg, cls) {
-  const box = document.getElementById('file-log-box');
-  box.classList.add('visible');
-  const line = document.createElement('div');
-  if (cls) line.className = cls;
-  line.textContent = msg;
-  box.appendChild(line);
-  box.scrollTop = box.scrollHeight;
-}
-
-function setProgress(pct, label) {
-  document.getElementById('file-progress-fill').style.width = pct + '%';
-  document.getElementById('file-progress-label').textContent = label;
-}
-
-function durationLabel(seconds) {
-  const s = Math.max(0, Math.round(seconds));
-  return s >= 60 ? Math.floor(s / 60) + ' хв ' + (s % 60) + ' с' : s + ' с';
-}
-
-let _progressTimer = null;
-let _progressPollBusy = false;
-let _progressPct = 0;
-let _progressFinished = false;
-
-function stopProgressPolling() {
-  clearInterval(_progressTimer);
-  _progressTimer = null;
-}
-
-async function pollFileProgress() {
-  const id = _fileRequestId;
-  if (!id || _progressFinished || _progressPollBusy) return;
-  _progressPollBusy = true;
-  try {
-    const resp = await fetch('/jobs/' + encodeURIComponent(id) + '/progress', {cache: 'no-store'});
-    if (!resp.ok) return;
-    const d = await resp.json();
-    if (id !== _fileRequestId || _progressFinished) return;
-    _progressPct = Math.max(_progressPct, d.pct || 0);
-    const units = {segments: 'Сегменти', pages: 'Сторінки', paragraphs: 'Абзаци'};
-    let label = d.total ? (units[d.unit] || 'Оброблено') + ': ' + d.completed + '/' + d.total + ' · ' + _progressPct + '%' : 'Аналіз документа...';
-    if (d.state === 'waiting') label += ' · Черга: попереду ' + d.ahead + ' запитів';
-    else if (d.total && d.completed >= d.total) label = 'Формування документа...';
-    else if (d.state === 'running') label += ' · Переклад';
-    setProgress(_progressPct, label);
-    const eta = d.eta_seconds == null ? 'Розраховуємо...' : '≈ ' + durationLabel(d.eta_seconds);
-    document.getElementById('file-progress-timing').textContent = 'Минуло: ' + durationLabel((Date.now() - _fileStartTime) / 1000)
-      + (d.total && d.completed >= d.total ? '' : ' · Залишилось: ' + eta);
-  } catch (_) {
-    // The streaming request remains authoritative if a poll fails.
-  } finally { _progressPollBusy = false; }
-}
-
-
-function showStats(data) {
-  const el = document.getElementById('file-stats');
-  el.classList.add('visible');
-  if (data.segs !== undefined) document.getElementById('stat-segs').textContent = data.segs;
-  if (data.chars !== undefined) document.getElementById('stat-chars').textContent =
-    data.chars >= 1000 ? (data.chars/1000).toFixed(1)+'K' : data.chars;
-  if (data.batches !== undefined) document.getElementById('stat-batches').textContent = data.batches;
-  if (data.tok_in !== undefined) document.getElementById('stat-tok-in').textContent =
-    data.tok_in >= 1000 ? (data.tok_in/1000).toFixed(1)+'K' : data.tok_in;
-  if (data.tok_out !== undefined) document.getElementById('stat-tok-out').textContent =
-    data.tok_out >= 1000 ? (data.tok_out/1000).toFixed(1)+'K' : data.tok_out;
-  if (data.elapsed !== undefined) document.getElementById('stat-time').textContent =
-    data.elapsed.toFixed(1)+'с';
-}
-
-const dropZone = document.getElementById('drop-zone');
-dropZone.addEventListener('dragover', e => { e.preventDefault(); dropZone.classList.add('drag-over'); });
-dropZone.addEventListener('dragleave', () => dropZone.classList.remove('drag-over'));
-dropZone.addEventListener('drop', e => {
-  e.preventDefault();
-  dropZone.classList.remove('drag-over');
-  if (e.dataTransfer.files[0]) fileSelected(e.dataTransfer.files[0]);
-});
-
-async function doTranslateFile() {
-  if (_fileController) return;
-  if (!_selectedFile) { fileLog('Оберіть файл', 'log-error'); return; }
-
-  setWorking('file', true);
-  fileResetResult();
-  document.getElementById('file-progress-wrap').classList.add('visible');
-  _fileController = new AbortController();
-  _fileStartTime = Date.now();
-  _progressPct = 0;
-  _progressFinished = false;
-  stopProgressPolling();
-  setProgress(0, 'Завантаження та аналіз документа...');
-  document.getElementById('file-progress-timing').textContent = 'Залишилось: розраховуємо...';
-
-  const fd = new FormData();
-  fd.append('file', _selectedFile, _selectedFile.name);
-  fd.append('lang_from', document.getElementById('lang_from').value);
-  fd.append('lang_to', document.getElementById('lang_to').value);
-
-  const statsAccum = { segs: 0, chars: 0, batches: 0, tok_in: 0, tok_out: 0 };
-
-  try {
-    const resp = await fetch('/translate-file', {
-      method: 'POST', signal: _fileController.signal, body: fd,
-    });
-    const reader = resp.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
-    while (true) {
-      const {done, value} = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, {stream: true});
-      const lines = buffer.split('\n');
-      buffer = lines.pop();
-      for (const line of lines) {
-        if (!line.startsWith('data: ')) continue;
-        let evt; try { evt = JSON.parse(line.slice(6)); } catch { continue; }
-
-        if (evt.type === 'id') {
-          _fileRequestId = evt.text;
-          pollFileProgress();
-          _progressTimer = setInterval(pollFileProgress, 1000);
-          const tid = document.getElementById('file-task-id');
-          document.getElementById('file-task-id-val').textContent = evt.text.slice(0, 8);
-          tid.classList.add('visible');
-        }
-        else if (evt.type === 'log') {
-          fileLog(evt.text, evt.level === 'partial' ? 'log-error' : '');
-          // Parse meta from log text
-          const segsM = evt.text.match(/(\d+)\s+сегмент/);
-          const charsM = evt.text.match(/(\d+)\s+симв/);
-          const batchM = evt.text.match(/~?(\d+)\s+запит/);
-          if (segsM) statsAccum.segs = parseInt(segsM[1]);
-          if (charsM) statsAccum.chars = parseInt(charsM[1]);
-          if (batchM) statsAccum.batches = parseInt(batchM[1]);
-        }
-        else if (evt.type === 'progress') {
-          _progressPct = Math.max(_progressPct, Math.min(99, evt.pct || 0));
-          setProgress(_progressPct, evt.text + ' · ' + _progressPct + '%');
-        }
-        else if (evt.type === 'stats') {
-          statsAccum.tok_in = (evt.tok_in || 0);
-          statsAccum.tok_out = (evt.tok_out || 0);
-        }
-        else if (evt.type === 'download') {
-          const elapsed = (Date.now() - _fileStartTime) / 1000;
-          const took = ' Тривалість ' + elapsed.toFixed(2) + ' сек.';
-          if (evt.status === 'partial') fileLog('Документ перекладено НЕПОВНІСТЮ. Обов\'язково перевірте місця, названі нижче.' + took, 'log-error');
-          else if (evt.status === 'check') fileLog('Переклад завершено, є зауваження. Перевірте місця, названі нижче.' + took, 'log-done');
-          else fileLog('Переклад завершено!' + took, 'log-done');
-          _progressFinished = true;
-          stopProgressPolling();
-          setProgress(100, evt.status === 'partial' ? 'Потрібна перевірка' : 'Завершено · 100%');
-          document.getElementById('file-progress-timing').textContent = 'Тривалість: ' + durationLabel(elapsed);
-          showStats({ ...statsAccum, elapsed });
-          const link = document.getElementById('download-link');
-          if (evt.result_id) _myResultIds.push(evt.result_id);
-          link.href = evt.url;
-          link.download = evt.filename;
-          link.classList.add('visible');
-          document.getElementById('btn-file-retry').classList.add('visible');
-        }
-        else if (evt.type === 'preview') {
-          _previewUrl = evt.url;
-          document.getElementById('btn-preview').classList.add('visible');
-        }
-        else if (evt.type === 'error') {
-          fileLog('Помилка: ' + (evt.text || 'невідома'), 'log-error');
-          _progressFinished = true;
-          stopProgressPolling();
-          setProgress(0, 'Помилка перекладу');
-          document.getElementById('file-progress-timing').textContent = '';
-        }
-      }
-    }
-  } catch (e) {
-    if (e.name !== 'AbortError') fileLog('Помилка з\'єднання: ' + e.message, 'log-error');
-  }
-  stopProgressPolling();
-  if (!_progressFinished) {
-    setProgress(_progressPct, 'Переклад перервано');
-    document.getElementById('file-progress-timing').textContent = '';
-  }
-  setWorking('file', false);
-  _fileController = null;
-  _fileRequestId = null;
-}
-
-function openPreview() {
-  if (!_previewUrl) return;
-  const modal = document.getElementById('preview-modal');
-  const iframe = document.getElementById('preview-iframe');
-  modal.classList.add('open');
-  // Load via src so the browser handles it as a separate page
-  iframe.src = _previewUrl;
-}
-
-function closePreview() {
-  const modal = document.getElementById('preview-modal');
-  modal.classList.remove('open');
-  document.getElementById('preview-iframe').src = 'about:blank';
-}
-
-function savePdf() {
-  const iframe = document.getElementById('preview-iframe');
-  if (!iframe.contentWindow) return;
-  iframe.contentWindow.focus();
-  iframe.contentWindow.print();
-}
-
-// Close on backdrop click
-document.getElementById('preview-modal').addEventListener('click', e => {
-  if (e.target === document.getElementById('preview-modal')) closePreview();
-});
-
-async function doFileStop() {
-  _progressFinished = true;
-  stopProgressPolling();
-  setProgress(_progressPct, 'Зупинено');
-  document.getElementById('file-progress-timing').textContent = '';
-  if (_fileController) { _fileController.abort(); }
-  if (_fileRequestId) {
-    await fetch('/stop/' + _fileRequestId, {method: 'POST'}).catch(() => {});
-    _fileRequestId = null;
-  }
-  fileLog('Зупинено користувачем');
-}
-
-// ── Models & connection status ─────────────────────────────────────────
-let _ollamaConnected = null;
-async function loadModels() {
-  const dot      = document.getElementById('conn-dot');
-  const txt      = document.getElementById('conn-text');
-  const modelRow = document.getElementById('model-name');
-  const modelVal = document.getElementById('model-name-val');
-  try {
-    const r    = await fetch('/models');
-    const data = await r.json();
-    if (data.ok && data.models.length > 0) {
-      _ollamaConnected = true;
-      dot.className = 'conn-dot ok';
-      txt.textContent = 'Ollama підключена';
-      modelVal.textContent = data.current || '—';
-      modelRow.style.display = '';
-    } else {
-      _ollamaConnected = false;
-      dot.className = 'conn-dot err';
-      txt.textContent = 'Ollama недоступна';
-      modelRow.style.display = 'none';
-    }
-  } catch (e) {
-    _ollamaConnected = false;
-    dot.className = 'conn-dot err';
-    txt.textContent = "Помилка з'єднання";
-    modelRow.style.display = 'none';
-  }
-}
-
-
-setInterval(loadModels, 30000);
-
-let _loadPolling = false;
-async function loadServerStatus() {
-  if (_loadPolling) return;
-  _loadPolling = true;
-  const el = document.getElementById('server-load');
-  try {
-    const resp = await fetch('/health', {cache: 'no-store', signal: AbortSignal.timeout(5000)});
-    const d = await resp.json();
-    if (!resp.ok || _ollamaConnected === false) throw new Error('degraded');
-    if (_ollamaConnected === null) return;
-    const waiting = d.llm_waiting || 0;
-    const active = d.active_jobs || 0;
-    const busy = d.llm_busy || 0;
-    const label = waiting > 0 ? 'Сервер зайнятий' : active || busy ? 'Сервер працює' : 'Сервер вільний';
-    el.className = 'server-load ' + (active || busy || waiting ? 'busy' : 'free');
-    el.textContent = label + ' · активні завдання: ' + active + ' · запити в черзі: ' + waiting;
-  } catch (_) {
-    el.className = 'server-load offline';
-    el.textContent = 'Сервер або Ollama недоступні · перевіримо знову';
-  } finally { _loadPolling = false; }
-}
-loadServerStatus();
-setInterval(loadServerStatus, 5000);
-
-// ── Init ──────────────────────────────────────────────────────────────
-// ── Online presence ───────────────────────────────────────────────────────
-const _sessionId = (typeof crypto !== 'undefined' && crypto.randomUUID)
-  ? crypto.randomUUID()
-  : Math.random().toString(36).slice(2) + Date.now().toString(36);
-
-async function sendHeartbeat() {
-  try {
-    const r = await fetch('/heartbeat', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({sid: _sessionId}),
-    });
-    const d = await r.json();
-    const el = document.getElementById('online-count');
-    el.textContent = d.online + ' онлайн';
-  } catch {}
-}
-
-function sendLeave() {
-  navigator.sendBeacon('/heartbeat-leave', JSON.stringify({sid: _sessionId}));
-  releaseResults(true);
-}
-
-sendHeartbeat();
-setInterval(sendHeartbeat, 15000);
-window.addEventListener('pagehide', sendLeave);
-
-// ── Config cache & help modal ──────────────────────────────────────────
-let _cfg = null;
-
-async function loadAppConfig() {
-  try {
-    const r = await fetch('/limits');
-    _cfg = await r.json();
-    updateCharCounter();
-  } catch(e) {}
-}
-
-function openHelp() {
-  if (_cfg) {
-    const pages = _cfg.max_pdf_pages ?? 10;
-    const chars = (_cfg.max_chars ?? 30000).toLocaleString('uk-UA');
-    const upload = _cfg.max_upload_mb ?? 50;
-    document.getElementById('help-limit-pages').textContent = pages;
-    document.getElementById('help-limit-chars').textContent = chars;
-    document.getElementById('help-limit-upload').textContent = upload;
-  }
-  document.getElementById('help-modal').classList.add('open');
-}
-
-// ── Character counter ──────────────────────────────────────────────────
-function updateCharCounter() {
-  const el = document.getElementById('char-counter');
-  const inputEl = document.getElementById('input');
-  if (!el || !inputEl) return;
-  const len = inputEl.innerText.length;
-  if (len === 0) { el.textContent = ''; return; }
-  const max = _cfg ? (_cfg.max_chars ?? 30000) : 30000;
-  const pct = len / max;
-  if (pct >= 1) {
-    el.style.color = '#dc2626';
-    el.style.fontWeight = '600';
-  } else if (pct >= 0.85) {
-    el.style.color = '#d97706';
-    el.style.fontWeight = '600';
-  } else {
-    el.style.color = 'var(--muted)';
-    el.style.fontWeight = 'normal';
-  }
-  el.textContent = len.toLocaleString('uk-UA') + ' / ' + max.toLocaleString('uk-UA') + ' симв.';
-}
-
-const quickInput = document.getElementById('input');
-quickInput.addEventListener('input', updateCharCounter);
-// Explicit fallback for browsers without plaintext-only editing.
-quickInput.addEventListener('paste', e => {
-  e.preventDefault();
-  const text = e.clipboardData ? e.clipboardData.getData('text/plain') : '';
-  if (text) document.execCommand('insertText', false, text);
-  updateCharCounter();
-});
-quickInput.addEventListener('drop', e => {
-  e.preventDefault();
-  const text = e.dataTransfer ? e.dataTransfer.getData('text/plain') : '';
-  if (text) { quickInput.focus(); document.execCommand('insertText', false, text); }
-  updateCharCounter();
-});
-
-
-// ── Announcement banner ──────────────────────────────────────────────────────
-const ANNOUNCE_ICONS = { info: 'ℹ', warning: '⚠', critical: '⛔' };
-const ANNOUNCE_DISMISS_KEY = 'ia_announce_dismissed';
-
-function renderAnnouncementText(container, text) {
-  // Plain text only; http(s) links become anchors built from DOM nodes.
-  container.textContent = '';
-  const re = /https?:\/\/[^\s<>"']+/g;
-  let last = 0, m;
-  while ((m = re.exec(text)) !== null) {
-    let url = m[0].replace(/[.,;:!?)]+$/, '');
-    container.appendChild(document.createTextNode(text.slice(last, m.index)));
-    const a = document.createElement('a');
-    a.href = url; a.textContent = url;
-    a.target = '_blank'; a.rel = 'noopener noreferrer';
-    container.appendChild(a);
-    last = m.index + url.length;
-    re.lastIndex = last;
-  }
-  container.appendChild(document.createTextNode(text.slice(last)));
-}
-
-function showAnnouncement(data) {
-  const box = document.getElementById('announce');
-  let dismissed = null;
-  try { dismissed = localStorage.getItem(ANNOUNCE_DISMISS_KEY); } catch (_) {}
-  if (!data || !data.active || (data.dismissible && dismissed === data.id)) {
-    box.classList.remove('visible');
-    return;
-  }
-  box.className = 'announce visible ' + (['info','warning','critical'].includes(data.level) ? data.level : 'info');
-  document.getElementById('announce-icon').textContent = ANNOUNCE_ICONS[data.level] || ANNOUNCE_ICONS.info;
-  renderAnnouncementText(document.getElementById('announce-text'), String(data.text || ''));
-  const close = document.getElementById('announce-close');
-  close.style.display = data.dismissible ? '' : 'none';
-  close.onclick = () => {
-    try { localStorage.setItem(ANNOUNCE_DISMISS_KEY, data.id); } catch (_) {}
-    box.classList.remove('visible');
-  };
-}
-
-async function loadAnnouncement() {
-  try {
-    const r = await fetch('/announcement', { cache: 'no-store' });
-    if (r.ok) showAnnouncement(await r.json());
-  } catch (_) {}
-}
-
-loadAnnouncement();
-setInterval(loadAnnouncement, 60000);
-document.addEventListener('visibilitychange', () => {
-  if (!document.hidden) loadAnnouncement();
-});
-
-initLangs();
-loadModels();
-loadAppConfig();
-</script>
-</body>
-</html>""".replace("__APP_VERSION__", APP_VERSION)
-
-
 ADMIN_HTML = r"""<!DOCTYPE html>
 <html lang="uk">
 <head>
@@ -4304,28 +3053,38 @@ class ConfigUpdate(BaseModel):
     custom_prompt: str = Field(max_length=10000)
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
-_STATIC_FILES = {"marked.min.js": "application/javascript; charset=utf-8"}
+_STATIC_TYPES = {".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8"}
+_STATIC_FILES = frozenset(("app.css", "theme.js", "app.js", "common.js", "detect.js",
+                           "text.js", "documents.js"))
+# the page can load and call nothing but this server
+_PAGE_HEADERS = {
+    "Cache-Control": "no-store",
+    "Content-Security-Policy": (
+        "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
+        "connect-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'none'; "
+        "frame-ancestors 'self'"),
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+}
 
 
 @app.get("/static/{name}")
 def static_file(name: str):
-    """Serve bundled front-end libraries, so the UI needs no internet access."""
-    mime = _STATIC_FILES.get(name)
-    if mime is None:
+    """Scripts and styles of the user page; it needs no internet access."""
+    if name not in _STATIC_FILES:
         return JSONResponse({"error": "not found"}, status_code=404)
     with open(os.path.join(STATIC_DIR, name), "rb") as fh:
         data = fh.read()
-    return Response(content=data, media_type=mime,
-                    headers={"Cache-Control": "public, max-age=86400"})
+    # asked for on every load: after an update nobody keeps an old script
+    return Response(content=data, media_type=_STATIC_TYPES[os.path.splitext(name)[1]],
+                    headers={"Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff"})
 
 
 @app.get("/", response_class=HTMLResponse)
 def index():
-    if not _polyglot_enabled():
-        return USER_HTML.replace("<!--TEXT_AND_FILE_TABS-->", _TABS)
-    return (USER_HTML.replace("<!--TEXT_AND_FILE_TABS-->", _POLYGLOT_TABS)
-            .replace('id="panel-text" class="panel active"', 'id="panel-text" class="panel"')
-            .replace('id="panel-file" class="panel"', 'id="panel-file" class="panel active"'))
+    with open(os.path.join(STATIC_DIR, "index.html"), encoding="utf-8") as fh:
+        return HTMLResponse(fh.read().replace("__APP_VERSION__", APP_VERSION),
+                            headers=_PAGE_HEADERS)
 
 
 @app.get("/admin", response_class=HTMLResponse)
@@ -4522,6 +3281,9 @@ def get_limits():
         "max_chars":     CFG.get("max_chars",     30000),
         "max_pdf_pages": CFG.get("max_pdf_pages", 10),
         "max_upload_mb": _max_upload_mb(),
+        "text_engine": "polyglot" if _polyglot_enabled() else "adapter",
+        **_document_options(),
+        "result_ttl_min": RESULT_TTL // 60,
     })
 
 
@@ -4573,6 +3335,9 @@ def job_progress(request_id: str, request: Request):
         data.update(_gateway_job_state(request_id))
     elif getattr(job, "engine", None) == "docutranslate":
         data.update(_gateway_job_state(request_id, _DOC_GATEWAY))
+    elif _GATEWAY is not None:
+        # built-in document engines: their calls wait at the gateway too
+        data.update(_gateway_job_state(request_id))
     else:
         data.update(_llm.job_state(job))
     if job.is_set():
@@ -4905,11 +3670,6 @@ def translate(req: TranslateRequest, request: Request):
 # Polyglot MCP as a library inside the internal Node.js service
 # ``polyglot_service/``.  Every model call goes through the Ollama Gateway
 # with a credential made here for each job; without a gateway it refuses.
-_TABS = """<button class="tab active" onclick="showTab('text')">Текст</button>
-      <button class="tab" onclick="showTab('file')">Файл</button>"""
-# the text page opens in a browser tab of its own: finished files stay here
-_POLYGLOT_TABS = """<a class="tab" href="/polyglot" target="interpres-polyglot">Текст</a>
-      <button class="tab active" onclick="showTab('file')">Файл</button>"""
 _POLYGLOT_HEADERS = {"Cache-Control": "no-store"}
 
 
@@ -5046,13 +3806,10 @@ def _polyglot_in_prompt(found, entries, indexes) -> set:
     return {i for i, f in enumerate(found) if f.term.source.lower() in sent}
 
 
-@app.get("/polyglot", response_class=HTMLResponse)
+@app.get("/polyglot")
 def polyglot_page():
-    if not _polyglot_enabled():
-        return JSONResponse({"error": "not found"}, status_code=404)
-    with open(os.path.join(STATIC_DIR, "polyglot.html"), encoding="utf-8") as fh:
-        return HTMLResponse(fh.read().replace("__APP_VERSION__", APP_VERSION),
-                            headers=_POLYGLOT_HEADERS)
+    """Former address of the text page."""
+    return RedirectResponse("/#text", status_code=307)
 
 
 @app.get("/polyglot/info")
@@ -5323,6 +4080,7 @@ async def translate_file_endpoint(
     file: UploadFile = File(...),
     lang_from: str = Form("auto"),
     lang_to: str = Form("Ukrainian"),
+    use_glossary: bool = Form(True),        # DocuTranslate only
 ):
     filename = file.filename or "file.txt"
     ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else "txt"
@@ -5380,7 +4138,8 @@ async def translate_file_endpoint(
     try:
         if _doc_engine_for(ext) is not None:
             response = _translate_file_docutranslate(request, content, filename, ext, lang_from,
-                                                     lang_to, owner, client_ip, parse_lease)
+                                                     lang_to, owner, client_ip, parse_lease,
+                                                     use_glossary)
         else:
             response = _translate_file_builtin(request, content, filename, base, ext, lang_from,
                                                lang_to, owner, client_ip, parse_lease)
@@ -5627,12 +4386,29 @@ def _doc_engine_for(ext: str):
 _DOC_GLOSSARY_SKIP = frozenset(("nde",))
 
 
+def _doc_glossary_enabled() -> bool:
+    return GLOSSARY_ENABLED and os.environ.get("INTERPRES_DOCUTRANSLATE_GLOSSARY", "1") != "0"
+
+
+def _document_options() -> dict:
+    """What the page can offer for documents with the current settings."""
+    formats = [f for f in ("docx", "xlsx", "pptx", "pdf", "txt") if f not in _DOC_REFUSED]
+    checked = [f for f in formats if _doc_engine_for(f) is not None]
+    return {
+        "formats": formats,
+        # translated by DocuTranslate: lost and changed content is looked for
+        "checked_formats": checked,
+        # where the user can switch the glossary off
+        "glossary_formats": checked if _doc_glossary_enabled() else [],
+    }
+
+
 def _doc_glossary(lang_from: str, lang_to: str) -> dict:
     """Terms for DocuTranslate's own glossary (``glossary_dict``), which puts
     those that occur in a chunk into its prompt.  Entries of the administrator
     win over the NPP list and the built-in ones.  Off: INTERPRES_GLOSSARY=0 or,
     for documents only, INTERPRES_DOCUTRANSLATE_GLOSSARY=0."""
-    if not GLOSSARY_ENABLED or os.environ.get("INTERPRES_DOCUTRANSLATE_GLOSSARY", "1") == "0":
+    if not _doc_glossary_enabled():
         return {}
     dst = LANG_MAP.get(lang_to, "")
     src = LANG_MAP.get(lang_from) or {"uk": "en", "en": "uk"}.get(dst, "")
@@ -5685,7 +4461,8 @@ def _docx_preview(file_id: str, owner: str, data: bytes):
 
 def _translate_file_docutranslate(request: Request, content: bytes, filename: str,
                                   ext: str, lang_from: str, lang_to: str,
-                                  owner: str, client_ip, parse_lease):
+                                  owner: str, client_ip, parse_lease,
+                                  use_glossary: bool = True):
     from adapters.base import AdapterError, JobState
 
     adapter, link = _DOC_ADAPTER, _DOC_GATEWAY
@@ -5709,7 +4486,7 @@ def _translate_file_docutranslate(request: Request, content: bytes, filename: st
             st_["job_id"] = adapter.start(
                 st_["content"], filename,
                 {"to_lang": lang_to, "from_lang": lang_from,
-                 "glossary": _doc_glossary(lang_from, lang_to)},
+                 "glossary": _doc_glossary(lang_from, lang_to) if use_glossary else {}},
                 llm_api_key=link.api_key(owner, request_id, KIND_FILE),
                 # as set in the admin panel now; a running job keeps its own
                 model=CFG["model"])
