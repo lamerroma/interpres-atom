@@ -154,7 +154,7 @@ class ApiTests(unittest.TestCase):
 
     def test_pages_have_banner_and_editor(self):
         self.assertIn('id="announce"', self.client.get("/").text)
-        self.assertIn('id="ann_text"', server.ADMIN_HTML)
+        self.assertIn('id="ann-form"', server.admin().body.decode())
 
 
 if __name__ == "__main__":

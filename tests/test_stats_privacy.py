@@ -55,8 +55,8 @@ class StatsPrivacyTests(unittest.TestCase):
             self.assertNotIn(b"old-secret-name", fh.read())
 
     def test_admin_shows_format_not_file_name(self):
-        self.assertNotIn("${escapeHtml(r.filename)}", server.ADMIN_HTML)
-        self.assertNotIn("row.filename", server.ADMIN_HTML)
+        with open(os.path.join(server.STATIC_DIR, "admin.js"), encoding="utf-8") as fh:
+            self.assertNotIn("filename", fh.read())
 
 
 if __name__ == "__main__":

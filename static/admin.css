@@ -1,0 +1,91 @@
+/* The admin panel; colours and controls come from app.css. */
+.admin { width: 100%; max-width: 1500px; margin: 0 auto; }
+.top-side > a { color: var(--accent); font-size: 14px; white-space: nowrap; }
+.dot { display: inline-block; width: 8px; height: 8px; margin-left: 6px; border-radius: 50%; background: var(--warn); }
+.foot { padding: 0 24px 16px; text-align: center; font-size: 13px; color: var(--muted); }
+
+input:not([type=checkbox], [type=radio], [type=file]) { font: inherit; color: var(--text); background: var(--surface);
+  border: 1px solid var(--line-strong); border-radius: 6px; min-height: 40px; width: 100%; padding: 7px 10px; }
+input:user-invalid { border-color: var(--bad); }
+input[type=file] { width: 100%; font: inherit; }
+.admin textarea { padding: 8px 10px; resize: vertical; }
+
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 330px), 1fr)); gap: 12px; }
+.admin .card { display: grid; gap: 12px; align-content: start; min-width: 0; }
+.column { display: grid; gap: 12px; grid-template-rows: auto 1fr; }
+.card-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.card-head h2 { margin-right: auto; }
+.card-head :is(select, input) { width: auto; }
+.stack { max-width: 1000px; }
+.admin form.stack:not(.card) { display: grid; gap: 12px; }
+
+dl { display: grid; grid-template-columns: 1fr auto; gap: 6px 16px; }
+dt { color: var(--muted); }
+dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.tiles { grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 16px; }
+.tiles dt { font-size: 13px; white-space: nowrap; }
+.tiles dd { text-align: left; font-size: 22px; font-weight: 600; font-variant-numeric: normal; }
+
+.services { display: grid; gap: 10px; padding: 0; list-style: none; }
+.services li { display: grid; grid-template-columns: 9px 1fr auto; gap: 0 10px; align-items: baseline; }
+.services i { width: 9px; height: 9px; border-radius: 50%; background: var(--line-strong); }
+.services .ok i { background: var(--ok); }
+.services .bad i { background: var(--bad); }
+.services .bad span { color: var(--bad); }
+.services small { grid-column: 2 / -1; overflow-wrap: anywhere; }
+
+#loaded, #memory { display: grid; gap: 12px; }
+#loaded div, #memory div { display: grid; grid-template-columns: 1fr auto; gap: 4px 12px; overflow-wrap: anywhere; }
+#memory progress, #loaded small { grid-column: 1 / -1; }
+
+/* ── settings ───────────────────────────────────────────────────────────── */
+#settings-form { display: grid; gap: 12px; }
+fieldset.card { min-width: 0; }
+fieldset.card legend { float: left; padding: 0; font-weight: 700; }
+.fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: 16px 24px; }
+.field { display: grid; gap: 4px; align-content: start; font-size: 14px; min-width: 0; }
+.field.wide { grid-column: 1 / -1; }
+.save { position: sticky; bottom: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px 0;
+  background: var(--bg); }
+.save-row { align-items: center; }
+.said.ok { color: var(--ok); }
+.said.bad { color: var(--bad); }
+
+/* ── tables ─────────────────────────────────────────────────────────────── */
+.table { overflow: auto; max-height: 60vh; border: 1px solid var(--line); border-radius: 6px; }
+table { width: 100%; min-width: 760px; border-collapse: collapse; font-size: 14px; }
+th, td { padding: 7px 12px; text-align: left; vertical-align: top; border-bottom: 1px solid var(--line); }
+th { position: sticky; top: 0; background: var(--sunken); font-weight: 600; white-space: nowrap; }
+tr:last-child td { border-bottom: 0; }
+td:has(small) { min-width: 260px; }
+.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.when { white-space: nowrap; font-variant-numeric: tabular-nums; }
+td.ok { color: var(--ok); }
+td.warn { color: var(--warn); }
+td.bad { color: var(--bad); }
+.table .empty { margin: 0 auto; padding: 24px; }
+
+/* ── GPU history: one line, no legend; the title names it ───────────────── */
+.chart { position: relative; height: 220px; }
+.chart svg { width: 100%; height: 100%; display: block; overflow: visible; }
+.chart text { fill: var(--muted); stroke: none; font-size: 12px; }
+.chart .grid { stroke: var(--line); stroke-width: 1; }
+.chart .line { stroke: var(--accent); stroke-width: 2; }
+.chart .cross { stroke: var(--line-strong); stroke-width: 1; }
+.chart .mark { fill: var(--accent); stroke: var(--surface); stroke-width: 2; }
+.chart .empty { padding-top: 90px; }
+.tip { position: absolute; top: 4px; padding: 4px 10px; border: 1px solid var(--line); border-radius: 6px;
+  background: var(--surface); font-size: 13px; pointer-events: none; white-space: nowrap; }
+
+#ann-preview { margin-top: 4px; padding: 8px 16px; border: 1px solid var(--line); border-radius: 6px; }
+#ann-preview.off { opacity: .55; }
+.confirm { width: min(440px, 92vw); height: fit-content; padding: 20px; }
+.confirm form { display: grid; gap: 16px; }
+
+@media (max-width: 900px) {
+  .admin .card { padding: 16px; }
+  .card-head h2 { width: 100%; }
+}
+@media (max-width: 480px) {
+  .top-side > a { display: none; }          /* the name of the program leads there too */
+}

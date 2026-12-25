@@ -1,22 +1,11 @@
 // Frame of the page: sections, theme, state of the server, announcement.
-import {$, el, getJson, list, number, plural} from './common.js';
+import {$, el, getJson, list, number, openSections, plural} from './common.js';
 import {initDocuments, releaseResults} from './documents.js';
 import {initText} from './text.js';
 
 // All sections live in one page: a running translation and a finished file
 // stay while the user looks at another section.
-const SECTIONS = ['text', 'documents', 'about'];
-function openSection() {
-  const name = SECTIONS.includes(location.hash.slice(1)) ? location.hash.slice(1) : 'text';
-  for (const id of SECTIONS) $(id).hidden = id !== name;
-  for (const a of document.querySelectorAll('nav a')) {
-    if (a.getAttribute('href') === '#' + name) a.setAttribute('aria-current', 'page');
-    else a.removeAttribute('aria-current');
-  }
-  scrollTo(0, 0);
-}
-addEventListener('hashchange', openSection);
-openSection();
+openSections(['text', 'documents', 'about']);
 $('theme').onclick = () => window.toggleTheme();
 
 async function loadLimits() {
