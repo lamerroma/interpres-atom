@@ -14,7 +14,7 @@
 <header class="top">
   <a class="brand" href="/">Interpres-Atom</a>
   <nav aria-label="Розділи адміністрування">
-    <a href="#status">Стан</a>
+    <a href="#status">Стан<span class="dot" id="status-alert" title="Є попередження" hidden></span></a>
     <a href="#settings">Налаштування<span id="settings-dirty" class="dot" title="Є незбережені зміни" hidden></span></a>
     <a href="#glossary">Глосарій</a>
     <a href="#stats">Статистика</a>
@@ -53,9 +53,21 @@
         </div>
       </div>
       <div class="card">
-        <h2>Пам'ять для документів</h2>
+        <h2>Пам'ять</h2>
         <div id="memory"></div>
       </div>
+    </div>
+    <div class="card">
+      <div class="card-head">
+        <h2>Режим обслуговування</h2>
+        <button id="maintenance-switch" type="button"></button>
+      </div>
+      <p><span id="maintenance-state"></span> <span class="said" id="maintenance-said" role="status"></span></p>
+    </div>
+    <div class="card">
+      <h2>Активні завдання</h2>
+      <div class="table" id="jobs-table" tabindex="0" role="region" aria-label="Активні завдання"></div>
+      <small id="jobs-note">Назв і вмісту файлів тут немає. Користувач побачить, що переклад скасував адміністратор.</small>
     </div>
     <div class="card">
       <div class="card-head">
@@ -77,40 +89,44 @@
 
   <section id="settings" aria-label="Налаштування" hidden>
     <form id="settings-form" novalidate>
+      <p>Кожен рушій має власні модель та обмеження. Нові значення діють для наступних завдань.</p>
       <fieldset class="card">
-        <legend>Моделі</legend>
-        <p>Нова модель діє для наступних завдань. Активні завершаться зі своєю.</p>
+        <legend>Текст<span id="text-engine"></span></legend>
         <div class="fields">
-          <label class="field">Текст
+          <label class="field">Модель
             <select name="polyglot_model"></select>
             <small>Обрана на сторінці перекладу за замовчуванням</small></label>
-          <label class="field">Документи
-            <select name="model"></select>
-            <small id="model-hint"></small></label>
-          <label class="field" id="field-base_url">Адреса Ollama
-            <input name="base_url" type="url" maxlength="2048" required>
-            <small>Наприклад, http://127.0.0.1:11434/v1</small></label>
+          <label class="field">Символів за один раз
+            <input name="max_chars" type="number" min="1000" max="1000000" step="1" required></label>
         </div>
       </fieldset>
 
-      <fieldset class="card">
-        <legend>Обмеження для користувачів</legend>
+      <fieldset class="card" id="docutranslate">
+        <legend>Документи <span id="docutranslate-formats"></span>: DocuTranslate</legend>
         <div class="fields">
-          <label class="field">Символів за один раз
-            <input name="max_chars" type="number" min="1000" max="1000000" step="1" required>
-            <small id="chars-hint"></small></label>
+          <label class="field">Модель
+            <select name="model"></select></label>
           <label class="field">Розмір файла, МБ
             <input name="max_upload_mb" type="number" min="1" max="500" step="1" required>
-            <small id="upload-hint">Усі формати</small></label>
-          <label class="field">Сторінок у PDF
-            <input name="max_pdf_pages" type="number" min="1" max="500" step="1" required></label>
+            <small class="upload-hint"></small></label>
         </div>
+        <small id="docutranslate-hint"></small>
       </fieldset>
 
       <fieldset class="card" id="builtin">
-        <legend>Вбудований рушій</legend>
-        <p id="builtin-hint"></p>
+        <legend><span id="builtin-formats"></span>: вбудований рушій</legend>
         <div class="fields">
+          <label class="field">Модель
+            <select name="builtin_model"></select>
+            <small id="builtin-model-hint"></small></label>
+          <label class="field">Розмір файла, МБ
+            <input name="builtin_max_upload_mb" type="number" min="1" max="500" step="1" required>
+            <small class="upload-hint"></small></label>
+          <label class="field">Сторінок у PDF
+            <input name="max_pdf_pages" type="number" min="1" max="500" step="1" required></label>
+          <label class="field">Символів у файлі
+            <input name="builtin_max_chars" type="number" min="1000" max="1000000" step="1" required>
+            <small id="chars-hint"></small></label>
           <label class="field">Температура
             <input name="temperature" type="number" min="0" max="2" step="any" required>
             <small>Що менше, то менше випадковості</small></label>
@@ -135,6 +151,19 @@
           <label class="field wide">Додаткова вказівка для моделі
             <textarea name="custom_prompt" maxlength="10000" rows="3"></textarea></label>
         </div>
+      </fieldset>
+
+      <fieldset class="card">
+        <legend>Усі рушії</legend>
+        <div class="fields">
+          <label class="field">Одночасних завдань з однієї IP-адреси
+            <input name="max_jobs_per_ip" type="number" min="0" max="100" step="1" required>
+            <small>0: без обмеження. Адреса може бути спільною для кількох людей</small></label>
+          <label class="field" id="field-base_url">Адреса Ollama
+            <input name="base_url" type="url" maxlength="2048" required>
+            <small>Наприклад, http://127.0.0.1:11434/v1</small></label>
+        </div>
+        <small id="server-limits"></small>
       </fieldset>
 
       <div class="save">

@@ -10,16 +10,17 @@ const check = (name, passed, seen) => { results[name] = passed ? 'ok' : 'FAIL: '
 
 const memory = {bytes: 0, max_bytes: 1048576};
 const GOOD = {version: '2', ollama_ok: true, ollama_latency_ms: 5, models: ['gemma', 'hy'], models_count: 2,
-  model: 'gemma', model_available: true, text_model: 'hy', text_model_available: true,
+  model: 'gemma', model_available: true, builtin_model: 'gemma', builtin_model_available: true, text_model: 'hy', text_model_available: true,
   gateway: {used: true, problem: null, version: '0.2.0', ollama_version: '0.30',
-    queue: {slots: 1, active: 1, waiting: 3, oldest_wait_seconds: 65}, counters: {completed: 1234, upstream_errors: 2},
+    queue: {slots: 1, active: 1, waiting: 3, oldest_wait_seconds: 65, max_waiting: 200}, counters: {completed: 1234, upstream_errors: 2},
     models: [{name: 'gemma', size_vram_bytes: 8589934592, quantization: 'Q4', context_length: 8192, expires_at: null}]},
   polyglot: {used: true, ok: true, version: '1.14.0'},
   docutranslate: {used: true, ok: true, version: '1.7.11', formats: ['docx', 'xlsx', 'pptx'], refused_formats: []},
   builtin_formats: ['pdf', 'txt'], online_users: 3, online_clients: [{ip: '192.0.2.1', sessions: 2}, {ip: '192.0.2.2', sessions: 1}],
   gpu: {available: true, gpus: []}, stored_results: 1, result_memory: {bytes: 524288, max_bytes: 1048576},
   input_memory: memory, parse_memory: memory, upload_cap_mb: 200, llm_slots: {slots: 1, busy: 0, waiting: 0},
-  jobs_by_kind: {text: 2, file: 1}};
+  jobs_by_kind: {text: 2, file: 1}, active_jobs: 3, oldest_job_ms: 5000, maintenance: false,
+  server_memory: {bytes: 1048576, max_bytes: 2097152}, server_limits: {jobs_per_browser: 3, jobs: 50, docutranslate_jobs: 4}};
 
 (async () => {
   const browser = await chromium.launch();
@@ -57,6 +58,12 @@ const GOOD = {version: '2', ollama_ok: true, ollama_latency_ms: 5, models: ['gem
     ['documents', {docutranslate: {...GOOD.docutranslate, ok: false}}, 'DocuTranslate не відповідає: DOCX, XLSX, PPTX', 'bad'],
     ['refused', {docutranslate: {used: true, ok: false, formats: [], refused_formats: ['docx']}}, 'налаштовано неповністю: DOCX', 'bad'],
     ['model', {model: 'gone', model_available: false}, '«gone» немає на сервері', 'bad'],
+    ['builtin_model', {builtin_model: 'gone', builtin_model_available: false}, 'вбудованого рушія «gone» немає на сервері', 'bad'],
+    ['long_queue', {gateway: {...GOOD.gateway, queue: {...GOOD.gateway.queue, oldest_wait_seconds: 700}}}, 'Черга до GPU довга: 3 запити, найдовше очікування 11 хв 40 с', 'warn'],
+    ['full_queue', {gateway: {...GOOD.gateway, queue: {...GOOD.gateway.queue, waiting: 190}}}, 'Черга до GPU довга: 190 запитів', 'warn'],
+    ['stuck_job', {oldest_job_ms: 3.7e6}, 'Одне із завдань триває 1 год 1 хв', 'warn'],
+    ['memory', {server_memory: {bytes: 95, max_bytes: 100}}, "Interpres-Atom загалом: пам'ять майже вичерпано, 95 %", 'warn'],
+    ['maintenance', {maintenance: true}, 'режим обслуговування', 'warn'],
     ['text_model', {text_model: 'gone', text_model_available: false}, 'буде обрано іншу', 'warn'],
     ['settings_file', {settings_problem: 'previous'}, 'Файл налаштувань був пошкоджений', 'warn']]) {
     state = {...GOOD, ...change};
@@ -81,13 +88,47 @@ const GOOD = {version: '2', ollama_ok: true, ollama_latency_ms: 5, models: ['gem
   await page.selectOption('#gpu-hours', '12');
   check('gpu_period', await asked.then(() => true));
 
+  // ── running jobs, maintenance ────────────────────────────────────────────
+  let jobs = [{id: 'a/b', ip: '192.0.2.7', kind: 'file', format: 'docx', size_bytes: 2048, chars: null, pct: 40, state: 'running', ahead: 0, waited_ms: 3000, total_ms: 65000},
+    {id: 'c', ip: '192.0.2.8', kind: 'text', format: null, size_bytes: null, chars: 1200, pct: 0, state: 'waiting', ahead: 2, waited_ms: 5000, total_ms: 5000}];
+  await page.route('**/admin/jobs', (route) => route.fulfill({json: {jobs}}));
+  let cancelled = '';
+  await page.route('**/admin/jobs/*/cancel', (route) => { cancelled = route.request().url(); jobs = [jobs[1]]; return route.fulfill({json: {ok: true}}); });
+  await reload();
+  await page.waitForSelector('#jobs-table tbody tr');
+  const running = (await text('jobs-table')).replace(/\s+/g, ' ');
+  await page.click('#jobs-table button');
+  await page.click('#confirm button[value=no]');
+  const untouchedJob = cancelled === '';
+  await page.click('#jobs-table button');
+  await page.click('#confirm-yes');
+  await page.waitForFunction(() => document.querySelectorAll('#jobs-table tbody tr').length === 1);
+  check('jobs', untouchedJob && cancelled.endsWith('/admin/jobs/a%2Fb/cancel')
+    && running.includes('192.0.2.7 DOCX 2 КБ виконується, 40 % 3 с 1 хв 5 с') && running.includes('192.0.2.8 Текст 1 200 симв. у черзі, попереду 2'), [running, cancelled]);
+  await page.click('#maintenance-switch');
+  await page.click('#confirm-yes');
+  await page.waitForResponse('**/admin/maintenance').catch(() => {});
+  state = {...GOOD, maintenance: true, active_jobs: 0, stored_results: 2};
+  await reload();
+  const closed = await (await context.request.get(base + '/announcement')).json(), ready = await text('maintenance-state');
+  await open('settings');
+  const alerted = await page.isVisible('#status-alert') && (await page.title()).startsWith('(1) ');
+  await open('status');
+  state = GOOD;
+  await page.click('#maintenance-switch');
+  await said('maintenance-switch', 'Увімкнути');
+  check('maintenance', closed.maintenance && ready.includes('можна оновлювати') && ready.includes(': 2') && alerted
+    && !(await (await context.request.get(base + '/announcement')).json()).maintenance && await page.isHidden('#status-alert'), [closed, ready, alerted]);
+
   // ── settings ─────────────────────────────────────────────────────────────
   await open('settings');
   const visible = (selector) => page.isVisible(`#settings-form ${selector}`);
   check('only_settings_with_effect', !await visible('[name=base_url]') && !await visible('[name=insert_mode]')
     && await visible('[name=polyglot_model]') && await visible('[name=temperature]')
-    && (await text('builtin-hint')).startsWith('Перекладає PDF, TXT.') && await text('chars-hint') === 'Текст і файли TXT'
-    && await page.isDisabled('#settings-save'), await text('builtin-hint'));
+    && await text('builtin-formats') === 'PDF, TXT' && await text('docutranslate-formats') === 'DOCX, XLSX, PPTX'
+    && await text('chars-hint') === 'Лише TXT' && (await text('docutranslate-hint')).includes('не більше 4 документів')
+    && (await text('server-limits')).includes('3 одночасних завдань на браузер')
+    && await page.isDisabled('#settings-save'), [await text('builtin-formats'), await text('chars-hint'), await text('server-limits')]);
   const before = await (await context.request.get(base + '/config')).json();
   await page.selectOption('[name=model]', 'hy');
   await page.fill('[name=max_upload_mb]', '201');
@@ -99,7 +140,7 @@ const GOOD = {version: '2', ollama_ok: true, ollama_latency_ms: 5, models: ['gem
   const stored = await said('settings-said', 'Збережено');
   const after = await (await context.request.get(base + '/config')).json();
   check('settings_are_saved', marked && same.max_upload_mb === before.max_upload_mb && stored
-    && JSON.stringify(after) === JSON.stringify({...before, model: 'hy', max_upload_mb: 77})
+    && JSON.stringify(after) === JSON.stringify({...before, model: 'hy', max_upload_mb: 77})    // not the built-in engine
     && await page.isHidden('#settings-dirty'), [before, after]);
   await page.fill('[name=retry]', '5');
   await page.click('#settings-undo');
@@ -116,9 +157,12 @@ const GOOD = {version: '2', ollama_ok: true, ollama_latency_ms: 5, models: ['gem
   await page.waitForSelector('[name=base_url]', {state: 'visible'});
   await page.selectOption('[name=insert_mode]', 'append');
   check('settings_without_v2_services', !await visible('[name=polyglot_model]') && await visible('[name=separator]')
-    && (await text('model-hint')) === 'Документи й текст');
+    && !await visible('[name=max_upload_mb]') && (await text('builtin-formats')).startsWith('Текст, DOCX'));
   await page.click('#settings-undo');
   state = GOOD;
+  await open('status');
+  await reload();
+  await open('settings');
 
   // two administrators: each one edits an older page of the other
   const second = await context.newPage();

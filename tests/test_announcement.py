@@ -124,7 +124,7 @@ class ApiTests(unittest.TestCase):
     def test_public_endpoint_needs_no_auth(self):
         resp = self.client.get("/announcement")
         self.assertEqual(resp.status_code, 200)
-        self.assertEqual(resp.json(), {"active": False})
+        self.assertEqual(resp.json(), {"active": False, "maintenance": False})
         self.assertEqual(resp.headers["cache-control"], "no-store")
 
     def test_admin_endpoints_need_auth(self):

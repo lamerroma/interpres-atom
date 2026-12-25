@@ -101,7 +101,8 @@ CONFIG_FILE = os.environ.get("INTERPRES_CONFIG_FILE") or os.path.join(
 
 DEFAULTS = {
     "base_url":        "http://127.0.0.1:11434/v1",
-    "model":           "rinex20/translategemma3:12b",         # documents
+    "model":           "rinex20/translategemma3:12b",         # documents (DocuTranslate)
+    "builtin_model":   "rinex20/translategemma3:12b",         # PDF, TXT (built-in engine)
     "polyglot_model":  "hf.co/tencent/Hy-MT3-7B-GGUF:Q8_0",   # text, chosen first on the page
     "max_tokens":      4096,
     "llm_timeout":     180,
@@ -115,6 +116,10 @@ DEFAULTS = {
     "max_pdf_pages":   10,
     "max_chars":       30000,
     "max_upload_mb":   50,
+    "builtin_max_chars":     30000,
+    "builtin_max_upload_mb": 50,
+    "max_jobs_per_ip": 0,          # 0: no limit, several people may share an address
+    "maintenance":     False,      # new translations are refused, running ones finish
     "stats_retention_days": 30,
 }
 
@@ -202,6 +207,18 @@ LANG_MAP = {
 
 
 
+# One value was used for every engine before; where the built-in one has no
+# value of its own yet, it keeps the shared one.
+_BUILTIN_FROM = {"builtin_model": "model", "builtin_max_chars": "max_chars",
+                 "builtin_max_upload_mb": "max_upload_mb"}
+
+
+def _with_builtin(settings: dict) -> dict:
+    """Settings from an older version, copy or script: nothing changes for users."""
+    return {**{new: settings[old] for new, old in _BUILTIN_FROM.items() if old in settings},
+            **settings}
+
+
 SETTINGS_PROBLEM = None       # "previous" or "lost", see settings_file.load
 _config_lock = threading.RLock()
 
@@ -213,7 +230,7 @@ def load_config() -> dict:
         log.error("The settings file %s is damaged or not readable; %s", CONFIG_FILE,
                   "the previous version is used" if SETTINGS_PROBLEM == "previous"
                   else "default settings are used")
-    return {**DEFAULTS, **data}
+    return {**DEFAULTS, **_with_builtin(data)}
 
 
 def save_config(cfg: dict) -> None:
@@ -828,22 +845,45 @@ def _llm_bound(on_stop):
 def _finish_job(request_id: str, job: Job, link=None, **stat) -> None:
     """The job is over: its place is free, its numbers go to the statistics."""
     _active.finish(request_id)
+    if job.is_set() and stat["status"] == "error" and stat["error"] != "doc_needs_review":
+        stat.update(status="stopped", error=None)      # its broken call is no failure
     log_stat(waited_ms=_job_times(job, link)["waited_ms"], **stat)
 
 
-def _start_job(request: Request, kind: str):
+MSG_MAINTENANCE = ("Технічні роботи: нові переклади тимчасово не приймаються. "
+                   "Спробуйте трохи пізніше.")
+_MSG_CANCELLED = "Переклад скасував адміністратор."
+
+
+def _with_reason(job: Job, events):
+    """Events of a job; if the administrator cancels it, its owner is told so."""
+    def told() -> str:
+        return f"data: {json.dumps({'type': 'error', 'text': _MSG_CANCELLED})}\n\n"
+
+    answered = False
+    with closing(events):
+        for event in events:
+            kind = event[:30].partition('"type": "')[2].partition('"')[0]
+            if kind == "error":
+                answered = True
+                if job.by_admin:
+                    event = told()
+            elif kind in ("result", "download"):
+                answered = True
+            elif kind == "done" and job.by_admin and not answered:
+                yield told()
+            yield event
+
+
+def _start_job(request: Request, kind: str, **about):
     """Register a job, or build an SSE 429 response if limits are reached."""
+    if CFG.get("maintenance"):
+        return None, None, _refuse(503, MSG_MAINTENANCE)
     try:
-        request_id, job = _active.start(_owner(request), kind)
+        request_id, job = _active.start(_owner(request), kind, ip=_ip(request),
+                                        max_per_ip=int(CFG.get("max_jobs_per_ip") or 0), **about)
     except JobLimitError as e:
-        message = str(e)
-
-        def reject():
-            yield f"data: {json.dumps({'type': 'error', 'text': message})}\n\n"
-            yield f"data: {json.dumps({'type': 'done'})}\n\n"
-
-        return None, None, StreamingResponse(
-            reject(), media_type="text/event-stream", status_code=429)
+        return None, None, _refuse(429, str(e))
     return request_id, job, None
 _MIB = 1024 * 1024
 # RAM quotas for finished results (file + preview), see session_store.
@@ -865,9 +905,11 @@ _parse_budget = MemoryBudget(PARSE_MAX_MB * _MIB, max_requests=200)
 _UPLOAD_PATHS = frozenset({"/translate-file", "/admin/glossary", "/admin/restore"})
 
 
-def _max_upload_mb() -> int:
-    """The admin's file limit, never above the quota for all uploads."""
-    return min(int(CFG.get("max_upload_mb", 50)), INPUT_MAX_MB)
+def _max_upload_mb(ext: str) -> int:
+    """The admin's file limit for the engine of this format, never above the
+    quota for all uploads."""
+    name = "builtin_max_upload_mb" if _doc_engine_for(ext) is None else "max_upload_mb"
+    return min(int(CFG.get(name, 50)), INPUT_MAX_MB)
 
 
 _results = ResultStore(ttl_seconds=RESULT_TTL,
@@ -1139,7 +1181,7 @@ def split_chunks(text: str) -> list[str]:
 def call_llm(messages: list, stop_event: threading.Event) -> str | None:
     resp = _llm_post(
         "/chat/completions", stop_event, openai=True, stream=True,
-        payload={"model": CFG["model"], "stream": True, "max_tokens": CFG["max_tokens"],
+        payload={"model": CFG["builtin_model"], "stream": True, "max_tokens": CFG["max_tokens"],
                  "messages": messages},
     )
     collected = []
@@ -1215,7 +1257,7 @@ def _translate_unit(text: str, lang_from: str, lang_to: str,
             resp = _llm_post(
                 "/api/chat", stop_event, stream=False,
                 payload={
-                    "model": CFG["model"],
+                    "model": CFG["builtin_model"],
                     "messages": [{"role": "user", "content": content}],
                     "stream": False,
                     "options": _ollama_options(),
@@ -1328,7 +1370,7 @@ def _translate_unit_streaming(text: str, lang_from: str, lang_to: str,
             resp = _llm_post(
                 "/api/chat", stop_event, stream=True,
                 payload={
-                    "model": CFG["model"],
+                    "model": CFG["builtin_model"],
                     "messages": [{"role": "user", "content": content}],
                     "stream": True,
                     "options": _ollama_options(),
@@ -1430,7 +1472,7 @@ def _translate_json_segments(batch: dict, lang_to: str,
             resp = _llm_post(
                 "/api/chat", stop_event, stream=False,
                 payload={
-                    "model": CFG["model"],
+                    "model": CFG["builtin_model"],
                     "messages": [{"role": "user", "content": prompt}],
                     "stream": False,
                     "options": _ollama_options(),
@@ -1608,7 +1650,7 @@ def translate_docx_bytes(content, base_name, lang_from, lang_to, stop_event):
         yield ("error", "no_text")
         return
 
-    max_chars = CFG.get("max_chars", 30000)
+    max_chars = CFG.get("builtin_max_chars", 30000)
     if total_chars > max_chars:
         yield ("error", "file_too_large",
                f"Файл занадто великий: {total_chars} символів "
@@ -1832,7 +1874,7 @@ def translate_txt_bytes(content, base_name, lang_from, lang_to, stop_event):
         yield ("error", "file_unreadable")
         return
 
-    max_chars = CFG.get("max_chars", 30000)
+    max_chars = CFG.get("builtin_max_chars", 30000)
     if len(text) > max_chars:
         yield ("error", "file_too_large",
                f"Файл занадто великий: {len(text)} символів "
@@ -1908,7 +1950,7 @@ def translate_pptx_bytes(content, base_name, lang_from, lang_to, stop_event):
         yield ("error", "no_text")
         return
 
-    max_chars = CFG.get("max_chars", 30000)
+    max_chars = CFG.get("builtin_max_chars", 30000)
     if total_chars > max_chars:
         yield ("error", "file_too_large",
                f"Файл занадто великий: {total_chars} символів "
@@ -1988,7 +2030,7 @@ def translate_xlsx_bytes(content, base_name, lang_from, lang_to, stop_event):
         yield ("error", "no_text")
         return
 
-    max_chars = CFG.get("max_chars", 30000)
+    max_chars = CFG.get("builtin_max_chars", 30000)
     if total_chars > max_chars:
         yield ("error", "file_too_large",
                f"Файл занадто великий: {total_chars} символів "
@@ -2061,6 +2103,10 @@ class ConfigUpdate(BaseModel):
     model: str = Field(min_length=1, max_length=256)
     # left out by older clients: the value stays as it is
     polyglot_model: str = Field(default="", max_length=256)
+    builtin_model: str = Field(default=DEFAULTS["builtin_model"], min_length=1, max_length=256)
+    builtin_max_chars: int = Field(default=DEFAULTS["builtin_max_chars"], ge=1000, le=1000000)
+    builtin_max_upload_mb: int = Field(default=DEFAULTS["builtin_max_upload_mb"], ge=1, le=500)
+    max_jobs_per_ip: int = Field(default=DEFAULTS["max_jobs_per_ip"], ge=0, le=100)
     max_tokens: int = Field(ge=128, le=32000)
     llm_timeout: int = Field(ge=10, le=600)
     chunk_size: int = Field(ge=500, le=20000)
@@ -2182,17 +2228,16 @@ def admin_status():
               _docutranslate_status)
     with ThreadPoolExecutor(len(checks)) as pool:
         llm, gpu, gateway, polyglot, docutranslate = pool.map(lambda check: check(), checks)
-    current_model, text_model = CFG.get("model", ""), CFG.get("polyglot_model", "")
+    names = {"model": "model", "text_model": "polyglot_model", "builtin_model": "builtin_model"}
+    models = {k: CFG.get(name, "") for k, name in names.items()}
     online_users, online_clients = _online_sessions_snapshot()
     options = _document_options()
     return JSONResponse({
         "version": APP_VERSION,
         "settings_problem": SETTINGS_PROBLEM,
         **llm,
-        "model": current_model,
-        "model_available": current_model in llm["models"],
-        "text_model": text_model,
-        "text_model_available": text_model in llm["models"],
+        **models,
+        **{k + "_available": name in llm["models"] for k, name in models.items()},
         "models_count": len(llm["models"]),
         "gateway": gateway,
         "polyglot": polyglot,
@@ -2202,7 +2247,13 @@ def admin_status():
         "online_users": online_users,
         "online_clients": online_clients,
         "gpu": gpu,
+        "maintenance": bool(CFG.get("maintenance")),
+        # set on the server, not in the panel
+        "server_limits": {"jobs_per_browser": _active.max_per_owner, "jobs": _active.max_total,
+                          "docutranslate_jobs": _DOC_ADAPTER.cfg.max_active_jobs if _DOC_ADAPTER else None},
         "active_jobs": len(_active),
+        "oldest_job_ms": max((j.times(None)["total_ms"] for j in _active.all()), default=0),
+        "server_memory": _server_memory(),
         "stored_results": len(_results),
         "result_memory": {"bytes": _results.total_bytes(), "max_bytes": RESULT_MAX_MB * _MIB},
         "input_memory": _input_budget.snapshot(),
@@ -2212,6 +2263,73 @@ def admin_status():
         "llm_slots": _llm.stats(),
         "jobs_by_kind": _active.count_by_kind(),
     }, headers=_NO_STORE)
+
+
+def _server_memory() -> dict | None:
+    """Memory of the container if it has a limit, else of the whole server."""
+    def read(name: str) -> str:
+        with open("/sys/fs/cgroup/" + name, encoding="ascii") as fh:
+            return fh.read()
+
+    try:
+        limit = read("memory.max").strip()
+        if limit != "max":
+            cache = int(re.search(r"^inactive_file (\d+)$", read("memory.stat"), re.M)[1])
+            return {"bytes": max(0, int(read("memory.current")) - cache), "max_bytes": int(limit)}
+    except (OSError, ValueError, TypeError):
+        pass
+    try:
+        with open("/proc/meminfo", encoding="ascii") as fh:
+            info = {k: int(v.split()[0]) * 1024 for k, v in (line.split(":") for line in fh)}
+        return {"bytes": info["MemTotal"] - info["MemAvailable"], "max_bytes": info["MemTotal"]}
+    except (OSError, ValueError, KeyError, IndexError):
+        return None
+
+
+@app.get("/admin/jobs")
+def admin_jobs():
+    """Running jobs, without names and content; the oldest first."""
+    jobs = sorted(_active.all(), key=lambda j: -j.times(None)["total_ms"])
+    with ThreadPoolExecutor(8) as pool:
+        states = list(pool.map(_job_state, jobs))
+    return JSONResponse({"jobs": [
+        {"id": j.request_id, "ip": j.ip, "kind": j.kind,
+         "format": j.file_ext if j.file_ext in (None, *_FILE_FORMATS) else "інший",
+         "chars": j.chars, "size_bytes": j.size_bytes, "pct": j.progress()["pct"], **st}
+        for j, st in zip(jobs, states)]}, headers=_NO_STORE)
+
+
+@app.post("/admin/jobs/{request_id}/cancel")
+def admin_cancel_job(request_id: str, request: Request):
+    job = _active.find(request_id)
+    if job is None:
+        return JSONResponse({"error": "Це завдання вже завершилося"}, status_code=404)
+    job.by_admin = True
+    _stop_job(job)
+    _journal("job_cancelled", _ip(request), kind=job.kind, user_ip=job.ip,
+             seconds=round(job.times(None)["total_ms"] / 1000))
+    return JSONResponse({"ok": True})
+
+
+class MaintenanceUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool
+
+
+@app.post("/admin/maintenance")
+def admin_maintenance(data: MaintenanceUpdate, request: Request):
+    """Kept in the settings file, so it also lasts over the restart of an update."""
+    with _config_lock:
+        if bool(CFG.get("maintenance")) != data.enabled:
+            try:
+                _apply_settings({"maintenance": data.enabled})
+            except OSError as e:
+                log.error("Maintenance mode not saved: %s", type(e).__name__)
+                return JSONResponse({"error": "Не вдалося записати файл налаштувань на сервері"},
+                                    status_code=500)
+            _journal("maintenance", _ip(request), enabled=data.enabled)
+    return JSONResponse({"ok": True, "maintenance": data.enabled})
 
 
 def _stat_for_page(row: dict) -> dict:
@@ -2371,6 +2489,7 @@ def _restore(data: bytes, check: bool, ip: str) -> JSONResponse:
         settings, terms, notice = admin_backup.parse(data, ConfigUpdate, DEFAULTS)
     except admin_backup.BackupError as e:
         return JSONResponse({"error": str(e)}, status_code=400)
+    settings = _with_builtin(settings)
     if check:
         return JSONResponse({
             "changes": admin_log.setting_changes(CFG, {**CFG, **settings}, settings),
@@ -2396,7 +2515,8 @@ def _restore(data: bytes, check: bool, ip: str) -> JSONResponse:
 
 @app.get("/announcement")
 def get_announcement():
-    return JSONResponse(ANNOUNCEMENT.public(), headers={"Cache-Control": "no-store"})
+    return JSONResponse({**ANNOUNCEMENT.public(), "maintenance": bool(CFG.get("maintenance"))},
+                        headers={"Cache-Control": "no-store"})
 
 
 @app.get("/admin/announcement")
@@ -2466,12 +2586,15 @@ def get_models():
 
 @app.get("/limits")
 def get_limits():
+    options = _document_options()
+    upload_mb = {f: _max_upload_mb(f) for f in options["formats"]}
     return JSONResponse({
         "max_chars":     CFG.get("max_chars",     30000),
         "max_pdf_pages": CFG.get("max_pdf_pages", 10),
-        "max_upload_mb": _max_upload_mb(),
+        "max_upload_mb": max(upload_mb.values(), default=0),
+        "upload_mb": upload_mb,
         "text_engine": "polyglot" if _polyglot_enabled() else "adapter",
-        **_document_options(),
+        **options,
         "result_ttl_min": RESULT_TTL // 60,
     })
 
@@ -2531,7 +2654,9 @@ def _save_settings(updates: dict, ip: str) -> JSONResponse | None:
 @app.post("/config")
 def post_config(data: ConfigUpdate, request: Request):
     """All settings at once, for scripts; the panel uses PATCH."""
-    return _save_settings(data.model_dump(), _ip(request)) or JSONResponse({"ok": True})
+    # what an older script leaves out: see _with_builtin, the limit per IP stays
+    settings = _with_builtin(data.model_dump(exclude_unset=True))
+    return _save_settings(settings, _ip(request)) or JSONResponse({"ok": True})
 
 
 class ConfigPatch(BaseModel):
@@ -2571,35 +2696,36 @@ def job_progress(request_id: str, request: Request):
     if job is None:
         return JSONResponse({"error": "not found"}, status_code=404, headers=headers)
     data = job.progress()
-    if getattr(job, "engine", None) == "polyglot":
-        data.update(_gateway_job_state(request_id, _POLYGLOT_GATEWAY))
-    elif _GATEWAY is not None and job.kind == KIND_TEXT and _text_engine() == "v2":
-        data.update(_gateway_job_state(request_id))
-    elif getattr(job, "engine", None) == "docutranslate":
-        data.update(_gateway_job_state(request_id, _DOC_GATEWAY))
-    elif _GATEWAY is not None:
-        # built-in document engines: their calls wait at the gateway too
-        data.update(_gateway_job_state(request_id))
-    else:
-        data.update(_llm.job_state(job))
-    data.update(job.times(data.get("waited_ms")))
-    if job.is_set():
-        data["state"] = "stopped"
+    data.update(_job_state(job))
     return JSONResponse(data, headers=headers)
+
+
+def _job_link(job: Job):
+    """The link to the gateway that carries the calls of this job."""
+    return {"polyglot": _POLYGLOT_GATEWAY, "docutranslate": _DOC_GATEWAY}.get(job.engine) or _GATEWAY
+
+
+def _job_state(job: Job) -> dict:
+    link = _job_link(job)
+    state = _gateway_job_state(job.request_id, link) if link is not None else _llm.job_state(job)
+    state = {**state, **job.times(state.get("waited_ms"))}
+    return {**state, "state": "stopped"} if job.is_set() else state
+
+
+def _stop_job(job: Job) -> None:
+    """Also drops its queued and running calls at the gateway."""
+    job.set()
+    link = _job_link(job)
+    if link is not None:
+        _gateway_cancel(job.request_id, link)
 
 
 @app.post("/stop/{request_id}")
 def stop_translation(request_id: str, request: Request):
     job = _active.get(request_id, _owner(request))
-    if job is None or not _active.stop(request_id, _owner(request)):
+    if job is None:
         return JSONResponse({"error": "not found"}, status_code=404)
-    if getattr(job, "engine", None) == "docutranslate":
-        _gateway_cancel(request_id, _DOC_GATEWAY)
-    elif getattr(job, "engine", None) == "polyglot":
-        _gateway_cancel(request_id, _POLYGLOT_GATEWAY)
-    elif _GATEWAY is not None:
-        # text and v1 document jobs: drop their queued/running gateway calls
-        _gateway_cancel(request_id)
+    _stop_job(job)
     return JSONResponse({"ok": True})
 
 
@@ -2676,12 +2802,12 @@ def _text_translator(stop_event, owner: str | None = None,
                   read_timeout=timeout)
     if _GATEWAY is not None and request_id:
         client = text_adapter.OllamaChatClient(
-            _GATEWAY.base_url, CFG["model"],
+            _GATEWAY.base_url, CFG["builtin_model"],
             headers=_GATEWAY.credentials(owner, request_id),
             queue_timeout=_GATEWAY.queue_timeout, **common)
         slot, heartbeat = None, _gateway_heartbeat(request_id)
     else:
-        client = text_adapter.OllamaChatClient(CFG["base_url"], CFG["model"], **common)
+        client = text_adapter.OllamaChatClient(CFG["base_url"], CFG["builtin_model"], **common)
         slot, heartbeat = (lambda: _text_slot(stop_event)), None
     settings = text_adapter.TranslatorSettings(
         max_chars=int(CFG.get("max_chars", 30000)),
@@ -2698,7 +2824,7 @@ def _text_translator(stop_event, owner: str | None = None,
 def _translate_v2(req: "TranslateRequest", request: Request):
     """/translate with the v2 text adapter; same SSE protocol as v1 plus
     ``progress`` and ``partial`` events.  Logs carry no text."""
-    request_id, stop_event, rejected = _start_job(request, KIND_TEXT)
+    request_id, stop_event, rejected = _start_job(request, KIND_TEXT, chars=len(req.text))
     if rejected:
         return rejected
     client_ip = request.client.host if request.client else None
@@ -2805,14 +2931,14 @@ def _translate_v2(req: "TranslateRequest", request: Request):
                 status=final_status, error=final_error,
             )
 
-    return JobStream(generate(), headers={"Cache-Control": "no-store"})
+    return JobStream(_with_reason(stop_event, generate()), headers={"Cache-Control": "no-store"})
 
 
 @app.post("/translate")
 def translate(req: TranslateRequest, request: Request):
     if _text_engine() == "v2":
         return _translate_v2(req, request)
-    request_id, stop_event, rejected = _start_job(request, KIND_TEXT)
+    request_id, stop_event, rejected = _start_job(request, KIND_TEXT, chars=len(req.text))
     if rejected:
         return rejected
     client_ip = request.client.host if request.client else None
@@ -2916,7 +3042,7 @@ def translate(req: TranslateRequest, request: Request):
                 error=final_error,
             )
 
-    return JobStream(generate())
+    return JobStream(_with_reason(stop_event, generate()))
 
 
 # ── Polyglot: the text engine of 2.0 (docs/v2/adapters/POLYGLOT.md) ─────────
@@ -3102,7 +3228,7 @@ def polyglot_translate(req: PolyglotRequest, request: Request):
     (``_polyglot_result``).  Logs carry no text."""
     if not _polyglot_enabled():
         return JSONResponse({"error": "not found"}, status_code=404)
-    request_id, stop_event, rejected = _start_job(request, KIND_TEXT)
+    request_id, stop_event, rejected = _start_job(request, KIND_TEXT, chars=len(req.text))
     if rejected:
         return rejected
     stop_event.engine = "polyglot"
@@ -3195,13 +3321,13 @@ def polyglot_translate(req: PolyglotRequest, request: Request):
                      duration=round(time.time() - started, 2),
                      status=final_status, error=final_error)
 
-    return JobStream(generate(), headers=_POLYGLOT_HEADERS)
+    return JobStream(_with_reason(stop_event, generate()), headers=_POLYGLOT_HEADERS)
 
 
 @app.post("/translate-html")
 def translate_html(req: TranslateHtmlRequest, request: Request):
     """Translate HTML preserving formatting tags — text nodes only."""
-    request_id, stop_event, rejected = _start_job(request, KIND_TEXT)
+    request_id, stop_event, rejected = _start_job(request, KIND_TEXT, chars=len(req.html))
     if rejected:
         return rejected
     client_ip = request.client.host if request.client else None
@@ -3319,7 +3445,7 @@ def translate_html(req: TranslateHtmlRequest, request: Request):
                 status=final_status, error=final_error,
             )
 
-    return JobStream(generate())
+    return JobStream(_with_reason(stop_event, generate()))
 
 
 async def _read_upload_limited(file: UploadFile, max_bytes: int) -> bytes | None:
@@ -3339,7 +3465,10 @@ async def translate_file_endpoint(
     ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else "txt"
     base = filename.rsplit(".", 1)[0] if "." in filename else filename
     client_ip = request.client.host if request.client else None
-    max_upload_mb = _max_upload_mb()
+    if CFG.get("maintenance"):
+        await file.close()
+        return _refuse(503, MSG_MAINTENANCE)
+    max_upload_mb = _max_upload_mb(ext)
     try:
         content = await _read_upload_limited(
             file,
@@ -3387,7 +3516,7 @@ async def translate_file_endpoint(
         log_stat(ip=client_ip, kind="file", filename=filename, file_ext=ext,
                  lang_from=lang_from, lang_to=lang_to, chars=None, pages=None,
                  duration=0, status="error", error=code)
-        return _refuse_file(status, text)
+        return _refuse(status, text)
     try:
         if _doc_engine_for(ext) is not None:
             response = _translate_file_docutranslate(request, content, filename, ext, lang_from,
@@ -3404,7 +3533,7 @@ async def translate_file_endpoint(
     return response
 
 
-def _refuse_file(status: int, text: str) -> StreamingResponse:
+def _refuse(status: int, text: str) -> StreamingResponse:
     body = (f"data: {json.dumps({'type': 'error', 'text': text}, ensure_ascii=False)}\n\n"
             f"data: {json.dumps({'type': 'done'})}\n\n")
     return StreamingResponse(iter([body]), media_type="text/event-stream", status_code=status,
@@ -3434,7 +3563,8 @@ async def _reserve_parsing(content: bytes, ext: str):
 def _translate_file_builtin(request: Request, content: bytes, filename: str, base: str,
                             ext: str, lang_from: str, lang_to: str, owner: str, client_ip,
                             parse_lease):
-    request_id, stop_event, rejected = _start_job(request, KIND_FILE)
+    request_id, stop_event, rejected = _start_job(request, KIND_FILE, file_ext=ext,
+                                                   size_bytes=len(content))
     if rejected:
         return rejected
 
@@ -3546,7 +3676,7 @@ def _translate_file_builtin(request: Request, content: bytes, filename: str, bas
                 error=final_error,
             )
 
-    return JobStream(generate(), on_close=parse_lease.release, heavy=True)
+    return JobStream(_with_reason(stop_event, generate()), on_close=parse_lease.release, heavy=True)
 
 
 _NO_STORE = {"Cache-Control": "no-store", "Pragma": "no-cache"}
@@ -3718,7 +3848,7 @@ def _translate_file_docutranslate(request: Request, content: bytes, filename: st
     from adapters.base import AdapterError, JobState
 
     adapter, link = _DOC_ADAPTER, _DOC_GATEWAY
-    request_id, job, rejected = _start_job(request, KIND_FILE)
+    request_id, job, rejected = _start_job(request, KIND_FILE, file_ext=ext, size_bytes=len(content))
     if rejected:
         return rejected
     job.engine = "docutranslate"
@@ -3848,7 +3978,7 @@ def _translate_file_docutranslate(request: Request, content: bytes, filename: st
                      duration=round(time.time() - started, 2),
                      status=state["status"], error=state["error"])
 
-    return JobStream(generate(), on_close=parse_lease.release, heavy=True,
+    return JobStream(_with_reason(job, generate()), on_close=parse_lease.release, heavy=True,
                      headers={"Cache-Control": "no-store"})
 
 
@@ -3957,7 +4087,8 @@ _MB = 1024 * 1024
 def _body_limit_for(path: str):
     """(max body bytes, answer as SSE, message) for a request path."""
     if path == "/translate-file":
-        mb = _max_upload_mb()
+        # the format is not known before the body is read
+        mb = max(map(_max_upload_mb, _FILE_FORMATS))
         return mb * _MB + _FORM_OVERHEAD, True, f"Файл завеликий: максимальний розмір {mb} MB"
     if path == "/admin/glossary":
         return 5 * _MB + 64 * 1024, False, "Файл глосарію завеликий (максимум 5 MB)"

@@ -21,7 +21,7 @@ class UploadLimitTests(unittest.TestCase):
     def setUp(self):
         self.client = TestClient(server.app)
         self.client.get("/limits")
-        self.cfg = patch.dict(server.CFG, {"max_upload_mb": 1})
+        self.cfg = patch.dict(server.CFG, {"max_upload_mb": 1, "builtin_max_upload_mb": 1})
         self.cfg.start()
         self.addCleanup(self.cfg.stop)
 
@@ -65,7 +65,7 @@ class UploadLimitTests(unittest.TestCase):
         size = 3 * 1024 * 1024
         def no_disk(*a, **k):
             raise AssertionError("upload spooled to disk")
-        with patch.dict(server.CFG, {"max_upload_mb": 5}), \
+        with patch.dict(server.CFG, {"builtin_max_upload_mb": 5}), \
              patch.object(server, "translate_txt_bytes", fake_txt_translation), \
              patch.object(tempfile, "TemporaryFile", side_effect=no_disk), \
              patch.object(tempfile, "NamedTemporaryFile", side_effect=no_disk), \

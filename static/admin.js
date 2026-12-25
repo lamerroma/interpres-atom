@@ -3,8 +3,10 @@
 import {$, duration, el, list, number, openSections, plural, showOutcome} from './common.js';
 
 const OFFICE = ['docx', 'xlsx', 'pptx'];
-const FIELD_NAMES = {base_url: 'Адреса Ollama', model: 'Модель документів', polyglot_model: 'Модель тексту',
-  max_chars: 'Символів за один раз', max_upload_mb: 'Розмір файла, МБ', max_pdf_pages: 'Сторінок у PDF',
+const FIELD_NAMES = {base_url: 'Адреса Ollama', polyglot_model: 'Модель тексту', max_chars: 'Символів тексту за один раз',
+  model: 'Модель DocuTranslate', max_upload_mb: 'Розмір файла для DocuTranslate, МБ',
+  builtin_model: 'Модель вбудованого рушія', builtin_max_upload_mb: 'Розмір файла для вбудованого рушія, МБ',
+  builtin_max_chars: 'Символів у файлі', max_pdf_pages: 'Сторінок у PDF', max_jobs_per_ip: 'Одночасних завдань з однієї IP-адреси',
   temperature: 'Температура', max_tokens: 'Токенів у відповіді', chunk_size: 'Символів в одному запиті',
   llm_timeout: 'Очікування відповіді, с', retry: 'Спроб на один запит', insert_mode: 'Куди вставляти переклад',
   separator: 'Роздільник', custom_prompt: 'Додаткова вказівка для моделі',
@@ -60,6 +62,7 @@ function table(root, columns, rows, empty) {
   const cell = (value, i) => {
     const [text, kind = '', more] = [value].flat();
     const td = el('td', String(text ?? ''), `${columns[i][1] || ''} ${kind}`.trim());
+    if (text instanceof Node) td.replaceChildren(text);
     if (more) td.append(el('br'), el('small', more));
     return td;
   };
@@ -102,16 +105,47 @@ function problemsOf(s) {
     out.push([true, `DocuTranslate не відповідає: ${list(docs.formats)} не перекладаються. Перевірте контейнер docutranslate.`]);
   }
   if (s.ollama_ok) {
-    if (!s.model_available) out.push([true, `Моделі документів «${s.model}» немає на сервері. Виберіть іншу в налаштуваннях.`]);
+    if (docs.used && !s.model_available) out.push([true, `Моделі документів «${s.model}» немає на сервері. Виберіть іншу в налаштуваннях.`]);
+    if (builtinWorks(s) && !s.builtin_model_available) {
+      out.push([true, `Моделі вбудованого рушія «${s.builtin_model}» немає на сервері. Виберіть іншу в налаштуваннях.`]);
+    }
     if (polyglot.used && !s.text_model_available) {
       out.push([false, `Моделі тексту «${s.text_model}» немає на сервері: на сторінці перекладу буде обрано іншу.`]);
     }
   }
+  if (s.maintenance) out.push([false, 'Увімкнено режим обслуговування: нові переклади не приймаються.']);
+  const q = gateway.queue;
+  if (q && (q.oldest_wait_seconds >= LONG_WAIT || q.waiting >= FULL * q.max_waiting)) {
+    out.push([false, `Черга до GPU довга: ${number(q.waiting)} ${plural(q.waiting, 'запит', 'запити', 'запитів')}, найдовше очікування ${duration(q.oldest_wait_seconds * 1000)}.`]);
+  }
+  if (s.oldest_job_ms >= LONG_JOB * 1000) {
+    out.push([false, `Одне із завдань триває ${duration(s.oldest_job_ms)}. Якщо воно зависло, скасуйте його в «Активних завданнях».`]);
+  }
+  for (const [name, m, effect] of memoryOf(s)) {
+    if (m.bytes >= FULL * m.max_bytes) out.push([false, `${name}: пам'ять майже вичерпано, ${percent(m.bytes, m.max_bytes)}. ${effect}`]);
+  }
   return out;
+}
+
+// when the panel warns
+const LONG_WAIT = 600, LONG_JOB = 3600, FULL = .9;
+const builtinWorks = (s) => s.builtin_formats.length > 0 || !s.polyglot.used;
+const memoryOf = (s) => [
+  ['Завантажені файли', s.input_memory, 'Нові документи можуть бути відхилені.'],
+  ['Розпаковані документи', s.parse_memory, 'Нові документи можуть бути відхилені.'],
+  [`Готові переклади (${s.stored_results})`, s.result_memory, 'Нові результати можуть не зберегтися.'],
+  ['Interpres-Atom загалом', s.server_memory, 'Сервіс може аварійно перезапуститися.']].filter(([, m]) => m);
+
+/** Seen from every section and, by the title, from another browser tab. */
+const TITLE = document.title;
+function showAlert(count) {
+  $('status-alert').hidden = !count;
+  document.title = count ? `(${count}) ${TITLE}` : TITLE;
 }
 
 function showStatus(s) {
   const problems = problemsOf(s), stops = problems.some(([stop]) => stop);
+  showAlert(problems.length);
   showOutcome($('verdict'), problems.length ? (stops ? 'bad' : 'warn') : 'ok',
     problems.length ? (stops ? 'Переклад працює не повністю' : 'Є зауваження') : 'Усі сервіси працюють',
     {time: `перевірено о ${new Date().toLocaleTimeString('uk-UA')}`, notes: problems.map(([, text]) => text)});
@@ -166,8 +200,13 @@ function showStatus(s) {
   pairs($('users'), [['Відкритих сторінок', s.online_users],
     ...s.online_clients.map((u) => [u.ip, `${u.sessions} ${plural(u.sessions, 'сторінка', 'сторінки', 'сторінок')}`])]);
 
-  $('memory').replaceChildren(...[['Завантажені файли', s.input_memory], ['Розпаковані документи', s.parse_memory],
-    [`Готові переклади (${s.stored_results})`, s.result_memory]].map(([name, m]) => {
+  $('maintenance-state').textContent = !s.maintenance ? 'Вимкнено. Увімкніть перед оновленням: розпочаті переклади завершаться, нові не почнуться.'
+    : s.active_jobs ? `Увімкнено. Ще ${s.active_jobs === 1 ? 'виконується' : 'виконуються'} ${jobsText(s.active_jobs)}.`
+    : 'Увімкнено, активних завдань немає: можна оновлювати.'
+      + (s.stored_results ? ` Після перезапуску зникнуть готові файли, ще не прибрані з пам'яті: ${s.stored_results}.` : '');
+  $('maintenance-switch').textContent = s.maintenance ? 'Вимкнути' : 'Увімкнути';
+
+  $('memory').replaceChildren(...memoryOf(s).map(([name, m]) => {
     const bar = el('progress');
     bar.max = m.max_bytes;
     bar.value = m.bytes;
@@ -182,11 +221,45 @@ function loadStatus() {
   asking ||= request('/admin/status').then((s) => {
     status = s;
     showStatus(s);
-    for (const name of ['model', 'polyglot_model']) fillModels(form.elements[name], form.elements[name].value);
+    for (const name of MODELS) fillModels(form.elements[name], form.elements[name].value);
     fitSettings();
-  }, (e) => showOutcome($('verdict'), 'bad', e.message)).finally(() => { asking = null; });
+  }, (e) => { showOutcome($('verdict'), 'bad', e.message); showAlert(1); }).finally(() => { asking = null; });
   return asking;
 }
+
+// ── running jobs, maintenance ───────────────────────────────────────────────
+const JOB_STATES = {running: 'виконується', outside: 'виконується', stopped: 'скасовується'};
+
+async function loadJobs() {
+  let jobs;
+  try { ({jobs} = await request('/admin/jobs')); }
+  catch (e) { $('jobs-table').replaceChildren(el('p', e.message, 'empty')); return; }
+  table($('jobs-table'), [['IP'], ['Що'], ['Обсяг', 'num'], ['Стан'], ['У черзі', 'num'], ['Усього', 'num'], ['']], jobs.map((j) => {
+    const button = el('button', 'Скасувати', 'danger');
+    button.type = 'button';
+    button.disabled = j.state === 'stopped';
+    button.setAttribute('aria-label', `Скасувати завдання з ${j.ip}`);
+    button.onclick = () => cancel(j);
+    return [j.ip, j.kind === 'file' ? j.format.toUpperCase() : 'Текст', j.size_bytes != null ? kilobytes(j.size_bytes) : `${number(j.chars)} симв.`,
+      j.state === 'waiting' ? `у черзі, попереду ${j.ahead}` : JOB_STATES[j.state] + (j.state !== 'stopped' && j.pct ? `, ${j.pct} %` : ''),
+      j.waited_ms == null ? '' : duration(j.waited_ms), duration(j.total_ms), [button]];
+  }), 'Зараз завдань немає.');
+}
+
+async function cancel(j) {
+  if (!await confirmed(`Скасувати переклад з адреси ${j.ip}? Він триває ${duration(j.total_ms)}. Продовжити його потім не можна.`, 'Скасувати переклад')) return;
+  try { await request(`/admin/jobs/${encodeURIComponent(j.id)}/cancel`, {method: 'POST'}); }
+  catch (e) { showOutcome($('verdict'), 'warn', e.message); }
+  loadJobs();
+}
+
+$('maintenance-switch').onclick = async () => {
+  const enabled = !status.maintenance;
+  if (enabled && !await confirmed('Увімкнути режим обслуговування? Користувачі не зможуть почати новий переклад, доки ви його не вимкнете, навіть після перезапуску.', 'Увімкнути')) return;
+  try { await post('/admin/maintenance', {enabled}); say($('maintenance-said'), ''); }
+  catch (e) { say($('maintenance-said'), e.message, 'bad'); }
+  await loadStatus();
+};
 
 // ── GPU history ─────────────────────────────────────────────────────────────
 const METRICS = {
@@ -299,6 +372,7 @@ for (const id of ['gpu-device', 'gpu-metric']) $(id).onchange = drawHistory;
 
 // ── settings ────────────────────────────────────────────────────────────────
 const form = $('settings-form');
+const MODELS = ['model', 'polyglot_model', 'builtin_model'];
 const inputs = [...form.elements].filter((e) => e.name);
 let saved = null;           // values of the server
 
@@ -334,7 +408,7 @@ function fillModels(select, value) {
 
 function fill(config) {
   for (const input of inputs) {
-    if (input.name === 'model' || input.name === 'polyglot_model') fillModels(input, config[input.name]);
+    if (MODELS.includes(input.name)) fillModels(input, config[input.name]);
     else input.value = config[input.name];
   }
   fitSettings();
@@ -345,20 +419,27 @@ function fill(config) {
 function fitSettings() {
   markChanges();
   if (!status) return;
-  const {builtin_formats: builtin, gateway, polyglot} = status;
+  const {builtin_formats: builtin, gateway, polyglot, docutranslate: docs, server_limits: server} = status;
   form.elements.polyglot_model.closest('.field').hidden = !polyglot.used;
-  $('model-hint').textContent = polyglot.used ? 'Усі формати документів' : 'Документи й текст';
+  $('text-engine').textContent = polyglot.used ? ': Polyglot' : '';
+  $('docutranslate').hidden = !docs.used;
+  $('docutranslate-formats').textContent = list(docs.formats);
+  $('docutranslate-hint').textContent = server.docutranslate_jobs
+    ? `Одночасно не більше ${server.docutranslate_jobs} документів: задано на сервері (INTERPRES_DOCUTRANSLATE_MAX_JOBS).` : '';
   $('field-base_url').hidden = gateway.used;
   const office = builtin.some((f) => OFFICE.includes(f));
   $('field-insert_mode').hidden = !office;
   $('field-separator').hidden = !office || form.elements.insert_mode.value === 'replace';
-  $('builtin').hidden = polyglot.used && !builtin.length;
-  $('builtin-hint').textContent = `Перекладає ${[polyglot.used ? '' : 'текст', list(builtin)].filter(Boolean).join(', ')}. `
-    + 'На Polyglot і DocuTranslate ці параметри не діють.';
-  const counted = builtin.filter((f) => f !== 'pdf');
-  $('chars-hint').textContent = 'Текст' + (counted.length ? ` і файли ${list(counted)}` : '');
-  form.elements.max_upload_mb.max = Math.min(500, status.upload_cap_mb);
-  $('upload-hint').textContent = `Усі формати; сервер має пам'ять для ${number(status.upload_cap_mb)} МБ`;
+  $('builtin').hidden = !builtinWorks(status);
+  $('builtin-formats').textContent = [polyglot.used ? '' : 'Текст', list(builtin)].filter(Boolean).join(', ');
+  $('builtin-model-hint').textContent = docs.used
+    ? 'Якщо вона інша, ніж у DocuTranslate, GPU може перемикати моделі, і перший переклад триватиме довше' : '';
+  $('chars-hint').textContent = `Лише ${list(builtin.filter((f) => f !== 'pdf'))}`;
+  for (const name of ['max_upload_mb', 'builtin_max_upload_mb']) form.elements[name].max = Math.min(500, status.upload_cap_mb);
+  for (const hint of form.querySelectorAll('.upload-hint')) hint.textContent = `Сервер має пам'ять для ${number(status.upload_cap_mb)} МБ`;
+  $('server-limits').textContent = 'Задано на сервері: '
+    + `${server.jobs_per_browser || 'без обмеження'} одночасних завдань на браузер (INTERPRES_MAX_JOBS_PER_USER), `
+    + `${server.jobs || 'без обмеження'} на весь сервер (INTERPRES_MAX_JOBS).`;
 }
 
 function markChanges() {
@@ -671,6 +752,8 @@ const EVENTS = {
   stats_clear: ['Очищено статистику'],
   backup: ['Завантажено резервну копію', (d) => terms(d.terms)],
   restore: ['Відновлено з копії', (d) => d.complete ? [...d.changes.map(change), terms(d.terms)].join('; ') : 'не повністю: помилка запису'],
+  job_cancelled: ['Скасовано завдання', (d) => `${d.kind === 'file' ? 'документ' : 'текст'} з адреси ${d.user_ip}, тривало ${duration(d.seconds * 1000)}`],
+  maintenance: ['Режим обслуговування', (d) => d.enabled ? 'увімкнено' : 'вимкнено'],
   login_failed: ['Невдалий вхід'],
   login_blocked: ['Вхід заблоковано', () => 'забагато невдалих спроб, на 5 хвилин'],
 };
@@ -725,7 +808,7 @@ $('logout').onclick = async () => {
 let current = '';
 openSections(['status', 'settings', 'glossary', 'stats', 'announcement', 'maintenance'], (name) => {
   current = name;
-  if (name === 'status') { loadStatus(); loadHistory(); }
+  if (name === 'status') { loadStatus(); loadJobs(); loadHistory(); }
   if (name === 'settings') loadStatus();
   if (name === 'glossary') loadGlossary();
   if (name === 'stats') { loadStats(); loadUsage(); }
@@ -734,7 +817,8 @@ openSections(['status', 'settings', 'glossary', 'stats', 'announcement', 'mainte
 loadSettings();
 loadAnnouncement();
 const watching = () => current === 'status' && !document.hidden;
-setInterval(() => { if (watching() && !signedOut) loadStatus(); }, 10000);
+setInterval(() => { if (watching() && !signedOut) { loadStatus(); loadJobs(); } }, 10000);
+setInterval(() => { if (!watching() && !signedOut) loadStatus(); }, 60000);     // for the warnings
 setInterval(() => { if (watching() && !signedOut) loadHistory(); }, 60000);
-document.addEventListener('visibilitychange', () => { if (watching()) { loadStatus(); loadHistory(); } });
+document.addEventListener('visibilitychange', () => { if (watching()) { loadStatus(); loadJobs(); loadHistory(); } });
 addEventListener('resize', () => { if (current === 'status') drawHistory(); if (current === 'stats') drawUsage(); });

@@ -32,7 +32,7 @@ class TextEndpointV2Tests(unittest.TestCase):
         self.ollama.prompts.clear()
         self.ollama.delay = 0
         self.cfg = patch.dict(server.CFG, {"base_url": self.ollama.url + "/v1",
-                                           "model": "rinex20/translategemma3:12b",
+                                           "builtin_model": "rinex20/translategemma3:12b",
                                            "llm_timeout": 10, "retry": 1})
         self.cfg.start()
         self.env = patch.dict(os.environ, {"INTERPRES_TEXT_ENGINE": ""})
@@ -65,12 +65,12 @@ class TextEndpointV2Tests(unittest.TestCase):
 
     def test_both_models_work(self):
         for model in ("translategemma:12b", "rinex20/translategemma3:12b"):
-            with patch.dict(server.CFG, {"model": model}):
+            with patch.dict(server.CFG, {"builtin_model": model}):
                 res = next(e for e in self.post("Close the valve.") if e["type"] == "result")
             self.assertEqual(res["text"], "UK<Close the valve.>")
 
     def test_unknown_model_gives_safe_error(self):
-        with patch.dict(server.CFG, {"model": "missing:1b"}):
+        with patch.dict(server.CFG, {"builtin_model": "missing:1b"}):
             events = self.post("Close the valve.")
         err = next(e for e in events if e["type"] == "error")
         self.assertIn("Модель перекладу не знайдена", err["text"])
@@ -125,7 +125,7 @@ class StopTests(unittest.TestCase):
         self.ollama = FakeOllama(delay=0.05).start()
         self.addCleanup(self.ollama.stop)
         cfg = patch.dict(server.CFG, {"base_url": self.ollama.url + "/v1", "max_chars": 30000,
-                                      "model": "rinex20/translategemma3:12b"})
+                                      "builtin_model": "rinex20/translategemma3:12b"})
         cfg.start()
         self.addCleanup(cfg.stop)
         env = patch.dict(os.environ, {"INTERPRES_TEXT_ENGINE": ""})

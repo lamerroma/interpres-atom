@@ -186,8 +186,16 @@ class ResultStore:
 class Job(threading.Event):
     """A running job: its stop flag plus who owns it and what kind it is."""
 
-    def __init__(self, request_id: str, owner: str, kind: str):
+    engine: str | None = None        # "polyglot", "docutranslate"; None: built in
+    by_admin = False                 # cancelled by the administrator
+
+    def __init__(self, request_id: str, owner: str, kind: str, ip: str | None = None,
+                 file_ext: str | None = None, size_bytes: int | None = None, chars: int | None = None):
         super().__init__()
+        self.ip = ip
+        self.file_ext = file_ext
+        self.size_bytes = size_bytes
+        self.chars = chars
         self.request_id = request_id
         self.owner = owner
         self.kind = kind
@@ -241,9 +249,10 @@ class ActiveJobs:
         self._jobs: dict[str, Job] = {}
         self._lock = threading.Lock()
 
-    def start(self, owner: str, kind: str = "text") -> tuple[str, Job]:
+    def start(self, owner: str, kind: str = "text", *, ip: str | None = None,
+              max_per_ip: int = 0, **about) -> tuple[str, Job]:
         request_id = secrets.token_urlsafe(16)
-        job = Job(request_id, owner, kind)
+        job = Job(request_id, owner, kind, ip, **about)
         with self._lock:
             if self.max_total and len(self._jobs) >= self.max_total:
                 raise JobLimitError("Сервер перевантажений: забагато завдань у черзі. Спробуйте пізніше.")
@@ -254,6 +263,13 @@ class ActiveJobs:
                         f"У вас уже {mine} активних перекладів (максимум {self.max_per_owner}). "
                         "Дочекайтесь завершення або зупиніть один із них."
                     )
+            if max_per_ip:
+                same = sum(1 for j in self._jobs.values() if j.ip == ip)
+                if same >= max_per_ip:
+                    raise JobLimitError(
+                        f"З вашої IP-адреси вже виконується перекладів: {same} (максимум {max_per_ip}, "
+                        "спільно для всіх, хто працює з цієї адреси). Дочекайтесь завершення одного з них."
+                    )
             self._jobs[request_id] = job
         return request_id, job
 
@@ -261,9 +277,17 @@ class ActiveJobs:
         with self._lock:
             self._jobs.pop(request_id, None)
 
-    def get(self, request_id: str, owner: str | None) -> Job | None:
+    def find(self, request_id: str) -> Job | None:
+        """Whoever owns it: for the administrator."""
         with self._lock:
-            job = self._jobs.get(request_id)
+            return self._jobs.get(request_id)
+
+    def all(self) -> list[Job]:
+        with self._lock:
+            return list(self._jobs.values())
+
+    def get(self, request_id: str, owner: str | None) -> Job | None:
+        job = self.find(request_id)
         if job is None or not owner or not secrets.compare_digest(job.owner, owner):
             return None
         return job

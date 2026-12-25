@@ -11,7 +11,8 @@ from urllib.parse import urlsplit
 
 ACTIONS = frozenset((
     "settings", "settings_recovered", "password_changed", "glossary_upload", "glossary_clear",
-    "announcement", "stats_clear", "backup", "restore", "login_failed", "login_blocked"))
+    "announcement", "stats_clear", "backup", "restore", "login_failed", "login_blocked",
+    "job_cancelled", "maintenance"))
 _LOGIN = ("login_failed", "login_blocked")
 KEEP_DAYS = 180
 KEEP_CHANGES = 5000

@@ -1,5 +1,5 @@
 // Frame of the page: sections, theme, state of the server, announcement.
-import {$, el, getJson, list, number, openSections, plural} from './common.js';
+import {$, el, getJson, number, openSections, plural, uploadLimits} from './common.js';
 import {initDocuments, releaseResults} from './documents.js';
 import {initText} from './text.js';
 
@@ -12,9 +12,8 @@ async function loadLimits() {
   let limits;
   try { limits = await getJson('/limits'); } catch { setTimeout(loadLimits, 5000); return; }
   $('about-chars').textContent = number(limits.max_chars);
-  $('about-formats').textContent = list(limits.formats) || 'зараз недоступні';
-  $('about-upload').textContent = limits.max_upload_mb;
-  $('about-pdf').textContent = limits.formats.includes('pdf') ? `, PDF до ${limits.max_pdf_pages} сторінок` : '';
+  $('about-formats').textContent = uploadLimits(limits) || 'зараз недоступні';
+  $('about-pdf').textContent = limits.formats.includes('pdf') ? `PDF до ${limits.max_pdf_pages} сторінок.` : '';
   $('about-ttl').textContent = limits.result_ttl_min;
   initText(limits);
   initDocuments(limits);
@@ -73,6 +72,7 @@ function withLinks(text) {
 async function loadAnnouncement() {
   let a;
   try { a = await getJson('/announcement'); } catch { return; }
+  $('maintenance').hidden = !a.maintenance;
   let hidden = !a.active;
   try { hidden ||= a.dismissible && localStorage.getItem(DISMISSED) === a.id; } catch {}
   const box = $('announce');

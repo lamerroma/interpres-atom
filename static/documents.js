@@ -1,6 +1,6 @@
 // Section "Документи": upload, state of the job, result.
 import {$, JobView, cancelJob, details, el, events, fillLanguages, getJson, list, showOutcome,
-  swapLanguages} from './common.js';
+  swapLanguages, uploadLimits} from './common.js';
 
 const drop = $('doc-drop'), picker = $('doc-input'), outcome = $('doc-outcome');
 const job = new JobView($('doc-job'));
@@ -39,8 +39,8 @@ function update() {
   drop.disabled = controller !== null || !limits;
   $('doc-name').textContent = file ? file.name : 'Перетягніть файл сюди або натисніть, щоб вибрати';
   $('doc-meta').textContent = file ? `${extension(file.name).toUpperCase()}, ${size(file.size)}`
-    : !limits ? '' : limits.formats.length ? `${list(limits.formats)}, до ${limits.max_upload_mb} МБ`
-    : 'Переклад документів зараз недоступний';
+    : !limits ? '' : uploadLimits(limits)
+    || 'Переклад документів зараз недоступний';
   $('doc-go').disabled = !file || !ready;
   $('doc-go').hidden = controller !== null;
   $('doc-stop').hidden = controller === null;
@@ -83,8 +83,8 @@ function choose(chosen) {
   if (!limits.formats.includes(extension(chosen.name))) {
     outcomeOf('bad', `Файл ${chosen.name} не підтримується.`,
       {notes: limits.formats.length ? [`Можна перекласти: ${list(limits.formats)}.`] : []});
-  } else if (chosen.size > limits.max_upload_mb * 1048576) {
-    outcomeOf('bad', `Файл завеликий: ${size(chosen.size)}, а можна до ${limits.max_upload_mb} МБ.`);
+  } else if (chosen.size > limits.upload_mb[extension(chosen.name)] * 1048576) {
+    outcomeOf('bad', `Файл завеликий: ${size(chosen.size)}, а ${extension(chosen.name).toUpperCase()} можна до ${limits.upload_mb[extension(chosen.name)]} МБ.`);
   } else file = chosen;
   update();
 }

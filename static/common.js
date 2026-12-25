@@ -14,6 +14,12 @@ export const number = (n) => n.toLocaleString('uk-UA');
 /** Formats as the user knows them: DOCX, PDF */
 export const list = (formats) => formats.map((f) => f.toUpperCase()).join(', ');
 
+/** "DOCX, XLSX до 50 МБ; PDF до 20 МБ": the engines have limits of their own. */
+export function uploadLimits({formats, upload_mb: limits}) {
+  const sizes = [...new Set(formats.map((f) => limits[f]))];
+  return sizes.map((mb) => `${list(formats.filter((f) => limits[f] === mb))} до ${mb} МБ`).join('; ');
+}
+
 /** plural(5, 'запит', 'запити', 'запитів') */
 export function plural(n, one, few, many) {
   const d = n % 10, h = n % 100;

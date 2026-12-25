@@ -8,7 +8,7 @@ const base = process.argv[2];
 const results = {};
 const check = (name, passed, seen) => { results[name] = passed ? 'ok' : 'FAIL: ' + JSON.stringify(seen); };
 
-const LIMITS = {max_chars: 100, max_pdf_pages: 10, max_upload_mb: 1, text_engine: 'polyglot',
+const LIMITS = {max_chars: 100, max_pdf_pages: 10, upload_mb: {docx: 1, xlsx: 1, pptx: 1, pdf: 1, txt: 1}, text_engine: 'polyglot',
   formats: ['docx', 'xlsx', 'pptx', 'pdf', 'txt'], glossary_formats: ['docx', 'xlsx', 'pptx'],
   result_ttl_min: 15};
 const LANGUAGES = [['Англійська', 'English'], ['Німецька', 'German'], ['Українська', 'Ukrainian']]
@@ -89,7 +89,7 @@ function fakeServer(answers) {
 
   // ── documents ────────────────────────────────────────────────────────────
   await page.waitForFunction(() => document.getElementById('doc-meta').textContent.includes('PDF'));
-  check('formats', await text('doc-meta') === 'DOCX, XLSX, PPTX, PDF, TXT, до 1 МБ'
+  check('formats', await text('doc-meta') === 'DOCX, XLSX, PPTX, PDF, TXT до 1 МБ'
     && await page.getAttribute('#doc-input', 'accept') === '.docx,.xlsx,.pptx,.pdf,.txt', await text('doc-meta'));
   await file('program.exe');
   const refused = await text('doc-outcome');

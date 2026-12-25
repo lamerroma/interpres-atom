@@ -138,6 +138,7 @@ class AdminPageTests(unittest.TestCase):
         engine = Mock()
         engine.health.return_value = Mock(ok=False, version=None)
         engine.cfg.formats = ("docx",)
+        engine.cfg.max_active_jobs = 4
         polyglot = Mock()
         polyglot.version.side_effect = server.polyglot_client.PolyglotError("polyglot_unavailable")
         with patch.object(server, "_GATEWAY_CONFIGURED", True), patch.object(server, "_GATEWAY", link), \

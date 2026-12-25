@@ -271,6 +271,29 @@ def test_cancel_active_document(ia, gateway, ollama, docutranslate):
     assert wait_until(lambda: ia.adapter.active_jobs() == 0, 10)
 
 
+def test_administrator_cancels_jobs_of_others(ia, gateway, ollama):
+    ollama.doc_delay = 0.5
+    client = session(ia)
+    doc = Stream(client, doc=long_docx(30))
+    assert wait_until(lambda: ollama.doc_prompts, 30)
+    text = Stream(client, text="Short text.")
+    assert wait_until(lambda: gw_job(gateway, IA, text.id)["state"] == "waiting", 10)
+    with patch.object(server, "_ip", lambda request: "192.0.2.9"):
+        jobs = json.loads(server.admin_jobs().body)["jobs"]
+        assert [(j["id"], j["format"], j["state"]) for j in jobs] == \
+            [(doc.id, "docx", "running"), (text.id, None, "waiting")]
+        assert jobs[1]["ahead"] >= 1 and jobs[1]["waited_ms"] > 0
+        for job in (text, doc):
+            assert server.admin_cancel_job(job.id, None).status_code == 200
+    for job in (text, doc):
+        job.join(20)
+        assert [e["text"] for e in job.of("error")] == ["Переклад скасував адміністратор."], job.events
+        assert job.events[-1]["type"] == "done" and not job.of("download") and not job.of("result")
+    assert wait_until(lambda: ollama.active == 0, 5)
+    assert wait_until(lambda: len(server._active) == 0, 5)
+    assert wait_until(lambda: [r["status"] for r in server.get_recent_stats(2)] == ["stopped"] * 2, 5)
+
+
 def test_cancel_queued_document(ia, gateway, ollama):
     ollama.delay = 0.05
     text = Stream(session(ia), text="SLOW long text that holds the only GPU slot. " * 3)
