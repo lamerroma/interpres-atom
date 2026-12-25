@@ -64,6 +64,13 @@ export function swapLanguages(from, to, detected = null) {
   return true;
 }
 
+/** Queue, work and the whole: the shown numbers add up. */
+export function timesOf(waited, worked) {
+  const queue = Math.round(waited / 1000), total = Math.round((waited + worked) / 1000);
+  return [['у черзі', queue], ['виконання', total - queue], ['усього', total]]
+    .map(([name, s]) => `${name} ${duration(s * 1000)}`).join(' · ');
+}
+
 // A forecast needs a known share of finished work and some time to measure
 const ETA_SHARE = 0.1, ETA_MS = 10000;
 
@@ -113,6 +120,17 @@ export class JobView {
     this.show(label);
   }
 
+  /** Times of the server, where it knows them: the page alone sees the queue
+      once a second and misses short waits. */
+  sync({waited_ms: waited, total_ms: total}) {
+    if (!Number.isFinite(waited) || !Number.isFinite(total)) return;
+    this.waited = waited;
+    this.worked = total - waited;
+    this.seen = performance.now();
+  }
+
+  summary() { return timesOf(this.waited, this.worked); }
+
   /** `share` 0..1 of the work that is really done; 0: nothing to show yet. */
   progress(share) {
     if (!share || share === this.share) return;
@@ -135,8 +153,7 @@ export class JobView {
     this.seen = now;
     const parts = [];
     if (this.share > 0) parts.push(`${Math.floor(this.share * 100)}%`);
-    if (this.waited >= 1000) parts.push(`очікування ${duration(this.waited)}`);
-    parts.push(`виконання ${duration(this.worked)}`);
+    parts.push(timesOf(this.waited, this.worked));
     const left = this.eta();
     if (left) parts.push(`залишилося орієнтовно ${duration(left)}`);
     this.times.textContent = parts.join(' · ');

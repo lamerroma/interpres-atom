@@ -3340,6 +3340,7 @@ def job_progress(request_id: str, request: Request):
         data.update(_gateway_job_state(request_id))
     else:
         data.update(_llm.job_state(job))
+    data.update(job.times(data.get("waited_ms")))
     if job.is_set():
         data["state"] = "stopped"
     return JSONResponse(data, headers=headers)
@@ -3387,11 +3388,19 @@ def _gateway_job_state(request_id: str, link=None) -> dict:
     link = link or _GATEWAY
     st = link.job_state(request_id) if link is not None else None
     state = _GATEWAY_STATES.get((st or {}).get("state"), "outside")
+    waited = (st or {}).get("waited_ms")
     if state == "waiting":
-        return {"state": "waiting", "ahead": max(1, st.get("ahead") or 1)}
+        return {"state": "waiting", "ahead": max(1, st.get("ahead") or 1), "waited_ms": waited}
     if state == "running":
-        return {"state": "running", "ahead": 0}
-    return {"state": "outside", "ahead": None}
+        return {"state": "running", "ahead": 0, "waited_ms": waited}
+    return {"state": "outside", "ahead": None, "waited_ms": waited}
+
+
+def _job_times(job, link=None) -> dict:
+    """Times of a job for its own events, waiting as the gateway measured it."""
+    link = link or _GATEWAY
+    return job.times(_gateway_job_state(job.request_id, link)["waited_ms"]
+                     if link is not None else None)
 
 
 def _gateway_heartbeat(request_id: str):
@@ -3518,11 +3527,13 @@ def _translate_v2(req: "TranslateRequest", request: Request):
                         elif event.type == "partial":
                             yield sse({"type": "partial", "text": event.text})
                         elif event.type == "queue":
-                            yield sse({"type": "queue", "ahead": event.ahead})
+                            yield sse({"type": "queue", "ahead": event.ahead,
+                                       **_job_times(stop_event)})
                         elif event.type == "result":
                             final_status = "success"
                             yield sse({"type": "result", "text": event.text,
-                                       "format": "text", "warnings": event.warnings})
+                                       "format": "text", "warnings": event.warnings,
+                                       **_job_times(stop_event)})
             except text_adapter.Cancelled:
                 final_status = "stopped"
             except text_adapter.TextAdapterError as e:
@@ -3891,7 +3902,6 @@ def polyglot_translate(req: PolyglotRequest, request: Request):
                 "from": LANG_MAP[req.lang_from], "to": LANG_MAP[req.lang_to],
                 "glossary": entries,
             }, _POLYGLOT_GATEWAY.credentials(owner, request_id))
-            ahead = None
             try:
                 with closing(events):
                     for event in events:
@@ -3899,10 +3909,11 @@ def polyglot_translate(req: PolyglotRequest, request: Request):
                             raise polyglot_client.PolyglotCancelled()
                         kind = event.get("type")
                         if kind == "ping":
-                            now = _gateway_job_state(request_id, _POLYGLOT_GATEWAY)["ahead"]
-                            if now is not None and now != ahead:
-                                ahead = now
-                                yield sse({"type": "queue", "ahead": ahead})
+                            # every second, changed or not: a part that came
+                            # and went between two pings also ends a wait
+                            st = _gateway_job_state(request_id, _POLYGLOT_GATEWAY)
+                            yield sse({"type": "queue", "ahead": st["ahead"] or 0,
+                                       **stop_event.times(st["waited_ms"])})
                         elif kind == "chunk":
                             yield sse({"type": "progress", "done": event["done"],
                                        "total": event["total"]})
@@ -4246,7 +4257,7 @@ def _translate_file_builtin(request: Request, content: bytes, filename: str, bas
                             yield f"data: {json.dumps({'type': 'done'})}\n\n"
                             return
                         final_status = "success"
-                        yield f"data: {json.dumps({'type': 'download', 'url': f'/download/{file_id}', 'filename': out_filename, 'result_id': file_id})}\n\n"
+                        yield f"data: {json.dumps({'type': 'download', 'url': f'/download/{file_id}', 'filename': out_filename, 'result_id': file_id, 'status': 'unchecked', **_job_times(stop_event)})}\n\n"
                         # Generate HTML preview for DOCX files
                         if ext == "docx":
                             try:
@@ -4393,13 +4404,10 @@ def _doc_glossary_enabled() -> bool:
 def _document_options() -> dict:
     """What the page can offer for documents with the current settings."""
     formats = [f for f in ("docx", "xlsx", "pptx", "pdf", "txt") if f not in _DOC_REFUSED]
-    checked = [f for f in formats if _doc_engine_for(f) is not None]
     return {
         "formats": formats,
-        # translated by DocuTranslate: lost and changed content is looked for
-        "checked_formats": checked,
         # where the user can switch the glossary off
-        "glossary_formats": checked if _doc_glossary_enabled() else [],
+        "glossary_formats": [f for f in formats if _doc_engine_for(f) is not None] if _doc_glossary_enabled() else [],
     }
 
 
@@ -4558,7 +4566,8 @@ def _translate_file_docutranslate(request: Request, content: bytes, filename: st
         else:
             st_["status"] = "success"
         yield sse({"type": "download", "url": f"/download/{file_id}",
-                   "filename": res.filename, "result_id": file_id, "status": res.status})
+                   "filename": res.filename, "result_id": file_id, "status": res.status,
+                   **_job_times(job, link)})
         for text in res.warnings:              # shown to the owner, not logged
             yield sse({"type": "log", "text": text, "level": res.status})
         if ext == "docx":

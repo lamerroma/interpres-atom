@@ -1,5 +1,5 @@
 // Section "Документи": upload, state of the job, result.
-import {$, JobView, cancelJob, details, duration, el, events, fillLanguages, getJson, list, showOutcome,
+import {$, JobView, cancelJob, details, el, events, fillLanguages, getJson, list, showOutcome,
   swapLanguages} from './common.js';
 
 const drop = $('doc-drop'), picker = $('doc-input'), outcome = $('doc-outcome');
@@ -9,6 +9,8 @@ let resultIds = [];
 
 const OUTCOMES = {
   complete: ['ok', 'Переклад завершено'],
+  // PDF, TXT and other files of the built-in engines
+  unchecked: ['warn', 'Переклад завершено. Повноту перекладу та числові значення автоматично не перевірено'],
   check: ['warn', 'Переклад завершено, є зауваження'],
   partial: ['bad', 'Документ перекладено неповністю'],
 };
@@ -100,6 +102,7 @@ async function poll() {
   try {
     const p = await getJson(`/jobs/${encodeURIComponent(id)}/progress`);
     if (id !== requestId || polling === null) return;
+    job.sync(p);
     const share = shareOf(p);
     job.progress(share);
     if (p.state === 'waiting') job.queue(p.ahead);
@@ -125,7 +128,6 @@ async function run() {
   form.append('lang_from', $('doc-from').value);
   form.append('lang_to', $('doc-to').value);
   form.append('use_glossary', String($('doc-glossary').checked));
-  const checked = limits.checked_formats.includes(extension(file.name));
   let download = null, error = null;
   const notes = [], log = [];
   try {
@@ -138,7 +140,7 @@ async function run() {
         poll();
       }
       else if (e.type === 'log') (e.level ? notes : log).push(e.text);
-      else if (e.type === 'download') { download = e; stopPolling(); job.stop(); if (e.result_id) resultIds.push(e.result_id); }
+      else if (e.type === 'download') { download = e; stopPolling(); job.stop(); job.sync(e); if (e.result_id) resultIds.push(e.result_id); }
       else if (e.type === 'preview') previewUrl = e.url;
       else if (e.type === 'error') error = e.text || 'Переклад не виконано.';
     }
@@ -148,12 +150,10 @@ async function run() {
   stopPolling();
   job.stop();
   controller = requestId = null;
-  const time = `Виконання ${duration(job.worked)}`
-    + (job.waited >= 1000 ? ` · очікування ${duration(job.waited)}` : '');
+  const time = job.summary();
   const journal = log.length ? [details('Подробиці', ...log.map((line) => el('p', line)))] : [];
   if (download) {
-    const [kind, title] = OUTCOMES[download.status || 'complete'] || OUTCOMES.check;
-    if (!checked) notes.push('Повноту й числа в цьому форматі автоматично не перевірено.');
+    const [kind, title] = OUTCOMES[download.status] || OUTCOMES.unchecked;
     outcomeOf(kind, title, {time, notes, more: journal});
     $('doc-download').href = download.url;
     $('doc-download').download = download.filename;

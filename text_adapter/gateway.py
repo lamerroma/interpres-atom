@@ -99,13 +99,15 @@ class GatewayLink:
         return None
 
     def job_state(self, job: str) -> Optional[dict]:
-        """``{"state", "ahead"}`` of the job at the gateway, or ``None``."""
+        """``{"state", "ahead", "waited_ms"}`` of the job at the gateway, or
+        ``None``.  ``waited_ms`` is ``None`` with a gateway that does not tell it."""
         data = self._call("GET", job)
         if not isinstance(data, dict) or not isinstance(data.get("state"), str):
             return None
-        ahead = data.get("ahead")
+        ahead, waited = data.get("ahead"), data.get("waited_ms")
         return {"state": data["state"],
-                "ahead": ahead if isinstance(ahead, int) else None}
+                "ahead": ahead if isinstance(ahead, int) else None,
+                "waited_ms": waited if isinstance(waited, int) else None}
 
     # ── identity ────────────────────────────────────────────────────────────
     def leads_here(self, llm_url: str) -> bool:

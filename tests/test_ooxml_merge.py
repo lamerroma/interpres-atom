@@ -62,7 +62,7 @@ def engine_pptx(data: bytes, translate=uk) -> bytes:
             text = "".join(r.text for r in runs)
             if text.strip():
                 runs[0].text = translate(text.strip())     # models drop outer spaces
-                runs[0]._r.get_or_add_rPr().set("lang", "uk-UA")
+                runs[0]._r.get_or_add_rPr().set("lang", "en-US")     # what DocuTranslate 1.7.11 writes for Ukrainian
                 for r in runs[1:]:
                     r.text = ""
 
@@ -216,6 +216,33 @@ class PptxTests(unittest.TestCase):
         res = translated(buf.getvalue(), "pptx", lambda t: seen.append(t) or uk(t))
         self.assertEqual(seen, ["Reactor coolant pump"])
         self.assertEqual(pptx_paragraphs(res.data), ["УК Reactor coolant pump"])
+
+    def test_proofing_language_is_that_of_the_translation(self):
+        prs = Presentation()
+        slide = prs.slides.add_slide(prs.slide_layouts[6])
+        frame = slide.shapes.add_textbox(0, 0, 100, 100).text_frame
+        for text, attrs in (("Reactor pump", {"lang": "en-US", "err": "1", "dirty": "0", "b": "1"}),
+                            ("Valve", {}), ("1RL05AA001", {"lang": "en-US", "dirty": "0"}),
+                            ("Pressure 5.75 MPa", {"lang": "en-US", "dirty": "0"})):
+            r = frame.add_paragraph().add_run()
+            r.text = text
+            for k, v in attrs.items():
+                r._r.get_or_add_rPr().set(k, v)
+        buf = io.BytesIO()
+        prs.save(buf)
+        res = translated(buf.getvalue(), "pptx",
+                         lambda t: "Тиск 6.00 МПа" if "5.75" in t else uk(t))
+        runs = [r for p in Presentation(io.BytesIO(res.data)).slides[0].shapes[0].text_frame.paragraphs
+                for r in p.runs]
+        self.assertEqual([(r.text, dict(r._r.rPr.attrib)) for r in runs], [
+            ("УК Reactor pump", {"lang": "uk-UA", "b": "1"}), ("УК Valve", {"lang": "uk-UA"}),
+            # kept as in the source, together with its language
+            ("1RL05AA001", {"lang": "en-US", "dirty": "0"}),
+            ("Pressure 5.75 MPa", {"lang": "en-US", "dirty": "0"})])
+
+    def test_every_language_of_the_page_has_a_tag(self):
+        import translate_server
+        self.assertEqual(set(ooxml_merge._PROOFING), set(translate_server.LANG_MAP))
 
     def test_missing_slide_gives_no_file(self):
         prs = Presentation(io.BytesIO(self.src))

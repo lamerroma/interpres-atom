@@ -50,14 +50,13 @@ class PageTests(unittest.TestCase):
         with patch.object(server, "_DOC_ADAPTER", engine), patch.object(server, "GLOSSARY_ENABLED", True):
             limits = self.client.get("/limits").json()
             self.assertEqual(limits["formats"], ["docx", "xlsx", "pptx", "pdf", "txt"])
-            self.assertEqual(limits["checked_formats"], ["docx", "xlsx"])
             self.assertEqual(limits["glossary_formats"], ["docx", "xlsx"])
             with patch.dict(os.environ, {"INTERPRES_DOCUTRANSLATE_GLOSSARY": "0"}):
                 self.assertEqual(self.client.get("/limits").json()["glossary_formats"], [])
         with patch.object(server, "_DOC_ADAPTER", None), \
                 patch.object(server, "_DOC_REFUSED", frozenset(("docx", "xlsx", "pptx"))):
             limits = self.client.get("/limits").json()
-            self.assertEqual((limits["formats"], limits["checked_formats"]), (["pdf", "txt"], []))
+            self.assertEqual(limits["formats"], ["pdf", "txt"])
 
 
 @unittest.skipUnless(_playwright_available(), "node + playwright not installed")
@@ -72,7 +71,7 @@ class BrowserTests(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stderr[-3000:])
         results = json.loads(run.stdout.strip().splitlines()[-1])
         self.assertEqual({k: v for k, v in results.items() if v != "ok"}, {})
-        self.assertEqual(len(results), 22)
+        self.assertEqual(len(results), 27)
 
 
 if __name__ == "__main__":

@@ -62,6 +62,14 @@ class Ticket:
         return max(0.0, end - self.enqueued_at)
 
 
+@dataclass
+class _Wait:
+    """How long a job has waited: time with calls in the queue and none running."""
+    total: float = 0.0
+    since: Optional[float] = None       # waiting now, from this moment
+    changed: float = 0.0
+
+
 class FairScheduler:
     def __init__(self, slots: int = 1, max_waiting: int = 200,
                  max_waiting_per_owner: int = 20, cancelled_job_ttl: float = 600.0,
@@ -79,6 +87,7 @@ class FairScheduler:
         self.cancelled_job_ttl = cancelled_job_ttl
         self.max_cancelled_jobs = max_cancelled_jobs
         self._cancelled_jobs: dict[tuple, float] = {}  # (client, job) -> expiry
+        self._waits: dict[tuple, _Wait] = {}           # (client, job) -> waiting time
         # fairness memory is forgotten for owners idle longer than owner_ttl;
         # such an owner then counts as "never served", which is what a long
         # idle owner would get anyway (its stamp is older than everyone's)
@@ -92,8 +101,9 @@ class FairScheduler:
         if kind not in KINDS:
             raise ValueError("kind")
         owner_key = (client, owner or "")
-        if self._cancelled_jobs and self.counters["submitted"] % 64 == 0:
+        if self.counters["submitted"] % 64 == 0:
             self._prune_cancelled()
+            self._prune_waits()
         if job and self._is_cancelled_job((client, job)):
             self.counters["rejected_cancelled_job"] += 1
             raise JobCancelled()
@@ -108,6 +118,7 @@ class FairScheduler:
                    seq=next(self._seq), enqueued_at=time.monotonic())
         self._waiting.append(t)
         self.counters["submitted"] += 1
+        self._note_wait(t.job)
         self._dispatch()
         return t
 
@@ -141,6 +152,7 @@ class FairScheduler:
         else:
             self._active.discard(ticket)
         ticket.state = "done"
+        self._note_wait(ticket.job)
         self._dispatch()
 
     def release_after_grace(self, ticket: Ticket, grace: float) -> None:
@@ -159,6 +171,7 @@ class FairScheduler:
         def finish():
             self._active.discard(ticket)
             ticket.state = "done"
+            self._note_wait(ticket.job)
             self._dispatch()
 
         asyncio.get_running_loop().call_later(grace, finish)
@@ -175,9 +188,35 @@ class FairScheduler:
             self._owner_seen[nxt.owner] = nxt.granted_at
             self.counters["granted"] += 1
             nxt.granted.set()
+            self._note_wait(nxt.job)
             self._grants_since_prune += 1
             if self._grants_since_prune >= 256:
                 self._prune_owners()
+
+    def _note_wait(self, job: Optional[tuple]) -> None:
+        """Start or stop the waiting clock of ``job`` after a change of its calls."""
+        if job is None:
+            return
+        now = time.monotonic()
+        wait = self._waits.setdefault(job, _Wait())
+        if wait.since is not None:
+            wait.total += now - wait.since
+        waiting = (any(t.job == job for t in self._waiting)
+                   and not any(t.job == job for t in self._active))
+        wait.since = now if waiting else None
+        wait.changed = now
+
+    def _waited(self, job: tuple) -> float:
+        wait = self._waits.get(job)
+        if wait is None:
+            return 0.0
+        return wait.total + (time.monotonic() - wait.since if wait.since is not None else 0.0)
+
+    def _prune_waits(self) -> None:
+        cutoff = time.monotonic() - self.owner_ttl
+        busy = {t.job for t in self._waiting} | {t.job for t in self._active}
+        for job in [j for j, w in self._waits.items() if w.changed < cutoff and j not in busy]:
+            del self._waits[job]
 
     def _prune_owners(self) -> None:
         self._grants_since_prune = 0
@@ -190,7 +229,7 @@ class FairScheduler:
 
     def tracked(self) -> dict:
         """Sizes of internal maps (for tests and status)."""
-        return {"owners": len(self._owner_served),
+        return {"owners": len(self._owner_served), "waits": len(self._waits),
                 "cancelled_jobs": len(self._cancelled_jobs)}
 
     def set_slots(self, slots: int) -> None:
@@ -254,7 +293,7 @@ class FairScheduler:
         else:
             state, ahead = "idle", None
         return {"state": state, "ahead": ahead, "active": active,
-                "waiting": len(waiting)}
+                "waiting": len(waiting), "waited_ms": round(self._waited(key) * 1000)}
 
     def snapshot(self) -> dict:
         by_kind_active = Counter(t.kind for t in self._active)
