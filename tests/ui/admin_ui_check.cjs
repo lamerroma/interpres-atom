@@ -77,8 +77,8 @@ const GOOD = {version: '2', ollama_ok: true, ollama_latency_ms: 5, models: ['gem
   await page.waitForSelector('#gpu-metric:not([hidden])');
   await page.selectOption('#gpu-metric', 'utilization');
   check('gpu_metrics', await text('gpu-title') === 'Завантаження GPU, %' && (await text('gpu-note')).includes('40 %'), await text('gpu-title'));
-  const asked = page.waitForRequest('**/admin/gpu-history?hours=6');
-  await page.selectOption('#gpu-hours', '6');
+  const asked = page.waitForRequest('**/admin/gpu-history?hours=12');
+  await page.selectOption('#gpu-hours', '12');
   check('gpu_period', await asked.then(() => true));
 
   // ── settings ─────────────────────────────────────────────────────────────
@@ -179,9 +179,20 @@ const GOOD = {version: '2', ollama_ok: true, ollama_latency_ms: 5, models: ['gem
   await page.selectOption('#stats-kind', '');
   await page.fill('#stats-search', 'xlsx українська');
   check('stats_filters', filtered.length === 1 && filtered[0].includes('Помилка') && (await rows()).length === 1, [filtered, await rows()]);
+  await page.selectOption('#usage-days', '7');
+  await page.waitForSelector('#days-chart .bar');
+  const address = (await text('ip-table')).replace(/\s+/g, ' ');
+  await page.hover('#days-chart .hit:last-of-type');
+  const lastDay = await page.innerText('#days-chart .tip');
+  const [report] = await Promise.all([page.waitForEvent('download'), page.click('#usage-jobs')]);
+  check('usage', address.includes('192.0.2.1 3 2 1 1 200 2 КБ 0 1 хв 10 с 2 с 2') && lastDay.includes('3 завдання, з помилкою 2')
+    && await page.$$eval('.bars', (c) => c.every((e) => Math.abs(e.firstChild.getBoundingClientRect().width - e.clientWidth) < 1
+      && e.querySelector('.hit:last-of-type').getBoundingClientRect().right <= e.getBoundingClientRect().right))
+    && (await text('usage-total')).includes('2 (66,7 %)') && await page.$$eval('#days-chart .hit', (h) => h.length) === 7
+    && require('fs').readFileSync(await report.path(), 'utf8').trim().split('\n').length === 4, [address, lastDay, await text('usage-total')]);
   await page.click('#stats-clear');
   await page.click('#confirm-yes');
-  check('stats_clear', await said('stats-table', 'Завдань ще не було'));
+  check('stats_clear', await said('stats-table', 'Завдань ще не було') && await said('ip-table', 'завдань не було'));
 
   // ── announcement ─────────────────────────────────────────────────────────
   await open('announcement');

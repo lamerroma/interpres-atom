@@ -77,6 +77,15 @@ td.bad { color: var(--bad); }
 .tip { position: absolute; top: 4px; padding: 4px 10px; border: 1px solid var(--line); border-radius: 6px;
   background: var(--surface); font-size: 13px; pointer-events: none; white-space: nowrap; }
 
+/* one series: bars need no legend */
+.charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr)); gap: 16px 24px; }
+.charts h3 { margin: 0 0 8px; font-size: 14px; }
+.chart.bars { height: 170px; }
+.charts > div { min-width: 0; }
+.chart .bar { fill: var(--accent); stroke: none; }
+.chart .hit { fill: transparent; stroke: none; }
+.chart .hit:hover { fill: var(--line); opacity: .5; }
+
 #ann-preview { margin-top: 4px; padding: 8px 16px; border: 1px solid var(--line); border-radius: 6px; }
 #ann-preview.off { opacity: .55; }
 .confirm { width: min(440px, 92vw); height: fit-content; padding: 20px; }
