@@ -14,6 +14,7 @@ import secrets
 import base64
 import time
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from typing import Annotated, Literal
 from urllib.parse import quote
@@ -513,15 +514,20 @@ SECRET_CONFIG_KEYS = ("auth_pass", "auth_pass_hash")
 _login_throttle = LoginThrottle()
 
 ADMIN_NOT_CONFIGURED_HTML = """<!doctype html><html lang="uk"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>:root{color-scheme:light dark} pre{background:#8883;overflow-x:auto}</style>
 <title>Interpres-Atom — пароль не задано</title>
 <body style="font-family:sans-serif;max-width:640px;margin:40px auto;line-height:1.5">
 <h2>Пароль адміністратора не задано</h2>
 <p>Адмін-панель вимкнена, доки не задано власний пароль. Стандартний пароль більше не приймається.</p>
-<p>На сервері від root виконайте:</p>
-<pre style="background:#f1f5f9;padding:12px">cd /opt/interpres-atom
+<p>Docker Compose, у каталозі <code>deploy/stack</code>:</p>
+<pre style="padding:12px">docker compose run --rm interpres-atom --set-admin-password
+docker compose restart interpres-atom</pre>
+<p>Встановлення без Docker, від root:</p>
+<pre style="padding:12px">cd /opt/interpres-atom
 runuser -u interpres -- .venv/bin/python translate_server.py --set-admin-password
 systemctl restart interpres-atom</pre>
-<p>Або задайте змінну середовища <code>INTERPRES_ADMIN_PASSWORD</code> у systemd-сервісі.</p>
+<p>Або задайте змінну середовища <code>INTERPRES_ADMIN_PASSWORD</code> для сервісу.</p>
 </body></html>"""
 
 
@@ -1957,1070 +1963,6 @@ def translate_xlsx_bytes(content, base_name, lang_from, lang_to, stop_event):
            translated_bytes)
 
 
-ADMIN_HTML = r"""<!DOCTYPE html>
-<html lang="uk">
-<head>
-<meta charset="UTF-8">
-<title>Interpres-Atom — Адмін</title>
-<style>
-  * { box-sizing: border-box; margin: 0; padding: 0; }
-  body { font-family: sans-serif; background: #f5f5f5; padding: 24px; max-width: 1200px; margin: 0 auto; }
-  h1 { font-size: 1.4rem; color: #333; }
-  .card { background: white; border-radius: 8px; padding: 20px; box-shadow: 0 1px 4px rgba(0,0,0,.1); margin-bottom: 16px; }
-  label { display: block; font-size: .85rem; color: #555; margin-bottom: 4px; }
-  input[type=text], input[type=number], select, textarea { width: 100%; border: 1px solid #ddd; border-radius: 6px; padding: 8px 10px; font-size: .95rem; font-family: inherit; }
-  textarea { resize: vertical; min-height: 60px; }
-  select { background: white; cursor: pointer; }
-  .btn-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-  button { background: #2563eb; color: white; border: none; border-radius: 6px; padding: 10px 24px; font-size: 1rem; cursor: pointer; transition: background .2s; }
-  button:hover { background: #1d4ed8; }
-  .btn-save { background: #16a34a; }
-  .btn-save:hover { background: #15803d; }
-  .status { font-size: .8rem; color: #888; }
-  .status.ok { color: #16a34a; }
-  .status.err { color: #dc2626; }
-  details { margin-top: 0; }
-  summary { font-size: 1rem; font-weight: 600; color: #333; cursor: pointer; user-select: none; }
-  summary:hover { color: #2563eb; }
-  .settings-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 12px; }
-  .settings-grid .full { grid-column: 1 / -1; }
-  .back-link { display: inline-block; margin-bottom: 16px; font-size: .9rem; color: #2563eb; text-decoration: none; }
-  .back-link:hover { text-decoration: underline; }
-  .footer { margin-top: 24px; text-align: center; color: #6b7280; font-size: .8rem; }
-  .settings-section { border: 1px solid #e5e7eb; border-radius: 8px; margin-top: 16px; overflow: hidden; }
-  .settings-section-header { background: #f9fafb; padding: 10px 14px; font-size: .85rem; font-weight: 600; color: #374151; text-transform: uppercase; letter-spacing: .04em; border-bottom: 1px solid #e5e7eb; }
-  .settings-section-body { padding: 14px; }
-  .format-tabs { display: flex; gap: 4px; margin-bottom: 14px; }
-  .format-tab { background: #f3f4f6; border: 1px solid #e5e7eb; border-radius: 6px; padding: 6px 18px; font-size: .875rem; color: #374151; cursor: pointer; transition: all .15s; }
-  .format-tab:hover { background: #e5e7eb; }
-  .format-tab.active { background: #2563eb; color: white; border-color: #2563eb; }
-  button:disabled { opacity: .6; cursor: wait; }
-  .page-heading { display:flex; align-items:center; justify-content:space-between; gap:16px; margin-bottom:16px; }
-  .page-subtitle { color:#6b7280; font-size:.85rem; margin-top:4px; }
-  .system-grid { display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); gap:1px; background:#e5e7eb; border:1px solid #e5e7eb; border-radius:7px; overflow:hidden; }
-  .system-metric { min-width:0; background:#fff; padding:12px 14px; }
-  .system-label { color:#6b7280; font-size:.72rem; text-transform:uppercase; }
-  .system-value { color:#111827; font-size:.95rem; font-weight:600; margin-top:5px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-  .system-value.ok { color:#15803d; }
-  .system-value.err { color:#dc2626; }
-  .status-dot { display:inline-block; width:8px; height:8px; border-radius:50%; background:#9ca3af; margin-right:7px; }
-  .status-dot.ok { background:#16a34a; }
-  .status-dot.err { background:#dc2626; }
-  .system-message { min-height:18px; margin-top:9px; color:#6b7280; font-size:.78rem; }
-  .online-clients { display:flex; gap:12px; align-items:baseline; margin-top:10px; color:#374151; font-size:.8rem; }
-  .online-clients-label { flex:0 0 auto; color:#6b7280; font-weight:600; }
-  #system-user-ips { min-width:0; overflow-wrap:anywhere; font-family:monospace; }
-  .gpu-chart-heading { display:flex; justify-content:space-between; align-items:end; gap:12px; margin-bottom:12px; }
-  .gpu-chart-title { font-size:1rem; font-weight:600; color:#333; }
-  .gpu-chart-controls { display:flex; gap:8px; align-items:end; }
-  .gpu-chart-controls label { margin:0; min-width:110px; }
-  .gpu-chart-wrap { position:relative; width:100%; height:260px; }
-  #gpu-history-chart { display:block; width:100%; height:260px; }
-  .gpu-metric-switch { display:flex; gap:2px; width:max-content; max-width:100%; margin-bottom:12px; padding:2px; overflow-x:auto; background:#f3f4f6; border:1px solid #e5e7eb; border-radius:6px; }
-  .gpu-metric-button { flex:0 0 auto; padding:6px 12px; border-radius:4px; background:transparent; color:#4b5563; font-size:.8rem; }
-  .gpu-metric-button:hover { background:#e5e7eb; }
-  .gpu-metric-button.active { background:#2563eb; color:#fff; }
-  .gpu-chart-footer { display:flex; justify-content:space-between; gap:12px; margin-top:10px; color:#6b7280; font-size:.78rem; }
-  .stats-toolbar { display:grid; grid-template-columns:150px 150px minmax(180px, 1fr) auto; gap:8px; align-items:end; margin-bottom:10px; }
-  .stats-toolbar label { margin:0; }
-  .stats-count { color:#6b7280; font-size:.8rem; padding-bottom:9px; white-space:nowrap; }
-  .dirty-badge { display:none; margin-left:8px; padding:2px 7px; border-radius:999px; background:#fef3c7; color:#92400e; font-size:.7rem; font-weight:500; }
-  .dirty-badge.visible { display:inline-block; }
-  @media (max-width: 700px) {
-    body { padding: 14px; }
-    .card { padding: 14px; }
-    .settings-grid { grid-template-columns: 1fr; }
-    .settings-grid .full { grid-column: auto; }
-    .format-tabs { overflow-x: auto; padding-bottom: 4px; }
-    .format-tab { flex: 0 0 auto; padding: 6px 14px; }
-    #stats-summary { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
-    .page-heading { align-items:flex-start; }
-    .system-grid { grid-template-columns:repeat(2, minmax(0, 1fr)); }
-    .online-clients { display:block; }
-    #system-user-ips { margin-top:4px; }
-    .gpu-chart-heading { align-items:flex-start; flex-direction:column; }
-    .gpu-chart-controls { display:block; }
-    .gpu-chart-controls label + label { margin-top:6px; }
-    .gpu-chart-wrap, #gpu-history-chart { height:220px; }
-    .gpu-chart-footer { display:block; }
-    #gpu-chart-latest { display:block; margin-top:4px; }
-    .stats-toolbar { grid-template-columns:1fr 1fr; }
-    .stats-toolbar .stats-search { grid-column:1 / -1; }
-  }
-</style>
-</head>
-<body>
-<a class="back-link" href="/">&#8592; На головну</a>
-<div class="page-heading">
-  <div>
-    <h1>Interpres-Atom — Адміністрування</h1>
-    <div class="page-subtitle">Стан сервісу, статистика та налаштування перекладу</div>
-  </div>
-  <div style="display:flex; gap:8px;">
-    <button id="btn-refresh-status" onclick="refreshSystemStatus(true)">&#8635; Перевірити з'єднання</button>
-    <button id="btn-logout" onclick="adminLogout()" style="background:#fff; color:#374151; border:1px solid #d1d5db;">Вийти</button>
-  </div>
-</div>
-
-<!-- System status -->
-<div class="card">
-  <div class="system-grid">
-    <div class="system-metric">
-      <div class="system-label">Ollama</div>
-      <div id="system-ollama" class="system-value"><span class="status-dot"></span>Перевіряю...</div>
-    </div>
-    <div class="system-metric">
-      <div class="system-label">Модель</div>
-      <div id="system-model" class="system-value">—</div>
-    </div>
-    <div class="system-metric">
-      <div class="system-label">Завдання</div>
-      <div id="system-jobs" class="system-value">—</div>
-    </div>
-    <div class="system-metric">
-      <div class="system-label">Користувачі онлайн</div>
-      <div id="system-users" class="system-value">—</div>
-    </div>
-    <div class="system-metric">
-      <div class="system-label">GPU</div>
-      <div id="system-gpu" class="system-value">Перевіряю...</div>
-    </div>
-    <div class="system-metric">
-      <div class="system-label">Версія</div>
-      <div id="system-version" class="system-value">v__APP_VERSION__</div>
-    </div>
-  </div>
-  <div class="online-clients">
-    <span class="online-clients-label">Активні IP-адреси</span>
-    <span id="system-user-ips">—</span>
-  </div>
-  <div id="system-message" class="system-message" role="status" aria-live="polite"></div>
-</div>
-
-<!-- Announcement -->
-<div class="card" id="announce-card">
-  <div style="display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap;">
-    <div class="gpu-chart-title">Оголошення для користувачів</div>
-    <label style="display:flex; align-items:center; gap:8px; margin:0; cursor:pointer;">
-      <input type="checkbox" id="ann_enabled" onchange="annPreview()"> Показувати на головній сторінці
-    </label>
-  </div>
-  <div style="margin-top:12px;">
-    <label for="ann_text">Текст (лише звичайний текст; посилання http(s) стануть клікабельними)</label>
-    <textarea id="ann_text" maxlength="500" rows="2" style="width:100%;" oninput="annPreview()"
-      placeholder="Напр.: 18.12 з 13:00 до 14:00 сервіс перекладу буде недоступний через оновлення."></textarea>
-    <div id="ann_counter" style="text-align:right; font-size:.75rem; color:#6b7280;">0 / 500</div>
-  </div>
-  <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(180px, 1fr)); gap:12px; margin-top:8px;">
-    <div>
-      <label for="ann_level">Важливість</label>
-      <select id="ann_level" onchange="annPreview()">
-        <option value="info">Інформація (синій)</option>
-        <option value="warning">Попередження (жовтий)</option>
-        <option value="critical">Критично (червоний, не закривається)</option>
-      </select>
-    </div>
-    <div>
-      <label for="ann_starts">Показувати з (необов'язково)</label>
-      <input type="datetime-local" id="ann_starts">
-    </div>
-    <div>
-      <label for="ann_ends">Показувати до (необов'язково)</label>
-      <input type="datetime-local" id="ann_ends">
-    </div>
-    <div style="display:flex; align-items:end;">
-      <label style="display:flex; align-items:center; gap:8px; margin:0; cursor:pointer;">
-        <input type="checkbox" id="ann_dismissible" checked> Користувач може закрити
-      </label>
-    </div>
-  </div>
-  <div style="margin-top:12px; font-size:.75rem; color:#6b7280;">Попередній перегляд</div>
-  <div id="ann_preview" style="margin-top:4px; padding:10px 14px; border-radius:10px; border:1px solid #e5e7eb; color:#6b7280; overflow-wrap:anywhere;">—</div>
-  <div class="btn-row" style="margin-top:12px;">
-    <button id="btn-save-ann" onclick="saveAnnouncement()">Зберегти оголошення</button>
-    <span class="status" id="ann-status" role="status" aria-live="polite"></span>
-  </div>
-  <div id="ann_meta" style="margin-top:6px; font-size:.75rem; color:#6b7280;"></div>
-</div>
-
-<!-- GPU history -->
-<div class="card">
-  <div class="gpu-chart-heading">
-    <div class="gpu-chart-title">Історія навантаження GPU</div>
-    <div class="gpu-chart-controls">
-      <label>Відеокарта
-        <select id="gpu-history-device" onchange="drawGpuHistory()"></select>
-      </label>
-      <label>Період
-        <select id="gpu-history-range" onchange="loadGpuHistory()">
-          <option value="1">1 година</option>
-          <option value="3" selected>3 години</option>
-          <option value="6">6 годин</option>
-        </select>
-      </label>
-    </div>
-  </div>
-  <div class="gpu-metric-switch" role="tablist" aria-label="Показник GPU">
-    <button class="gpu-metric-button active" data-metric="utilization" onclick="setGpuHistoryMetric('utilization', this)" aria-selected="true">GPU</button>
-    <button class="gpu-metric-button" data-metric="memory" onclick="setGpuHistoryMetric('memory', this)" aria-selected="false">VRAM</button>
-    <button class="gpu-metric-button" data-metric="temperature" onclick="setGpuHistoryMetric('temperature', this)" aria-selected="false">Температура</button>
-    <button class="gpu-metric-button" data-metric="power" onclick="setGpuHistoryMetric('power', this)" aria-selected="false">Потужність</button>
-  </div>
-  <div class="gpu-chart-wrap">
-    <canvas id="gpu-history-chart" aria-label="Графік навантаження GPU"></canvas>
-  </div>
-  <div class="gpu-chart-footer">
-    <span id="gpu-chart-axis-label">Завантаження GPU, %</span>
-    <span id="gpu-chart-latest">Очікую дані...</span>
-  </div>
-</div>
-
-<!-- Stats -->
-<div class="card">
-  <details id="stats-details" open>
-    <summary>&#128202; Статистика</summary>
-    <div style="margin-top:16px;">
-      <div id="stats-summary" style="display:grid; grid-template-columns: repeat(7, 1fr); gap:10px; margin-bottom:14px;"></div>
-      <div class="stats-toolbar">
-        <label>Тип
-          <select id="stats-filter-kind" onchange="renderStatsRows()">
-            <option value="">Усі</option>
-            <option value="text">Текст</option>
-            <option value="file">Файл</option>
-            <option value="polyglot">Polyglot</option>
-          </select>
-        </label>
-        <label>Статус
-          <select id="stats-filter-status" onchange="renderStatsRows()">
-            <option value="">Усі</option>
-            <option value="success">Успішно</option>
-            <option value="error">Помилки</option>
-            <option value="stopped">Зупинено</option>
-          </select>
-        </label>
-        <label class="stats-search">Пошук
-          <input type="text" id="stats-filter-search" placeholder="Файл, IP або мова" oninput="renderStatsRows()">
-        </label>
-        <span id="stats-filter-count" class="stats-count"></span>
-      </div>
-      <div style="overflow:auto; max-height:420px; border:1px solid #e2e8f0; border-radius:6px;">
-        <table style="width:100%; border-collapse:collapse; font-size:.82rem;">
-          <thead>
-            <tr style="background:#f1f5f9; text-align:left;">
-              <th style="padding:6px 8px; border-bottom:1px solid #e2e8f0; position:sticky; top:0; background:#f1f5f9; z-index:1;">Час</th>
-              <th style="padding:6px 8px; border-bottom:1px solid #e2e8f0; position:sticky; top:0; background:#f1f5f9; z-index:1;">IP</th>
-              <th style="padding:6px 8px; border-bottom:1px solid #e2e8f0; position:sticky; top:0; background:#f1f5f9; z-index:1;">Тип</th>
-              <th style="padding:6px 8px; border-bottom:1px solid #e2e8f0; position:sticky; top:0; background:#f1f5f9; z-index:1;">Формат</th>
-              <th style="padding:6px 8px; border-bottom:1px solid #e2e8f0; position:sticky; top:0; background:#f1f5f9; z-index:1;">Мови</th>
-              <th style="padding:6px 8px; border-bottom:1px solid #e2e8f0; position:sticky; top:0; background:#f1f5f9; z-index:1;">Симв.</th>
-              <th style="padding:6px 8px; border-bottom:1px solid #e2e8f0; position:sticky; top:0; background:#f1f5f9; z-index:1;">Стор.</th>
-              <th style="padding:6px 8px; border-bottom:1px solid #e2e8f0; position:sticky; top:0; background:#f1f5f9; z-index:1;">Час, с</th>
-              <th style="padding:6px 8px; border-bottom:1px solid #e2e8f0; position:sticky; top:0; background:#f1f5f9; z-index:1;">Статус</th>
-              <th style="padding:6px 8px; border-bottom:1px solid #e2e8f0; position:sticky; top:0; background:#f1f5f9; z-index:1;">Помилка</th>
-            </tr>
-          </thead>
-          <tbody id="stats-tbody"></tbody>
-        </table>
-      </div>
-      <div class="btn-row" style="margin-top:10px;">
-        <button onclick="loadStats()" style="background:#6b7280;">&#8635; Оновити</button>
-        <button onclick="clearStats()" style="background:#dc2626;">&#128465; Очистити статистику</button>
-      </div>
-    </div>
-  </details>
-</div>
-
-<!-- Glossary -->
-<div class="card">
-  <details id="glossary-details">
-    <summary>&#128218; Глосарій термінів <span id="glossary-summary" style="font-weight:normal; color:#64748b;"></span></summary>
-    <p style="font-size:.9em; color:#475569;">Терміни з глосарію, знайдені в тексті, передаються моделі разом із запитом.
-      Вбудовані словники: атомна енергетика, будівництво, проєктування. Власні терміни мають пріоритет над вбудованими.
-      Формат CSV: <code>en,uk,domain,note</code> (або TBX).</p>
-    <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
-      <input type="file" id="glossary-file" accept=".csv,.tsv,.txt,.tbx,.xml">
-      <select id="glossary-mode">
-        <option value="merge">Додати до власних</option>
-        <option value="replace">Замінити власні</option>
-      </select>
-      <button type="button" onclick="uploadGlossary()">Завантажити</button>
-      <a href="/admin/glossary/export">Експорт власних (CSV)</a>
-      <button type="button" onclick="clearGlossary()">Видалити власні</button>
-      <span id="glossary-status" class="status"></span>
-    </div>
-    <div style="max-height:260px; overflow:auto; margin-top:8px;">
-      <table style="width:100%; border-collapse:collapse; font-size:.85em;">
-        <thead><tr><th style="text-align:left">EN</th><th style="text-align:left">UK</th><th style="text-align:left">Галузь</th><th style="text-align:left">Примітка</th></tr></thead>
-        <tbody id="glossary-tbody"></tbody>
-      </table>
-    </div>
-  </details>
-</div>
-
-<!-- Settings -->
-<div class="card">
-  <details id="settings-details">
-    <summary>&#9881; Налаштування <span id="settings-dirty-badge" class="dirty-badge">Незбережені зміни</span></summary>
-
-    <!-- 1. Підключення -->
-    <div class="settings-section">
-      <div class="settings-section-header">&#128268; Підключення до моделі</div>
-      <div class="settings-section-body">
-        <div class="settings-grid">
-          <div class="full">
-            <label>Ollama URL</label>
-            <input type="text" id="cfg_base_url" placeholder="http://127.0.0.1:11434/v1" required>
-          </div>
-          <div class="full">
-            <label>Модель для документів</label>
-            <input type="text" id="cfg_model" placeholder="назва моделі" required>
-          </div>
-          <div class="full">
-            <label>Модель за замовчуванням для тексту (Polyglot)</label>
-            <input type="text" id="cfg_polyglot_model" placeholder="назва моделі" required>
-          </div>
-          <div>
-            <label>Макс. токенів</label>
-            <input type="number" id="cfg_max_tokens" min="128" max="32000" step="128" required>
-          </div>
-          <div>
-            <label>Таймаут LLM (секунди)</label>
-            <input type="number" id="cfg_llm_timeout" min="10" max="600" required>
-          </div>
-        </div>
-      </div>
-    </div>
-
-    <!-- 2. Якість перекладу -->
-    <div class="settings-section">
-      <div class="settings-section-header">&#127919; Якість перекладу</div>
-      <div class="settings-section-body">
-        <div class="settings-grid">
-          <div>
-            <label>Temperature (0 — точно, 2 — творчо)</label>
-            <input type="number" id="cfg_temperature" min="0" max="2" step="0.05" required>
-          </div>
-          <div>
-            <label>Повторів при помилці (retry)</label>
-            <input type="number" id="cfg_retry" min="1" max="6" step="1" required>
-          </div>
-          <div class="full">
-            <label>Кастомна інструкція перекладу (необов'язково)</label>
-            <textarea id="cfg_custom_prompt" placeholder="Наприклад: Зберігай технічні терміни без перекладу."></textarea>
-          </div>
-        </div>
-      </div>
-    </div>
-
-    <!-- 3. Налаштування формату -->
-    <div class="settings-section">
-      <div class="settings-section-header">&#128196; Налаштування формату</div>
-      <div class="settings-section-body">
-        <div class="format-tabs">
-          <button class="format-tab active" onclick="switchFormatTab('docx', this)">DOCX</button>
-          <button class="format-tab" onclick="switchFormatTab('pptx', this)">PPTX</button>
-          <button class="format-tab" onclick="switchFormatTab('xlsx', this)">XLSX</button>
-          <button class="format-tab" onclick="switchFormatTab('pdf', this)">PDF</button>
-          <button class="format-tab" onclick="switchFormatTab('txt', this)">TXT</button>
-        </div>
-        <!-- DOCX -->
-        <div id="format-tab-docx" class="settings-grid">
-          <div>
-            <label>Режим вставки перекладу</label>
-            <select id="cfg_insert_mode" onchange="toggleSeparator()">
-              <option value="replace">replace — замінити оригінал</option>
-              <option value="append">append — після оригіналу</option>
-              <option value="prepend">prepend — перед оригіналом</option>
-            </select>
-          </div>
-          <div id="cfg_separator_row">
-            <label>Роздільник (append/prepend)</label>
-            <input type="text" id="cfg_separator" placeholder="(новий рядок)">
-          </div>
-          <div class="full">
-            <label>Розмір чанка (символів на запит до моделі)</label>
-            <input type="number" id="cfg_chunk_size" min="500" max="20000" step="100" required>
-          </div>
-          <div class="full">
-            <label>Макс. символів файлу (DOCX / PPTX / XLSX / TXT)</label>
-            <input type="number" id="cfg_max_chars" min="1000" max="1000000" step="1000" required>
-          </div>
-          <div class="full">
-            <label>Макс. фізичний розмір файлу (MB, усі формати)</label>
-            <input type="number" id="cfg_max_upload_mb" min="1" max="500" step="1" required>
-          </div>
-        </div>
-        <!-- PPTX -->
-        <div id="format-tab-pptx" class="settings-grid" style="display:none">
-          <div class="full" style="color:#6b7280;font-size:.875rem;padding:4px 0;">
-            PPTX використовує ті самі налаштування що й DOCX: режим вставки, роздільник, розмір чанка та ліміт символів.
-          </div>
-        </div>
-        <!-- XLSX -->
-        <div id="format-tab-xlsx" class="settings-grid" style="display:none">
-          <div class="full" style="color:#6b7280;font-size:.875rem;padding:4px 0;">
-            XLSX використовує ті самі налаштування що й DOCX: режим вставки, роздільник, розмір чанка та ліміт символів.
-          </div>
-        </div>
-        <!-- PDF -->
-        <div id="format-tab-pdf" class="settings-grid" style="display:none">
-          <div>
-            <label>Макс. сторінок PDF</label>
-            <input type="number" id="cfg_max_pdf_pages" min="1" max="500" step="1" required>
-          </div>
-        </div>
-        <!-- TXT -->
-        <div id="format-tab-txt" class="settings-grid" style="display:none">
-          <div class="full" style="color:#6b7280;font-size:.875rem;padding:4px 0;">
-            TXT використовує ліміт символів та розмір чанка з вкладки DOCX.
-          </div>
-        </div>
-      </div>
-    </div>
-
-    <div class="btn-row" style="margin-top:16px;">
-      <button id="btn-save-settings" class="btn-save" onclick="saveSettings()">Зберегти</button>
-      <button id="btn-reset-settings" onclick="resetSettings()" style="background:#6b7280;">Скинути до стандартних</button>
-      <span class="status" id="cfg-status" role="status" aria-live="polite"></span>
-    </div>
-  </details>
-</div>
-
-<div class="footer">Interpres-Atom v__APP_VERSION__</div>
-
-<script>
-let cfgStatusTimer = null;
-let settingsDirty = false;
-let statsRows = [];
-let gpuHistoryPoints = [];
-let gpuHistoryMetric = 'utilization';
-
-const GPU_HISTORY_METRICS = {
-  utilization: {
-    label: 'Завантаження GPU', unit: '%', color: '#2563eb', max: 100,
-    value: point => point.utilization_percent,
-  },
-  memory: {
-    label: 'Використання VRAM', unit: '%', color: '#16a34a', max: 100,
-    value: point => point.memory_total_mib
-      ? point.memory_used_mib / point.memory_total_mib * 100 : NaN,
-  },
-  temperature: {
-    label: 'Температура', unit: '°C', color: '#dc2626', max: 100,
-    value: point => point.temperature_c,
-  },
-  power: {
-    label: 'Потужність', unit: 'W', color: '#9333ea', max: null,
-    value: point => point.power_w,
-  },
-};
-
-function setGpuHistoryMetric(metric, button) {
-  if (!GPU_HISTORY_METRICS[metric]) return;
-  gpuHistoryMetric = metric;
-  document.querySelectorAll('.gpu-metric-button').forEach(item => {
-    const active = item === button;
-    item.classList.toggle('active', active);
-    item.setAttribute('aria-selected', String(active));
-  });
-  drawGpuHistory();
-}
-
-function escapeHtml(value) {
-  const chars = {'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'};
-  return String(value ?? '').replace(/[&<>"']/g, ch => chars[ch]);
-}
-
-async function loadGpuHistory() {
-  const hours = document.getElementById('gpu-history-range').value;
-  try {
-    const data = await fetchJson(`/admin/gpu-history?hours=${hours}`);
-    gpuHistoryPoints = Array.isArray(data.points) ? data.points : [];
-    const device = document.getElementById('gpu-history-device');
-    const selected = device.value;
-    const devices = new Map();
-    gpuHistoryPoints.forEach(point => devices.set(String(point.gpu_index), point.name));
-    device.replaceChildren();
-    if (!devices.size) {
-      const option = document.createElement('option');
-      option.value = '';
-      option.textContent = 'Немає даних';
-      device.appendChild(option);
-    } else {
-      devices.forEach((name, index) => {
-        const option = document.createElement('option');
-        option.value = index;
-        option.textContent = `GPU ${index}: ${name}`;
-        device.appendChild(option);
-      });
-      if (devices.has(selected)) device.value = selected;
-    }
-    drawGpuHistory();
-  } catch (error) {
-    gpuHistoryPoints = [];
-    document.getElementById('gpu-chart-latest').textContent = 'Не вдалося завантажити історію';
-    drawGpuHistory();
-  }
-}
-
-function drawGpuHistory() {
-  const canvas = document.getElementById('gpu-history-chart');
-  const width = Math.max(1, canvas.clientWidth);
-  const height = canvas.clientHeight;
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  canvas.width = Math.round(width * dpr);
-  canvas.height = Math.round(height * dpr);
-  const ctx = canvas.getContext('2d');
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.clearRect(0, 0, width, height);
-
-  const selectedGpu = document.getElementById('gpu-history-device').value;
-  const points = gpuHistoryPoints.filter(point => String(point.gpu_index) === selectedGpu);
-  const latestLabel = document.getElementById('gpu-chart-latest');
-  const metric = GPU_HISTORY_METRICS[gpuHistoryMetric];
-  document.getElementById('gpu-chart-axis-label').textContent = `${metric.label}, ${metric.unit}`;
-  canvas.setAttribute('aria-label', `${metric.label} за вибраний період`);
-  if (!points.length) {
-    ctx.fillStyle = '#6b7280';
-    ctx.font = '13px sans-serif';
-    ctx.textAlign = 'center';
-    ctx.fillText('Дані з’являться після першого збору показників', width / 2, height / 2);
-    latestLabel.textContent = 'Очікую дані...';
-    return;
-  }
-
-  const padding = {left:42, right:14, top:12, bottom:28};
-  const plotWidth = width - padding.left - padding.right;
-  const plotHeight = height - padding.top - padding.bottom;
-  const hours = Number(document.getElementById('gpu-history-range').value);
-  const timeEnd = Date.now() / 1000;
-  const timeStart = timeEnd - hours * 3600;
-  const values = points.map(metric.value).filter(Number.isFinite);
-  const yMax = metric.max || Math.max(
-    50,
-    Math.ceil(Math.max(...values, 1) * 1.2 / 50) * 50,
-  );
-  const x = timestamp => padding.left + ((timestamp - timeStart) / (timeEnd - timeStart)) * plotWidth;
-  const y = value => padding.top + plotHeight - (Math.max(0, Math.min(yMax, value)) / yMax) * plotHeight;
-
-  ctx.font = '11px sans-serif';
-  ctx.lineWidth = 1;
-  for (let step = 0; step <= 4; step += 1) {
-    const value = yMax * step / 4;
-    const lineY = y(value);
-    ctx.strokeStyle = '#e5e7eb';
-    ctx.beginPath();
-    ctx.moveTo(padding.left, lineY);
-    ctx.lineTo(width - padding.right, lineY);
-    ctx.stroke();
-    ctx.fillStyle = '#6b7280';
-    ctx.textAlign = 'right';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(String(Math.round(value)), padding.left - 7, lineY);
-  }
-  for (let step = 0; step <= 4; step += 1) {
-    const timestamp = timeStart + (timeEnd - timeStart) * step / 4;
-    const lineX = x(timestamp);
-    ctx.fillStyle = '#6b7280';
-    ctx.textAlign = step === 0 ? 'left' : (step === 4 ? 'right' : 'center');
-    ctx.textBaseline = 'top';
-    ctx.fillText(
-      new Date(timestamp * 1000).toLocaleTimeString('uk-UA', {hour:'2-digit', minute:'2-digit'}),
-      lineX,
-      height - padding.bottom + 8,
-    );
-  }
-
-  function drawLine() {
-    ctx.strokeStyle = metric.color;
-    ctx.lineWidth = 2;
-    ctx.lineJoin = 'round';
-    ctx.beginPath();
-    let drawing = false;
-    points.forEach(point => {
-      const value = metric.value(point);
-      if (!Number.isFinite(value)) {
-        drawing = false;
-        return;
-      }
-      const pointX = x(point.timestamp);
-      const pointY = y(value);
-      if (drawing) ctx.lineTo(pointX, pointY);
-      else ctx.moveTo(pointX, pointY);
-      drawing = true;
-    });
-    ctx.stroke();
-  }
-
-  drawLine();
-
-  const latest = points[points.length - 1];
-  const latestValue = metric.value(latest);
-  latestLabel.textContent = Number.isFinite(latestValue)
-    ? `Останнє значення: ${latestValue.toFixed(gpuHistoryMetric === 'power' ? 1 : 0)} ${metric.unit}`
-    : 'Останнє значення: n/a';
-}
-
-function apiErrorMessage(data, status) {
-  if (Array.isArray(data?.detail)) {
-    return data.detail.map(item => {
-      const field = Array.isArray(item.loc) ? item.loc[item.loc.length - 1] : 'поле';
-      return `${field}: ${item.msg}`;
-    }).join('; ');
-  }
-  return data?.error || data?.detail || `HTTP ${status}`;
-}
-
-async function loadGlossary() {
-  try {
-    const d = await fetchJson('/admin/glossary');
-    document.getElementById('glossary-summary').textContent =
-      `— ${d.active_terms} активних (вбудованих ${d.builtin_terms}, власних ${d.custom_terms})` +
-      (d.enabled ? '' : ' · вимкнено');
-    document.getElementById('glossary-tbody').innerHTML = d.custom.map(e =>
-      `<tr><td>${escapeHtml(e.en)}</td><td>${escapeHtml(e.uk)}</td><td>${escapeHtml(e.domain)}</td><td>${escapeHtml(e.note)}</td></tr>`
-    ).join('') || '<tr><td colspan="4" style="color:#94a3b8">Власних термінів немає</td></tr>';
-  } catch (e) {
-    document.getElementById('glossary-status').textContent = e.message;
-  }
-}
-
-async function uploadGlossary() {
-  const input = document.getElementById('glossary-file');
-  const status = document.getElementById('glossary-status');
-  if (!input.files.length) { status.textContent = 'Оберіть файл'; return; }
-  const form = new FormData();
-  form.append('file', input.files[0]);
-  form.append('mode', document.getElementById('glossary-mode').value);
-  try {
-    const d = await fetchJson('/admin/glossary', {method: 'POST', body: form});
-    status.textContent = `Збережено: ${d.custom_terms} власних термінів`;
-    input.value = '';
-    loadGlossary();
-  } catch (e) { status.textContent = 'Помилка: ' + e.message; }
-}
-
-async function clearGlossary() {
-  const status = document.getElementById('glossary-status');
-  if (!confirm('Видалити всі власні терміни глосарію?')) return;
-  try {
-    await fetchJson('/admin/glossary/clear', {method: 'POST'});
-    status.textContent = 'Власні терміни видалено';
-    loadGlossary();
-  } catch (e) { status.textContent = 'Помилка: ' + e.message; }
-}
-
-document.addEventListener('DOMContentLoaded', loadGlossary);
-
-async function fetchJson(url, options) {
-  const response = await fetch(url, options);
-  const text = await response.text();
-  let data = {};
-  if (text) {
-    try { data = JSON.parse(text); }
-    catch { throw new Error(`Некоректна відповідь сервера (HTTP ${response.status})`); }
-  }
-  if (!response.ok) throw new Error(apiErrorMessage(data, response.status));
-  return data;
-}
-
-function setConfigStatus(text, type = '', clearAfter = 0) {
-  const status = document.getElementById('cfg-status');
-  clearTimeout(cfgStatusTimer);
-  status.textContent = text;
-  status.className = 'status' + (type ? ' ' + type : '');
-  if (clearAfter) {
-    cfgStatusTimer = setTimeout(() => {
-      status.textContent = '';
-      status.className = 'status';
-    }, clearAfter);
-  }
-}
-
-function setSettingsDirty(dirty) {
-  settingsDirty = dirty;
-  document.getElementById('settings-dirty-badge').classList.toggle('visible', dirty);
-}
-
-function collectCfg() {
-  return {
-    base_url:      document.getElementById('cfg_base_url').value.trim(),
-    model:         document.getElementById('cfg_model').value.trim(),
-    polyglot_model: document.getElementById('cfg_polyglot_model').value.trim(),
-    max_tokens:    parseInt(document.getElementById('cfg_max_tokens').value),
-    llm_timeout:   parseInt(document.getElementById('cfg_llm_timeout').value),
-    chunk_size:    parseInt(document.getElementById('cfg_chunk_size').value),
-    max_pdf_pages: parseInt(document.getElementById('cfg_max_pdf_pages').value),
-    max_chars:     parseInt(document.getElementById('cfg_max_chars').value),
-    max_upload_mb: parseInt(document.getElementById('cfg_max_upload_mb').value),
-    temperature:   parseFloat(document.getElementById('cfg_temperature').value),
-    retry:         parseInt(document.getElementById('cfg_retry').value),
-    insert_mode:   document.getElementById('cfg_insert_mode').value,
-    separator:     document.getElementById('cfg_separator').value,
-    custom_prompt: document.getElementById('cfg_custom_prompt').value,
-  };
-}
-
-async function adminLogout() {
-  // Basic auth has no real logout: replace the browser's cached credentials
-  // with invalid ones, then leave the admin area.
-  try {
-    await fetch('/admin/logout', {
-      headers: { Authorization: 'Basic ' + btoa('logout:logout') },
-      cache: 'no-store',
-    });
-  } catch (_) {}
-  window.location.href = '/';
-}
-
-const ANN_STYLES = {
-  info: ['#eff6ff', '#bfdbfe', '#1e3a8a', 'ℹ'],
-  warning: ['#fffbeb', '#fde68a', '#92400e', '⚠'],
-  critical: ['#fef2f2', '#fecaca', '#991b1b', '⛔'],
-};
-
-function annPreview() {
-  const text = document.getElementById('ann_text').value;
-  const level = document.getElementById('ann_level').value;
-  const enabled = document.getElementById('ann_enabled').checked;
-  const dismiss = document.getElementById('ann_dismissible');
-  dismiss.disabled = level === 'critical';
-  if (level === 'critical') dismiss.checked = false;
-  document.getElementById('ann_counter').textContent = `${text.length} / 500`;
-  const box = document.getElementById('ann_preview');
-  const [bg, border, color, icon] = ANN_STYLES[level] || ANN_STYLES.info;
-  if (!text.trim()) {
-    box.style.cssText += ';background:#fff;border-color:#e5e7eb;color:#6b7280;';
-    box.textContent = '—';
-    return;
-  }
-  box.style.background = bg; box.style.borderColor = border; box.style.color = color;
-  box.style.opacity = enabled ? '1' : '.55';
-  box.textContent = `${icon}  ${text.split(/\s+/).join(' ')}` + (enabled ? '' : '   (вимкнено)');
-}
-
-function annSetStatus(text, color) {
-  const el = document.getElementById('ann-status');
-  el.textContent = text; el.style.color = color || '';
-}
-
-function annToInput(iso) {
-  // UTC ISO from the server -> value for <input type="datetime-local">.
-  if (!iso) return '';
-  const d = new Date(iso);
-  if (isNaN(d)) return '';
-  const pad = n => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
-}
-
-function annFromInput(value) {
-  // Local time typed by the admin -> UTC ISO, independent of server time zone.
-  if (!value) return null;
-  const d = new Date(value);
-  return isNaN(d) ? null : d.toISOString();
-}
-
-function annMeta(a, pub) {
-  const parts = [];
-  if (a.updated_at) parts.push(`Збережено: ${new Date(a.updated_at).toLocaleString('uk-UA')}`);
-  if (a.enabled && pub) parts.push(pub.active ? 'Зараз показується користувачам' : 'Зараз не показується (поза вказаним часом)');
-  document.getElementById('ann_meta').textContent = parts.join(' · ');
-}
-
-async function loadAnnouncementAdmin() {
-  try {
-    const [a, pub] = await Promise.all([
-      fetchJson('/admin/announcement'), fetchJson('/announcement'),
-    ]);
-    document.getElementById('ann_enabled').checked = !!a.enabled;
-    document.getElementById('ann_text').value = a.text || '';
-    document.getElementById('ann_level').value = a.level || 'info';
-    document.getElementById('ann_dismissible').checked = a.dismissible !== false;
-    document.getElementById('ann_starts').value = annToInput(a.starts_at);
-    document.getElementById('ann_ends').value = annToInput(a.ends_at);
-    annPreview();
-    annMeta(a, pub);
-  } catch (e) {
-    annSetStatus('Не вдалося завантажити: ' + e.message, '#dc2626');
-  }
-}
-
-async function saveAnnouncement() {
-  const btn = document.getElementById('btn-save-ann');
-  btn.disabled = true;
-  annSetStatus('Зберігаю...');
-  try {
-    const body = {
-      enabled: document.getElementById('ann_enabled').checked,
-      text: document.getElementById('ann_text').value,
-      level: document.getElementById('ann_level').value,
-      dismissible: document.getElementById('ann_dismissible').checked,
-      starts_at: annFromInput(document.getElementById('ann_starts').value),
-      ends_at: annFromInput(document.getElementById('ann_ends').value),
-    };
-    const res = await fetchJson('/admin/announcement', {
-      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body),
-    });
-    annSetStatus('Збережено', '#15803d');
-    annMeta(res.announcement, res.public);
-  } catch (e) {
-    annSetStatus('Помилка: ' + e.message, '#dc2626');
-  } finally {
-    btn.disabled = false;
-  }
-}
-
-async function refreshSystemStatus(manual = false) {
-  const button = document.getElementById('btn-refresh-status');
-  const message = document.getElementById('system-message');
-  if (manual) button.disabled = true;
-  message.textContent = manual ? 'Перевіряю підключення...' : '';
-  try {
-    const data = await fetchJson('/admin/status');
-    const ollama = document.getElementById('system-ollama');
-    ollama.className = 'system-value ' + (data.ollama_ok ? 'ok' : 'err');
-    ollama.innerHTML = `<span class="status-dot ${data.ollama_ok ? 'ok' : 'err'}"></span>${data.ollama_ok ? 'Доступна' : 'Недоступна'}`;
-
-    const model = document.getElementById('system-model');
-    model.textContent = data.model || 'Не вибрана';
-    model.title = data.model || '';
-    model.className = 'system-value ' + (data.model_available ? 'ok' : 'err');
-    document.getElementById('system-jobs').textContent = `${data.active_jobs} активних · ${data.queued_jobs} у черзі`;
-    document.getElementById('system-users').textContent = data.online_users;
-    const clients = Array.isArray(data.online_clients) ? data.online_clients : [];
-    document.getElementById('system-user-ips').textContent = clients.length
-      ? clients.map(client => `${client.ip} (${client.sessions})`).join(' · ')
-      : 'Немає активних підключень';
-    const gpuElement = document.getElementById('system-gpu');
-    const gpus = data.gpu && Array.isArray(data.gpu.gpus) ? data.gpu.gpus : [];
-    if (data.gpu && data.gpu.available && data.gpu.source === 'ollama' && gpus.length) {
-      const used = gpus[0].memory_used_mib == null ? 0 : gpus[0].memory_used_mib / 1024;
-      const total = gpus[0].memory_total_mib ? ` / ${(gpus[0].memory_total_mib / 1024).toFixed(1)}` : '';
-      const models = Array.isArray(data.gpu.models) ? data.gpu.models : [];
-      gpuElement.textContent = models.length
-        ? `VRAM ${used.toFixed(1)}${total} GB · ${models.map(m => m.name).join(', ')}`
-        : 'Модель не завантажена у VRAM';
-      gpuElement.title = 'Дані з Ollama /api/ps: GPU на сервері Ollama. '
-        + 'Завантаження, температура й потужність недоступні без nvidia-smi на цьому хості.';
-      gpuElement.className = 'system-value ok';
-    } else if (data.gpu && data.gpu.available && gpus.length) {
-      gpuElement.textContent = gpus.map(gpu => {
-        const load = gpu.utilization_percent == null ? 'n/a' : `${gpu.utilization_percent}%`;
-        const used = gpu.memory_used_mib == null ? '?' : (gpu.memory_used_mib / 1024).toFixed(1);
-        const total = gpu.memory_total_mib == null ? '?' : (gpu.memory_total_mib / 1024).toFixed(1);
-        const temp = gpu.temperature_c == null ? 'n/a' : `${gpu.temperature_c}°C`;
-        const power = gpu.power_w == null ? 'n/a' : `${gpu.power_w} W`;
-        return `${load} · ${used}/${total} GB · ${temp} · ${power}`;
-      }).join(' | ');
-      gpuElement.title = gpus.map(gpu => `GPU ${gpu.index}: ${gpu.name}`).join('\n');
-      gpuElement.className = 'system-value ok';
-    } else {
-      gpuElement.textContent = 'Недоступно';
-      gpuElement.title = data.gpu?.error || '';
-      gpuElement.className = 'system-value';
-    }
-    document.getElementById('system-version').textContent = 'v' + data.version;
-
-    if (!data.ollama_ok) {
-      message.textContent = 'Ollama недоступна: ' + (data.ollama_error || 'невідома помилка');
-      message.style.color = '#dc2626';
-    } else if (!data.model_available) {
-      message.textContent = `Ollama відповіла за ${data.ollama_latency_ms} мс, але вибрану модель не знайдено серед ${data.models_count} моделей.`;
-      message.style.color = '#b45309';
-    } else {
-      message.textContent = `З'єднання справне · ${data.ollama_latency_ms} мс · моделей: ${data.models_count}`;
-      message.style.color = '#15803d';
-    }
-    message.textContent += ` · перевірено о ${new Date().toLocaleTimeString('uk-UA')}`;
-  } catch (error) {
-    document.getElementById('system-ollama').className = 'system-value err';
-    document.getElementById('system-ollama').innerHTML = '<span class="status-dot err"></span>Помилка';
-    message.textContent = 'Не вдалося отримати стан сервера: ' + error.message
-      + ` · ${new Date().toLocaleTimeString('uk-UA')}`;
-    message.style.color = '#dc2626';
-  } finally {
-    button.disabled = false;
-  }
-}
-
-function toggleSeparator() {
-  const mode = document.getElementById('cfg_insert_mode').value;
-  document.getElementById('cfg_separator_row').style.display = (mode === 'replace') ? 'none' : '';
-}
-
-function switchFormatTab(tab, btn) {
-  ['docx','pptx','xlsx','pdf','txt'].forEach(t => {
-    document.getElementById('format-tab-' + t).style.display = (t === tab) ? '' : 'none';
-  });
-  document.querySelectorAll('.format-tab').forEach(b => b.classList.remove('active'));
-  btn.classList.add('active');
-}
-
-function applyCfg(cfg) {
-  document.getElementById('cfg_base_url').value      = cfg.base_url      ?? '';
-  document.getElementById('cfg_model').value         = cfg.model         ?? '';
-  document.getElementById('cfg_polyglot_model').value = cfg.polyglot_model ?? '';
-  document.getElementById('cfg_max_tokens').value    = cfg.max_tokens    ?? 4096;
-  document.getElementById('cfg_llm_timeout').value   = cfg.llm_timeout   ?? 180;
-  document.getElementById('cfg_chunk_size').value    = cfg.chunk_size    ?? 3000;
-  document.getElementById('cfg_max_pdf_pages').value = cfg.max_pdf_pages ?? 10;
-  document.getElementById('cfg_max_chars').value     = cfg.max_chars     ?? 30000;
-  document.getElementById('cfg_max_upload_mb').value = cfg.max_upload_mb ?? 50;
-  document.getElementById('cfg_temperature').value   = cfg.temperature   ?? 0.1;
-  document.getElementById('cfg_retry').value         = cfg.retry         ?? 2;
-  document.getElementById('cfg_insert_mode').value   = cfg.insert_mode   ?? 'replace';
-  document.getElementById('cfg_separator').value     = cfg.separator     ?? '\n';
-  document.getElementById('cfg_custom_prompt').value = cfg.custom_prompt ?? '';
-  toggleSeparator();
-}
-
-async function loadSettings() {
-  try {
-    applyCfg(await fetchJson('/config'));
-    setSettingsDirty(false);
-  } catch (error) {
-    setConfigStatus('Не вдалося завантажити налаштування: ' + error.message, 'err');
-  }
-}
-
-async function saveSettings() {
-  const invalid = [...document.querySelectorAll('#settings-details input[required]')]
-    .find(input => !input.checkValidity());
-  if (invalid) {
-    invalid.reportValidity();
-    setConfigStatus('Перевірте виділене поле', 'err');
-    return;
-  }
-
-  const cfg = collectCfg();
-  const button = document.getElementById('btn-save-settings');
-  button.disabled = true;
-  setConfigStatus('Зберігаю...');
-  try {
-    await fetchJson('/config', {
-      method: 'POST',
-      headers: {'Content-Type':'application/json'},
-      body: JSON.stringify(cfg),
-    });
-    setSettingsDirty(false);
-    setConfigStatus('Збережено', 'ok', 3000);
-  } catch (error) {
-    setConfigStatus('Помилка: ' + error.message, 'err');
-  } finally {
-    button.disabled = false;
-  }
-}
-
-async function resetSettings() {
-  const button = document.getElementById('btn-reset-settings');
-  button.disabled = true;
-  try {
-    applyCfg(await fetchJson('/config/defaults'));
-    setSettingsDirty(true);
-    setConfigStatus('Стандартні значення завантажено. Натисніть «Зберегти».', 'ok');
-  } catch (error) {
-    setConfigStatus('Помилка: ' + error.message, 'err');
-  } finally {
-    button.disabled = false;
-  }
-}
-
-async function loadStats() {
-  try {
-    const d = await fetchJson('/admin/stats?limit=100');
-    const s = d.summary || {};
-    const cards = [
-      ['Всього', s.total ?? 0], ['Успішно', s.success ?? 0],
-      ['Помилки', s.errors ?? 0], ['Зупинено', s.stopped ?? 0],
-      ['Символів', s.total_chars ?? 0], ['Сторінок', s.total_pages ?? 0],
-      ['Секунд', Math.round(s.total_seconds ?? 0)],
-    ];
-    document.getElementById('stats-summary').innerHTML = cards.map(([k, v]) =>
-      `<div style="background:#f8fafc; border:1px solid #e2e8f0; border-radius:8px; padding:10px;">
-         <div style="font-size:.7rem; color:#64748b; text-transform:uppercase;">${escapeHtml(k)}</div>
-         <div style="font-size:1.2rem; font-weight:600; color:#1e293b; margin-top:2px;">${escapeHtml(v)}</div>
-       </div>`).join('');
-    statsRows = d.recent || [];
-    renderStatsRows();
-  } catch(e) {
-    document.getElementById('stats-tbody').innerHTML = `<tr><td colspan="10" style="padding:10px; color:#dc2626;">Помилка: ${escapeHtml(e.message || e)}</td></tr>`;
-  }
-}
-
-function renderStatsRows() {
-  const kind = document.getElementById('stats-filter-kind').value;
-  const status = document.getElementById('stats-filter-status').value;
-  const query = document.getElementById('stats-filter-search').value.trim().toLowerCase();
-  const filtered = statsRows.filter(row => {
-    if (kind && row.kind !== kind) return false;
-    if (status && row.status !== status) return false;
-    if (!query) return true;
-    const haystack = [row.file_ext, row.ip, row.lang_from, row.lang_to, row.error]
-      .map(value => String(value ?? '').toLowerCase()).join(' ');
-    return haystack.includes(query);
-  });
-
-  const statusLabels = {success:'Успішно', error:'Помилка', stopped:'Зупинено'};
-  const kindLabels = {text:'Текст', file:'Файл', polyglot:'Polyglot'};
-  const statusColors = {success:'#16a34a', error:'#dc2626', stopped:'#f59e0b'};
-  const rows = filtered.map(r => {
-      const t = (r.timestamp||'').replace('T',' ').slice(5,19);
-      return `<tr>
-        <td style="padding:5px 8px; border-bottom:1px solid #f1f5f9;">${escapeHtml(t)}</td>
-        <td style="padding:5px 8px; border-bottom:1px solid #f1f5f9;">${escapeHtml(r.ip)}</td>
-        <td style="padding:5px 8px; border-bottom:1px solid #f1f5f9;">${escapeHtml(kindLabels[r.kind] || r.kind)}</td>
-        <td style="padding:5px 8px; border-bottom:1px solid #f1f5f9; white-space:nowrap;">${escapeHtml(r.file_ext)}</td>
-        <td style="padding:5px 8px; border-bottom:1px solid #f1f5f9;">${escapeHtml(r.lang_from)}→${escapeHtml(r.lang_to)}</td>
-        <td style="padding:5px 8px; border-bottom:1px solid #f1f5f9; text-align:right;">${escapeHtml(r.chars)}</td>
-        <td style="padding:5px 8px; border-bottom:1px solid #f1f5f9; text-align:right;">${escapeHtml(r.pages)}</td>
-        <td style="padding:5px 8px; border-bottom:1px solid #f1f5f9; text-align:right;">${escapeHtml(r.duration)}</td>
-        <td style="padding:5px 8px; border-bottom:1px solid #f1f5f9; color:${statusColors[r.status]||'#64748b'}; font-weight:500;">${escapeHtml(statusLabels[r.status] || r.status)}</td>
-        <td style="padding:5px 8px; border-bottom:1px solid #f1f5f9; color:#dc2626; max-width:320px; white-space:normal; overflow-wrap:anywhere;" title="${escapeHtml(r.error)}">${escapeHtml(r.error)}</td>
-      </tr>`;
-    }).join('');
-  document.getElementById('stats-tbody').innerHTML = rows || '<tr><td colspan="10" style="padding:20px; text-align:center; color:#94a3b8;">Немає даних за вибраними фільтрами</td></tr>';
-  document.getElementById('stats-filter-count').textContent = `Показано ${filtered.length} із ${statsRows.length}`;
-}
-
-async function clearStats() {
-  if (!confirm('Видалити всю статистику?')) return;
-  try {
-    await fetchJson('/admin/stats/clear', { method: 'POST' });
-    await loadStats();
-  } catch (error) {
-    document.getElementById('stats-tbody').innerHTML = `<tr><td colspan="10" style="padding:10px; color:#dc2626;">Помилка: ${escapeHtml(error.message)}</td></tr>`;
-  }
-}
-
-document.getElementById('stats-details').addEventListener('toggle', e => {
-  if (e.target.open) loadStats();
-});
-
-document.querySelectorAll('#settings-details input, #settings-details select, #settings-details textarea')
-  .forEach(element => {
-    element.addEventListener('input', () => setSettingsDirty(true));
-    element.addEventListener('change', () => setSettingsDirty(true));
-  });
-
-window.addEventListener('beforeunload', event => {
-  if (!settingsDirty) return;
-  event.preventDefault();
-  event.returnValue = '';
-});
-
-loadSettings();
-loadStats();
-loadGpuHistory();
-refreshSystemStatus();
-loadAnnouncementAdmin();
-setInterval(refreshSystemStatus, 15000);
-setInterval(loadGpuHistory, 60000);
-window.addEventListener('resize', drawGpuHistory);
-</script>
-</body>
-</html>""".replace("__APP_VERSION__", APP_VERSION)
-
-
 class TranslateRequest(BaseModel):
     text: str
     lang_from: str = "auto"
@@ -3055,8 +1997,8 @@ class ConfigUpdate(BaseModel):
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 _STATIC_TYPES = {".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8"}
 _STATIC_FILES = frozenset(("app.css", "theme.js", "app.js", "common.js", "detect.js",
-                           "text.js", "documents.js"))
-# the page can load and call nothing but this server
+                           "text.js", "documents.js", "admin.css", "admin.js"))
+# a page can load and call nothing but this server
 _PAGE_HEADERS = {
     "Cache-Control": "no-store",
     "Content-Security-Policy": (
@@ -3070,7 +2012,8 @@ _PAGE_HEADERS = {
 
 @app.get("/static/{name}")
 def static_file(name: str):
-    """Scripts and styles of the user page; it needs no internet access."""
+    """Scripts and styles of the pages; they need no internet access and hold
+    no secrets, so those of the admin panel are served without the password."""
     if name not in _STATIC_FILES:
         return JSONResponse({"error": "not found"}, status_code=404)
     with open(os.path.join(STATIC_DIR, name), "rb") as fh:
@@ -3080,56 +2023,128 @@ def static_file(name: str):
                     headers={"Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff"})
 
 
-@app.get("/", response_class=HTMLResponse)
-def index():
-    with open(os.path.join(STATIC_DIR, "index.html"), encoding="utf-8") as fh:
+def _page(name: str) -> HTMLResponse:
+    with open(os.path.join(STATIC_DIR, name), encoding="utf-8") as fh:
         return HTMLResponse(fh.read().replace("__APP_VERSION__", APP_VERSION),
                             headers=_PAGE_HEADERS)
 
 
+@app.get("/", response_class=HTMLResponse)
+def index():
+    return _page("index.html")
+
+
 @app.get("/admin", response_class=HTMLResponse)
 def admin():
-    return ADMIN_HTML
+    return _page("admin.html")
 
 
-@app.get("/admin/status")
-def admin_status():
-    current_model = CFG.get("model", "")
+def _gateway_status() -> dict:
+    """The gateway as the admin panel shows it.  ``problem``: None, "settings",
+    "unreachable", "identity" or "refused" (it gave no status)."""
+    out = {"used": _GATEWAY_CONFIGURED, "problem": None, "version": None,
+           "ollama_version": None, "queue": None, "counters": None, "models": None}
+    if not _GATEWAY_CONFIGURED:
+        return out
+    if _GATEWAY is None:
+        return {**out, "problem": "settings"}
+    out["problem"] = _GATEWAY.problem()
+    if out["problem"]:
+        return out
+    st = _GATEWAY.status()
+    if st is None:
+        return {**out, "problem": "refused"}
+    return {**out, "version": (st.get("gateway") or {}).get("version"),
+            "ollama_version": (st.get("ollama") or {}).get("version"),
+            **{k: st.get(k) for k in ("queue", "counters", "models")}}
+
+
+def _polyglot_status() -> dict:
+    out = {"used": _polyglot_enabled(), "ok": False, "version": None}
+    if out["used"] and _POLYGLOT is not None:
+        try:
+            out["version"] = _POLYGLOT.version()
+            out["ok"] = True
+        except polyglot_client.PolyglotError:
+            pass
+    return out
+
+
+def _docutranslate_status() -> dict:
+    """``used`` with no formats: asked for, but the settings are not valid."""
+    out = {"used": _DOC_ADAPTER is not None or bool(_DOC_REFUSED), "ok": False,
+           "version": None, "formats": [], "refused_formats": sorted(_DOC_REFUSED)}
+    if _DOC_ADAPTER is not None:
+        info = _DOC_ADAPTER.health()
+        out.update(ok=info.ok, version=info.version, formats=list(_DOC_ADAPTER.cfg.formats))
+    return out
+
+
+def _model_server_status() -> dict:
     started = time.perf_counter()
-    ollama_ok = False
-    models = []
-    error = None
+    models, ok, error = [], False, None
     try:
         resp = _llm_get_tags(timeout=5)
         if resp.status_code == 200:
             models = [m.get("name", "") for m in resp.json().get("models", [])]
-            ollama_ok = True
+            ok = True
         else:
             error = f"HTTP {resp.status_code}"
     except Exception as exc:
         error = str(exc)
+    return {"ollama_ok": ok, "ollama_error": error, "models": models,
+            "ollama_latency_ms": round((time.perf_counter() - started) * 1000)}
 
+
+@app.get("/admin/status")
+def admin_status():
+    # asked side by side: a service that does not answer delays the page once
+    checks = (_model_server_status, _gpu_status, _gateway_status, _polyglot_status,
+              _docutranslate_status)
+    with ThreadPoolExecutor(len(checks)) as pool:
+        llm, gpu, gateway, polyglot, docutranslate = pool.map(lambda check: check(), checks)
+    current_model, text_model = CFG.get("model", ""), CFG.get("polyglot_model", "")
     online_users, online_clients = _online_sessions_snapshot()
-    gpu = _gpu_status()
+    options = _document_options()
     return JSONResponse({
         "version": APP_VERSION,
-        "ollama_ok": ollama_ok,
-        "ollama_latency_ms": round((time.perf_counter() - started) * 1000),
-        "ollama_error": error,
+        **llm,
         "model": current_model,
-        "model_available": current_model in models,
-        "models_count": len(models),
+        "model_available": current_model in llm["models"],
+        "text_model": text_model,
+        "text_model_available": text_model in llm["models"],
+        "models_count": len(llm["models"]),
+        "gateway": gateway,
+        "polyglot": polyglot,
+        "docutranslate": docutranslate,
+        # formats of the built-in engine: most settings of the model are for them
+        "builtin_formats": [f for f in options["formats"] if _doc_engine_for(f) is None],
         "online_users": online_users,
         "online_clients": online_clients,
         "gpu": gpu,
         "active_jobs": len(_active),
         "stored_results": len(_results),
+        "result_memory": {"bytes": _results.total_bytes(), "max_bytes": RESULT_MAX_MB * _MIB},
         "input_memory": _input_budget.snapshot(),
         "parse_memory": _parse_budget.snapshot(),
+        "upload_cap_mb": INPUT_MAX_MB,
         "queued_jobs": _llm.stats()["waiting"],
         "llm_slots": _llm.stats(),
         "jobs_by_kind": _active.count_by_kind(),
-    })
+    }, headers=_NO_STORE)
+
+
+def _stat_for_page(row: dict) -> dict:
+    """With the UTC offset, so that the browser shows the time of the reader,
+    and with the words for the error code."""
+    row = {k: v for k, v in row.items() if k != "filename"}
+    try:
+        row["time"] = datetime.datetime.fromisoformat(
+            row["timestamp"]).astimezone().isoformat(timespec="seconds")
+    except (TypeError, ValueError):
+        row["time"] = None
+    row["error_text"] = error_codes.message(row["error"]) if row["error"] else None
+    return row
 
 
 @app.get("/admin/stats")
@@ -3137,8 +2152,9 @@ def admin_stats(limit: int = 100):
     limit = max(1, min(limit, 1000))
     return JSONResponse({
         "summary": get_stats_summary(),
-        "recent": get_recent_stats(limit),
-    })
+        "recent": [_stat_for_page(r) for r in get_recent_stats(limit)],
+        "retention_days": CFG.get("stats_retention_days", 30),
+    }, headers=_NO_STORE)
 
 
 @app.get("/admin/glossary")
@@ -3154,6 +2170,7 @@ def admin_glossary():
         "builtin_terms": len(builtin),
         "builtin_domains": domains,
         "custom_terms": len(custom),
+        "npp_terms": len(_NPP_TERMS),
         "custom": [{"en": e.en, "uk": e.uk, "domain": e.domain, "note": e.note}
                    for e in custom[:500]],
     })
@@ -3168,7 +2185,10 @@ async def admin_glossary_upload(file: UploadFile = File(...), mode: str = Form("
         return JSONResponse({"error": "Файл глосарію завеликий (максимум 5 MB)"}, status_code=413)
     try:
         entries = glossary_mod.parse_file(file.filename or "", data)
-    except (glossary_mod.GlossaryError, UnicodeDecodeError) as e:
+    except UnicodeDecodeError:
+        return JSONResponse({"error": "Файл не в кодуванні UTF-8. Збережіть його як "
+                                      "«CSV UTF-8»"}, status_code=400)
+    except glossary_mod.GlossaryError as e:
         return JSONResponse({"error": str(e)}, status_code=400)
     if not entries:
         return JSONResponse({"error": "У файлі не знайдено пар термінів EN/UK"}, status_code=400)
@@ -4366,7 +3386,8 @@ def _load_doc_engine():
                             or link.base_url + "/v1",
             "model": CFG["model"],              # every job gets the current one, see below
             "formats": raw,
-            "max_upload_bytes": int(CFG.get("max_upload_mb", 50)) * 1024 * 1024,
+            # the admin's limit can change at any time and is checked before
+            "max_upload_bytes": INPUT_MAX_MB * _MIB,
             "max_active_jobs": _env_int("INTERPRES_DOCUTRANSLATE_MAX_JOBS", 4, minimum=1),
             "result_ttl": float(os.environ.get("INTERPRES_DOCUTRANSLATE_RESULT_TTL", "300")),
         })

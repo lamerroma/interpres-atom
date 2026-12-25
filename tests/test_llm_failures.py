@@ -180,12 +180,12 @@ class LlmFailureTests(unittest.TestCase):
         self.assertFalse(any(event[0] == "done" for event in events))
 
     def test_version_is_rendered_on_user_and_admin_pages(self):
-        version_label = f"Interpres-Atom v{server.APP_VERSION}"
         user_page = server.index().body.decode()
         self.assertIn(f"Версія {server.APP_VERSION}", user_page)
-        self.assertIn(version_label, server.ADMIN_HTML)
+        admin_page = server.admin().body.decode()
+        self.assertIn(f"Версія {server.APP_VERSION}", admin_page)
         self.assertNotIn("__APP_VERSION__", user_page)
-        self.assertNotIn("__APP_VERSION__", server.ADMIN_HTML)
+        self.assertNotIn("__APP_VERSION__", admin_page)
 
 
 if __name__ == "__main__":

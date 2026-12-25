@@ -1,0 +1,243 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Адміністрування · Interpres-Atom</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230b6e75'/%3E%3Cpath d='M9 8h5M11.5 8v16M9 24h5M17 24l4-16 4 16M18.5 18.5h5' stroke='white' stroke-width='2.4' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/static/app.css">
+<link rel="stylesheet" href="/static/admin.css">
+<script src="/static/theme.js"></script>
+<script type="module" src="/static/admin.js"></script>
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="/">Interpres-Atom</a>
+  <nav aria-label="Розділи адміністрування">
+    <a href="#status">Стан</a>
+    <a href="#settings">Налаштування<span id="settings-dirty" class="dot" title="Є незбережені зміни" hidden></span></a>
+    <a href="#glossary">Глосарій</a>
+    <a href="#stats">Статистика</a>
+    <a href="#announcement">Оголошення</a>
+  </nav>
+  <div class="top-side">
+    <a href="/">До перекладача</a>
+    <button class="icon" id="theme" type="button" title="Змінити тему" aria-label="Змінити світлу або темну тему">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path class="fill" d="M12 3.5a8.5 8.5 0 0 1 0 17z"/></svg>
+    </button>
+    <button class="quiet" id="logout" type="button">Вийти</button>
+  </div>
+</header>
+
+<main class="admin">
+  <section id="status" aria-label="Стан" hidden>
+    <div class="outcome" id="verdict"><strong>Перевіряємо стан сервера</strong></div>
+    <div class="cards">
+      <div class="card">
+        <h2>Сервіси</h2>
+        <ul class="services" id="services"></ul>
+      </div>
+      <div class="card">
+        <h2>Черга GPU</h2>
+        <dl id="queue"></dl>
+      </div>
+      <div class="column">
+        <div class="card">
+          <h2>Моделі в пам'яті GPU</h2>
+          <div id="loaded"></div>
+        </div>
+        <div class="card">
+          <h2>Користувачі</h2>
+          <dl id="users"></dl>
+        </div>
+      </div>
+      <div class="card">
+        <h2>Пам'ять для документів</h2>
+        <div id="memory"></div>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-head">
+        <h2 id="gpu-title">Історія GPU</h2>
+        <select id="gpu-device" aria-label="Відеокарта" hidden></select>
+        <select id="gpu-metric" aria-label="Показник" hidden></select>
+        <select id="gpu-hours" aria-label="Період">
+          <option value="1">1 година</option>
+          <option value="3" selected>3 години</option>
+          <option value="6">6 годин</option>
+        </select>
+      </div>
+      <div class="chart" id="gpu-chart"></div>
+      <small id="gpu-note"></small>
+    </div>
+  </section>
+
+  <section id="settings" aria-label="Налаштування" hidden>
+    <form id="settings-form" novalidate>
+      <fieldset class="card">
+        <legend>Моделі</legend>
+        <p>Нова модель діє для наступних завдань. Активні завершаться зі своєю.</p>
+        <div class="fields">
+          <label class="field">Текст
+            <select name="polyglot_model"></select>
+            <small>Обрана на сторінці перекладу за замовчуванням</small></label>
+          <label class="field">Документи
+            <select name="model"></select>
+            <small id="model-hint"></small></label>
+          <label class="field" id="field-base_url">Адреса Ollama
+            <input name="base_url" type="url" maxlength="2048" required>
+            <small>Наприклад, http://127.0.0.1:11434/v1</small></label>
+        </div>
+      </fieldset>
+
+      <fieldset class="card">
+        <legend>Обмеження для користувачів</legend>
+        <div class="fields">
+          <label class="field">Символів за один раз
+            <input name="max_chars" type="number" min="1000" max="1000000" step="1" required>
+            <small id="chars-hint"></small></label>
+          <label class="field">Розмір файла, МБ
+            <input name="max_upload_mb" type="number" min="1" max="500" step="1" required>
+            <small id="upload-hint">Усі формати</small></label>
+          <label class="field">Сторінок у PDF
+            <input name="max_pdf_pages" type="number" min="1" max="500" step="1" required></label>
+        </div>
+      </fieldset>
+
+      <fieldset class="card" id="builtin">
+        <legend>Вбудований рушій</legend>
+        <p id="builtin-hint"></p>
+        <div class="fields">
+          <label class="field">Температура
+            <input name="temperature" type="number" min="0" max="2" step="any" required>
+            <small>Що менше, то менше випадковості</small></label>
+          <label class="field">Токенів у відповіді, не більше
+            <input name="max_tokens" type="number" min="128" max="32000" step="1" required></label>
+          <label class="field">Символів в одному запиті
+            <input name="chunk_size" type="number" min="500" max="20000" step="1" required></label>
+          <label class="field">Очікування відповіді, с
+            <input name="llm_timeout" type="number" min="10" max="600" step="1" required></label>
+          <label class="field">Спроб на один запит
+            <input name="retry" type="number" min="1" max="6" step="1" required></label>
+          <label class="field" id="field-insert_mode">Куди вставляти переклад
+            <select name="insert_mode">
+              <option value="replace">Замість оригіналу</option>
+              <option value="append">Після оригіналу</option>
+              <option value="prepend">Перед оригіналом</option>
+            </select>
+            <small>Лише DOCX, PPTX, XLSX</small></label>
+          <label class="field" id="field-separator">Роздільник
+            <textarea name="separator" maxlength="100" rows="2"></textarea>
+            <small>Між оригіналом і перекладом; новий рядок теж роздільник</small></label>
+          <label class="field wide">Додаткова вказівка для моделі
+            <textarea name="custom_prompt" maxlength="10000" rows="3"></textarea></label>
+        </div>
+      </fieldset>
+
+      <div class="save">
+        <button class="primary" id="settings-save" type="submit" disabled>Зберегти</button>
+        <button id="settings-undo" type="button" disabled>Скасувати зміни</button>
+        <button class="quiet" id="settings-defaults" type="button">Заповнити типовими</button>
+        <span class="said" id="settings-said" role="status"></span>
+      </div>
+    </form>
+  </section>
+
+  <section id="glossary" aria-label="Глосарій" hidden>
+    <div class="cards">
+      <div class="card">
+        <h2>Терміни (англійська ⇄ українська)</h2>
+        <dl id="glossary-counts"></dl>
+        <small>Терміни діють для тексту й документів. Однаковий термін береться з власного глосарія.</small>
+      </div>
+      <div class="card">
+        <h2>Завантажити власний глосарій</h2>
+        <form class="stack" id="glossary-form">
+          <input type="file" id="glossary-file" accept=".csv,.tsv,.txt,.tbx,.xml" aria-label="Файл глосарія" required>
+          <label class="check"><input type="radio" name="mode" value="merge" checked> Додати до власних термінів</label>
+          <label class="check"><input type="radio" name="mode" value="replace"> Замінити власні терміни</label>
+          <small>CSV зі стовпцями en, uk, domain, note або TBX, до 5 МБ. Збережіть CSV у кодуванні UTF-8.</small>
+          <div class="row"><button class="primary" type="submit">Завантажити</button></div>
+        </form>
+      </div>
+    </div>
+    <div class="outcome" id="glossary-said" role="status" hidden></div>
+    <div class="card">
+      <div class="card-head">
+        <h2>Власні терміни</h2>
+        <a class="button" id="glossary-export" href="/admin/glossary/export" download>Експорт CSV</a>
+        <button class="danger" id="glossary-clear" type="button">Видалити всі</button>
+      </div>
+      <div class="table" id="glossary-table" tabindex="0" role="region" aria-label="Власні терміни"></div>
+      <small id="glossary-shown"></small>
+    </div>
+  </section>
+
+  <section id="stats" aria-label="Статистика" hidden>
+    <div class="card"><dl class="tiles" id="stats-summary"></dl></div>
+    <div class="card">
+      <div class="card-head">
+        <h2>Останні завдання</h2>
+        <select id="stats-kind" aria-label="Тип">
+          <option value="">Текст і документи</option>
+          <option value="text">Текст</option>
+          <option value="file">Документи</option>
+        </select>
+        <select id="stats-status" aria-label="Результат">
+          <option value="">Усі результати</option>
+          <option value="success">Успішні</option>
+          <option value="partial">Неповні</option>
+          <option value="error">Помилки</option>
+          <option value="stopped">Скасовані</option>
+        </select>
+        <input type="search" id="stats-search" placeholder="IP, формат, мова" aria-label="Пошук">
+        <button id="stats-refresh" type="button">Оновити</button>
+        <button class="danger" id="stats-clear" type="button">Очистити</button>
+      </div>
+      <div class="table" id="stats-table" tabindex="0" role="region" aria-label="Останні завдання"></div>
+      <small id="stats-note"></small>
+    </div>
+  </section>
+
+  <section id="announcement" aria-label="Оголошення" hidden>
+    <form class="card stack" id="ann-form">
+      <h2>Оголошення для користувачів</h2>
+      <p id="ann-state"></p>
+      <label class="check"><input type="checkbox" name="enabled"> Показувати вгорі сторінки перекладу</label>
+      <label class="field">Текст
+        <textarea name="text" maxlength="500" rows="3"></textarea>
+        <small id="ann-counter"></small></label>
+      <div class="fields">
+        <label class="field">Важливість
+          <select name="level">
+            <option value="info">Інформація</option>
+            <option value="warning">Попередження</option>
+            <option value="critical">Критичне</option>
+          </select></label>
+        <label class="field">Показувати від
+          <input type="datetime-local" name="starts_at"><small>Порожньо: одразу</small></label>
+        <label class="field">Показувати до
+          <input type="datetime-local" name="ends_at"><small>Порожньо: доки не вимкнете</small></label>
+      </div>
+      <label class="check"><input type="checkbox" name="dismissible">
+        <span>Користувач може сховати <small>крім критичного</small></span></label>
+      <div>
+        <small>Як це побачать</small>
+        <div class="notice" id="ann-preview"></div>
+      </div>
+      <div class="row save-row"><button class="primary" type="submit">Зберегти</button>
+        <span class="said" id="ann-said" role="status"></span></div>
+    </form>
+  </section>
+</main>
+
+<dialog id="confirm" class="confirm" aria-labelledby="confirm-text">
+  <form method="dialog">
+    <p id="confirm-text"></p>
+    <div class="row"><button class="danger" value="yes" id="confirm-yes"></button>
+      <button value="no" autofocus>Скасувати</button></div>
+  </form>
+</dialog>
+<footer class="foot">Версія __APP_VERSION__</footer>
+</body>
+</html>

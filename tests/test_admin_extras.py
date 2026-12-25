@@ -85,7 +85,7 @@ class LogoutTests(unittest.TestCase):
             self.assertEqual(throttle.retry_after("testclient"), 0)
 
     def test_admin_page_has_logout_button(self):
-        self.assertIn('id="btn-logout"', server.ADMIN_HTML)
+        self.assertIn('id="logout"', server.admin().body.decode())
 
 
 if __name__ == "__main__":
