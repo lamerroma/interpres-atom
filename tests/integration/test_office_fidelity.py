@@ -9,8 +9,11 @@ the prefix ``[UK] ``), so the checks are exact.  Skipped without DocuTranslate
 
 from __future__ import annotations
 
+import io
+import re
 import shutil
 import subprocess
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -100,6 +103,11 @@ def test_pptx(ia, ollama, docutranslate):  # noqa: F811
     for x, y in zip(a, b):
         assert ("[UK] " in y) if any(c.isalpha() for c in x) else x == y, (x, y)
     assert number_issues(zip(a, b)) == []
+    # the engine marks Ukrainian as en-US; the file must not
+    with zipfile.ZipFile(io.BytesIO(out)) as z:
+        slides = "".join(z.read(n).decode() for n in z.namelist() if n.startswith("ppt/slides/slide"))
+    runs = re.findall(r'<a:rPr([^>]*)>(?:(?!</a:r>).)*?<a:t>\[UK\] ', slides, re.S)
+    assert runs and all('lang="uk-UA"' in attrs for attrs in runs), runs
     assert wait_until(lambda: not leftovers(docutranslate), 5)
 
 

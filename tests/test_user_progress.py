@@ -9,16 +9,22 @@ from session_store import ActiveJobs, Job
 class UserProgressTests(unittest.TestCase):
     def test_progress_counts_are_bounded(self):
         job = Job("test", "owner", "file")
-        self.assertIsNone(job.progress()["eta_seconds"])
         job.begin_progress(4, "segments")
         job.advance_progress(1)
         p = job.progress()
         self.assertEqual((p["completed"], p["total"], p["pct"]), (1, 4, 25))
-        self.assertIsNotNone(p["eta_seconds"])
         job.advance_progress(10)
         p = job.progress()
         self.assertEqual((p["completed"], p["pct"]), (4, 99))
-        self.assertIsNone(p["eta_seconds"])
+
+    def test_times_add_up(self):
+        job = Job("test", "owner", "file")
+        job._started -= 10
+        t = job.times(4000)
+        self.assertEqual(t["waited_ms"] + t["worked_ms"], t["total_ms"])
+        self.assertAlmostEqual(t["worked_ms"], 6000, delta=500)
+        self.assertEqual(job.times(99_000)["worked_ms"], 0)
+        self.assertIsNone(job.times(None)["worked_ms"])      # not measured: not made up
 
     def test_progress_is_owned_and_removed(self):
         jobs = ActiveJobs()

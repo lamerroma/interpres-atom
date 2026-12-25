@@ -195,6 +195,30 @@ def test_owner_memory_and_tombstones_are_bounded():
     run(go())
 
 
+def test_waiting_time_of_a_job():
+    """Only the time with calls in the queue and none running counts."""
+    async def go():
+        s = FairScheduler(slots=1, owner_ttl=0.05)
+        waited = lambda job: s.job_state("m", job)["waited_ms"]
+        other = s.submit("m", "a", "A", "file")
+        first = s.submit("m", "b", "B", "text")
+        await asyncio.sleep(0.1)
+        assert waited("A") == 0 and 90 <= waited("B") < 200
+        s.release(other)                          # B works now
+        got = waited("B")
+        second = s.submit("m", "b", "B", "text")  # its own second call is no wait
+        await asyncio.sleep(0.1)
+        assert waited("B") == got
+        s.release(first)
+        s.release(second)
+        await asyncio.sleep(0.06)
+        assert waited("B") == got and s.job_state("other", "B")["waited_ms"] == 0
+        for i in range(64):                       # finished jobs are forgotten
+            s.release(s.submit("m", "c", "C", "text"))
+        assert s.tracked()["waits"] == 1
+    run(go())
+
+
 def test_memory_budget_lease():
     from ollama_gateway.budget import BudgetExceeded, MemoryBudget
     b = MemoryBudget(max_bytes=100, max_requests=2)

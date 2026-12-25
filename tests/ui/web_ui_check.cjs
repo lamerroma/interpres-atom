@@ -9,7 +9,7 @@ const results = {};
 const check = (name, passed, seen) => { results[name] = passed ? 'ok' : 'FAIL: ' + JSON.stringify(seen); };
 
 const LIMITS = {max_chars: 100, max_pdf_pages: 10, max_upload_mb: 1, text_engine: 'polyglot',
-  formats: ['docx', 'xlsx', 'pdf'], checked_formats: ['docx', 'xlsx'], glossary_formats: ['docx', 'xlsx'],
+  formats: ['docx', 'xlsx', 'pptx', 'pdf', 'txt'], glossary_formats: ['docx', 'xlsx', 'pptx'],
   result_ttl_min: 15};
 const LANGUAGES = [['Англійська', 'English'], ['Німецька', 'German'], ['Українська', 'Ukrainian']]
   .map(([label, value]) => ({label, value}));
@@ -28,6 +28,11 @@ function fakeServer(answers) {
     if (url.endsWith('/progress')) return Response.json(window.fake.progress);
     if (url in window.fake.answers) return Response.json(window.fake.answers[url]);
     if (url !== '/translate-file' && url !== '/polyglot/translate') return real(url, options);
+    if (window.fake.refuse) {
+      const [status, type, text] = window.fake.refuse;
+      if (!status) throw new TypeError('Failed to fetch');
+      return new Response(text, {status, headers: {'content-type': type}});
+    }
     const stream = new ReadableStream({start(c) { window.fake.stream = c; }});
     options.signal.addEventListener('abort', () => window.fake.stream.error(new DOMException('', 'AbortError')));
     return new Response(stream, {headers: {'content-type': 'text/event-stream'}});
@@ -84,8 +89,8 @@ function fakeServer(answers) {
 
   // ── documents ────────────────────────────────────────────────────────────
   await page.waitForFunction(() => document.getElementById('doc-meta').textContent.includes('PDF'));
-  check('formats', await text('doc-meta') === 'DOCX, XLSX, PDF, до 1 МБ'
-    && await page.getAttribute('#doc-input', 'accept') === '.docx,.xlsx,.pdf', await text('doc-meta'));
+  check('formats', await text('doc-meta') === 'DOCX, XLSX, PPTX, PDF, TXT, до 1 МБ'
+    && await page.getAttribute('#doc-input', 'accept') === '.docx,.xlsx,.pptx,.pdf,.txt', await text('doc-meta'));
   await file('program.exe');
   const refused = await text('doc-outcome');
   await file('big.docx', 1048577);
@@ -110,7 +115,7 @@ function fakeServer(answers) {
   await page.waitForSelector('#doc-job.waiting');
   await page.clock.runFor(30000);
   const queued = await text('doc-job');
-  check('queue', queued.includes('У черзі: попереду 2 запити') && queued.includes('очікування 30 с')
+  check('queue', queued.includes('У черзі: попереду 2 запити') && /у черзі (29|30) с · виконання [01] с · усього 30 с/.test(queued)
     && !queued.includes('%') && !queued.includes('залишилося')
     && await page.$eval('#doc-job progress', (e) => !e.hasAttribute('value')), queued);
   const form = (await sent('/translate-file'))[0].body;
@@ -123,7 +128,23 @@ function fakeServer(answers) {
   await page.clock.runFor(20000);
   const half = await text('doc-job');
   check('forecast_only_when_it_can_be_made', !early.includes('%') && !early.includes('залишилося')
-    && half.includes('50%') && /залишилося орієнтовно \d+ с/.test(half) && half.includes('очікування'), [early, half]);
+    && half.includes('50%') && /залишилося орієнтовно \d+ с/.test(half) && half.includes('у черзі'), [early, half]);
+
+  // the server measures the times; a wait between two looks of the page counts too
+  await fake({progress: {state: 'waiting', ahead: 1, completed: 60, total: 100, unit: 'percent',
+    waited_ms: 45000, worked_ms: 12000, total_ms: 57000}});
+  await page.clock.runFor(1100);
+  const exact = await text('doc-job');
+  check('times_of_the_server', /у черзі 4[56] с · виконання 12 с · усього 5[78] с/.test(exact), exact);
+  // another section and back: the same job, its state still followed
+  await page.click('nav a[href="#text"]');
+  await fake({progress: {state: 'running', ahead: 0, completed: 75, total: 100, unit: 'percent',
+    waited_ms: 45000, worked_ms: 20000, total_ms: 65000}});
+  await page.clock.runFor(1100);
+  await page.click('nav a[href="#documents"]');
+  const back = await text('doc-job');
+  check('section_change_keeps_the_job', back.includes('75%') && back.includes('Переклад документа')
+    && /виконання 2[01] с/.test(back) && (await sent('/translate-file')).length === 1, back);
 
   const download = {type: 'download', url: '/download/x', filename: 'out.docx', result_id: 'r1'};
   const finish = async (...e) => {
@@ -138,12 +159,14 @@ function fakeServer(answers) {
     await page.waitForFunction(() => window.fake.stream);
     await push({type: 'id', text: id});
   };
-  const red = await finish({...download, status: 'partial'},
+  const red = await finish({...download, status: 'partial', waited_ms: 45000, worked_ms: 21000, total_ms: 66000},
     {type: 'log', text: 'Абзац 3: <i>W-046</i> втрачено', level: 'partial'}, {type: 'preview', url: '/preview/x'});
   check('red', red === 'outcome bad|Документ перекладено неповністю'
     && (await page.textContent('#doc-outcome > ul')).includes('<i>W-046</i> втрачено')
     && await page.isVisible('#doc-download') && await page.isVisible('#doc-preview')
     && await page.getAttribute('#doc-download', 'download') === 'out.docx', red);
+  check('times_of_the_result', await page.textContent('#doc-outcome > small')
+    === 'у черзі 45 с · виконання 21 с · усього 1 хв 6 с', await page.textContent('#doc-outcome > small'));
   await again('job2');
   const released = await sent('/results/release');
   const yellow = await finish({...download, status: 'check'}, {type: 'log', text: 'Додано число', level: 'check'});
@@ -154,6 +177,34 @@ function fakeServer(answers) {
   check('green', green === 'outcome ok|Переклад завершено' && !await page.$('#doc-outcome > ul'), green);
   await again('job4');
   const failed = await finish({type: 'error', text: 'Сервіс перекладу недоступний.'});
+  const states = {};
+  for (const [name, status, want] of [['a.docx', 'complete', 'ok'], ['a.xlsx', 'complete', 'ok'], ['a.pptx', 'check', 'warn'],
+    ['a.pdf', 'unchecked', 'warn'], ['a.txt', 'unchecked', 'warn'], ['b.txt', undefined, 'warn'], ['b.pptx', 'partial', 'bad']]) {
+    await file(name);
+    await again('job-' + name);
+    const got = await finish({...download, status});
+    const unchecked = got.endsWith('|Переклад завершено. Повноту перекладу та числові значення автоматично не перевірено');
+    if (!got.startsWith('outcome ' + want + '|') || unchecked !== /pdf|txt/.test(name)
+      || await page.isHidden('#doc-download')) states[name] = got;
+  }
+  check('state_of_every_format', !Object.keys(states).length, states);
+
+  // the server says no: its words are shown, no file is offered, the next try works
+  const refusals = [];
+  const sse = (m) => `data: ${JSON.stringify({type: 'error', text: m})}\n\ndata: {"type":"done"}\n\n`;
+  for (const [answer, want] of [
+    [[413, 'text/event-stream', sse('Файл завеликий: максимальний розмір 1 MB')], 'Файл завеликий'],
+    [[503, 'text/event-stream', sse('Сервер зайнятий')], 'Сервер зайнятий'],
+    [[500, 'text/plain', 'Internal Server Error'], "Немає з'єднання"], [[0], "Немає з'єднання"]]) {
+    await fake({refuse: answer});
+    await page.click('#doc-go');
+    await page.waitForSelector('#doc-outcome:not([hidden])');
+    const got = await outcome('doc-outcome');
+    if (!got.startsWith('outcome bad|' + want) || await page.isVisible('#doc-ready')
+      || await page.isDisabled('#doc-go')) refusals.push(got);
+  }
+  await fake({refuse: null});
+  check('upload_errors', !refusals.length, refusals);
   check('error', failed === 'outcome bad|Сервіс перекладу недоступний.' && await page.isHidden('#doc-ready'), failed);
   await again('job5');
   await page.click('nav a[href="#text"]');            // the job goes on beside another section

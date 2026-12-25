@@ -1,7 +1,7 @@
 // Section "Текст".  Polyglot translates and Interpres-Atom checks the result
 // (/polyglot/*); with Polyglot switched off the former engine (/translate).
-import {$, JobView, cancelJob, details, duration, el, events, fillLanguages, getJson, number, plural,
-  showOutcome, swapLanguages} from './common.js';
+import {$, JobView, cancelJob, details, el, events, fillLanguages, getJson, number, plural,
+  showOutcome, swapLanguages, timesOf} from './common.js';
 import {detectLanguage} from './detect.js';
 
 const input = $('text-input'), result = $('text-result'), from = $('text-from'), to = $('text-to');
@@ -148,7 +148,7 @@ async function run() {
       headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
     for await (const e of events(resp)) {
       if (e.type === 'id') { requestId = e.text; job.work(label); }
-      else if (e.type === 'queue') { if (e.ahead > 0) job.queue(e.ahead); else job.work(label); }
+      else if (e.type === 'queue') { job.sync(e); if (e.ahead > 0) job.queue(e.ahead); else job.work(label); }
       else if (e.type === 'progress') {
         if (e.total > 1) {
           label = `Переклад: частина ${Math.min(e.done + 1, e.total)} з ${e.total}`;
@@ -159,7 +159,7 @@ async function run() {
       }
       else if (e.type === 'delta') { if (job.waiting) job.work(label); draw(text += e.text); }
       else if (e.type === 'partial') draw(text = e.text);
-      else if (e.type === 'result') { finished = true; job.stop(); showResult(e); }
+      else if (e.type === 'result') { finished = true; job.stop(); job.sync(e); showResult(e); }
       else if (e.type === 'error') { finished = true; failed(text, e.text); }
     }
     if (!finished) stopped(text);
@@ -189,15 +189,14 @@ function showResult(e) {
   if (!polyglot) {
     const notes = e.warnings || [];
     showOutcome(outcome, notes.length ? 'warn' : 'ok',
-      notes.length ? 'Переклад завершено, є зауваження' : 'Переклад завершено', {notes, time: `Виконання ${duration(job.worked)}`});
+      notes.length ? 'Переклад завершено, є зауваження' : 'Переклад завершено', {notes, time: job.summary()});
     return;
   }
   const notes = [...e.warnings, ...e.checks.map((c) => CHECKS[c.kind] + c.text)];
   const [kind, title] = e.status === 'partial' ? ['bad', 'Текст перекладено неповністю']
     : e.completeness === 'unconfirmed' ? ['warn', 'Переклад завершено, але повноту не підтверджено']
     : e.status === 'check' ? ['warn', 'Переклад завершено, є зауваження'] : ['ok', 'Переклад завершено'];
-  const time = `Виконання ${duration(e.duration_ms - e.queue_ms)}`
-    + (e.queue_ms >= 1000 ? ` · очікування ${duration(e.queue_ms)}` : '');
+  const time = timesOf(e.queue_ms, Math.max(0, e.duration_ms - e.queue_ms));
   showOutcome(outcome, kind, title, {time, notes, more: [...termReview(e.terms), technical(e)]});
 }
 

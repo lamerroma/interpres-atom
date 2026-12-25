@@ -457,9 +457,17 @@ def test_queue_position_of_a_built_in_engine(ia, ollama, monkeypatch):
     progress = lambda: client.get(f"/jobs/{doc.id}/progress").json()
     assert wait_until(lambda: progress().get("state") == "waiting", 10), progress()
     assert progress()["ahead"] >= 1
-    client.post(f"/stop/{doc.id}")
-    doc.join(20)
+    first = progress()
+    time.sleep(1)
+    second = progress()
+    assert second["state"] == "waiting", "the text ended too early"
+    assert second["waited_ms"] - first["waited_ms"] >= 900
+    assert second["worked_ms"] - first["worked_ms"] <= 50, (first, second)
     text.join(60)
+    done = doc.join(20).of("download")[0]
+    assert done["status"] == "unchecked"             # nobody looked for lost content
+    assert done["waited_ms"] >= second["waited_ms"]
+    assert done["waited_ms"] + done["worked_ms"] == done["total_ms"]
 
 
 def test_glossary_direction_and_priority():

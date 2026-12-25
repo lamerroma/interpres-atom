@@ -97,7 +97,7 @@ Authorization: Bearer <токен>[:<власник>[:<завдання>[:<ви�
 |---|---|---|
 | `GET /gateway/health` | без токена | `{"status":"ok"}` — лише «процес живий» |
 | `GET /gateway/v1/status` | монітор, адмін або модуль | див. нижче |
-| `GET /gateway/v1/jobs/{job}` | модуль-власник | `{"state":"running\|waiting\|stopping\|idle\|cancelled","ahead":N,"active":N,"waiting":N}` |
+| `GET /gateway/v1/jobs/{job}` | модуль-власник | `{"state":"running\|waiting\|stopping\|idle\|cancelled","ahead":N,"active":N,"waiting":N,"waited_ms":N}`; `waited_ms` — час, коли виклики завдання чекали і жоден не виконувався |
 | `DELETE /gateway/v1/jobs/{job}` | модуль-власник | `{"cancelled": N}` — скасовано очікуваних і активних викликів |
 | `GET /gateway/v1/identity` | модуль (HMAC, без передачі токена) | `{"instance":"…","proof":"…"}` — доказ, що адреса веде саме до цього процесу шлюзу (`client.py`) |
 | `PUT /gateway/v1/slots` `{"slots":N}` | адмін | `{"slots":N}`, 1…64 |

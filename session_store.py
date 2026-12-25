@@ -193,7 +193,6 @@ class Job(threading.Event):
         self.kind = kind
         self._progress_lock = threading.Lock()
         self._started = time.monotonic()
-        self._work_started = None
         self._total = 0
         self._completed = 0
         self._unit = ""
@@ -203,7 +202,6 @@ class Job(threading.Event):
             self._total = max(0, total)
             self._completed = 0
             self._unit = unit
-            self._work_started = time.monotonic()
 
     def set_completed(self, count: int) -> None:
         with self._progress_lock:
@@ -213,19 +211,20 @@ class Job(threading.Event):
         with self._progress_lock:
             self._completed = min(self._total, self._completed + max(0, count))
 
+    def times(self, waited_ms: int | None) -> dict:
+        """Waiting, work and the whole time; work is all that is not waiting."""
+        total = round((time.monotonic() - self._started) * 1000)
+        waited = None if waited_ms is None else min(waited_ms, total)
+        return {"waited_ms": waited, "total_ms": total,
+                "worked_ms": None if waited is None else total - waited}
+
     def progress(self) -> dict:
         with self._progress_lock:
-            now = time.monotonic()
             done, total = self._completed, self._total
-            eta = None
-            if self._work_started is not None and 0 < done < total:
-                eta = round(max(1, (now - self._work_started) * (total - done) / done))
             return {
                 "completed": done, "total": total, "unit": self._unit,
                 # Reserve 100% for the actual downloadable result.
                 "pct": min(99, int(done * 100 / total)) if total else 0,
-                "elapsed": round(now - self._started),
-                "eta_seconds": eta,
             }
 
 

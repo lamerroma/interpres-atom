@@ -876,11 +876,11 @@ def _merge_drawing(src, out, prefix: str, report: _Report) -> Optional[bytes]:
         if report.refuse(whole, "".join(new)):
             continue
         report.text(whole, "".join(new), lost)
-        for node, other, before, after in zip(nodes, translated, old, new):
+        for node, before, after in zip(nodes, old, new):
             if before != after:
                 changed = True
                 node.text = _CONTROL.sub("", after)
-                _copy_language(node, other)
+                _set_language(node, report.langs[1])
     return _dump(src) if changed else None
 
 
@@ -896,10 +896,26 @@ def _joined(nodes) -> list[bool]:
     return out
 
 
-def _copy_language(node, other) -> None:
-    """Proofing language of a translated run, as set by the engine."""
-    run, theirs = node.getparent(), other.getparent().find(f"{{{_A}}}rPr")
-    lang = theirs.get("lang") if theirs is not None else None
+# Proofing languages of Office for the languages of the page.  The tag of the
+# engine is not used: DocuTranslate 1.7.11 knows eight languages and marks text
+# in every other one, Ukrainian too, as en-US.
+_PROOFING = {
+    "Arabic": "ar-SA", "Bulgarian": "bg-BG", "Chinese": "zh-CN", "Czech": "cs-CZ",
+    "Danish": "da-DK", "Dutch": "nl-NL", "English": "en-US", "Esperanto": "eo",
+    "Finnish": "fi-FI", "French": "fr-FR", "German": "de-DE", "Greek": "el-GR",
+    "Gujarati": "gu-IN", "Hebrew": "he-IL", "Hindi": "hi-IN", "Hungarian": "hu-HU",
+    "Indonesian": "id-ID", "Italian": "it-IT", "Japanese": "ja-JP", "Korean": "ko-KR",
+    "Latin": "la", "Persian": "fa-IR", "Polish": "pl-PL", "Portuguese": "pt-PT",
+    "Romanian": "ro-RO", "Russian": "ru-RU", "Slovak": "sk-SK", "Spanish": "es-ES",
+    "Swedish": "sv-SE", "Tagalog": "fil-PH", "Thai": "th-TH", "Turkish": "tr-TR",
+    "Ukrainian": "uk-UA", "Vietnamese": "vi-VN",
+}
+
+
+def _set_language(node, language: str) -> None:
+    """Proofing language of a translated run.  The marks of the check of the
+    source text (``err``, ``dirty``) no longer hold and go."""
+    run, lang = node.getparent(), _PROOFING.get(language)
     if not lang or run.tag != f"{{{_A}}}r":
         return
     props = run.find(f"{{{_A}}}rPr")
@@ -907,6 +923,8 @@ def _copy_language(node, other) -> None:
         props = etree.Element(f"{{{_A}}}rPr")
         run.insert(0, props)
     props.set("lang", lang)
+    for mark in ("err", "dirty"):
+        props.attrib.pop(mark, None)
 
 
 # ── PPTX ────────────────────────────────────────────────────────────────────

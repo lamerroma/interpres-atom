@@ -682,7 +682,10 @@ def test_stopped_job_lets_the_waiting_one_start(ia, ollama):
     first = Run(client, request("Valve " * 100))
     first.wait_for("delta")
     second = Run(session(ia), request("Pump"))
-    assert second.wait_for("queue")["ahead"] >= 1
+    wait_until(lambda: any(e["ahead"] and e["waited_ms"] > 1500 for e in second.of("queue")),
+               "the time in the queue does not grow")
+    waiting = [e for e in second.of("queue") if e["ahead"]][-1]
+    assert waiting["worked_ms"] < 1000, waiting          # waiting is not work
     client.post("/stop/" + first.wait_for("id")["text"])
     assert not first.join().of("result")
     assert second.join().of("result")[0]["text"] == "UK Pump"
