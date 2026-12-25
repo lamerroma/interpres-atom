@@ -300,6 +300,53 @@ def blank_units(text: str) -> str:
     return "".join(out) + text[pos:]
 
 
+# a unit without a number before it: "Flow, m3/h", "W/(m2·K)"
+_BARE_PART = rf"{_ONE}\^?[23²³]?"
+_BARE_UNIT = re.compile(rf"(?<![\w°.\-/·⋅*^]){_BARE_PART}(?:[/·⋅*](?:{_BARE_PART}"
+                        rf"|\({_BARE_PART}(?:[·⋅*]{_BARE_PART})*\)))*(?![\w°]|[.\-/·⋅*^(]\w)")
+
+
+def _bare_powers(text: str) -> dict[str, list]:
+    """Matches of units with a power that stand without a number, by unit.
+
+    Only lengths, and seconds in a compound ("m/s2"), can have a power here:
+    "A2", "K3" and "N2" are names, not units."""
+    out: dict[str, list] = {}
+    for m in _BARE_UNIT.finditer(text):
+        names, powers = [], False
+        for part in re.split(r"([/·⋅*()])", m.group()):
+            p = _UNIT_PART.match(part)
+            if p is None:
+                names.append("·" if part in ("⋅", "*") else part)
+                continue
+            unit = _UNITS[p["n"]]
+            if p["p"]:
+                powers = True
+                if not (unit in ("mm", "cm", "dm", "m", "km") or unit == "s" and part != m.group()):
+                    break
+            names.append(unit + _POWER.get(p["p"], ""))
+        else:
+            if powers:
+                out.setdefault("".join(names), []).append(m)
+    return out
+
+
+def blank_same_units(src: str, out: str) -> tuple[str, str]:
+    """Both texts without the units that stand alone in both ("m3/h" and
+    "м³/год"), as many times as they occur in both.  Without this "m3/h" is
+    taken for a code that must stay as it is.  A lost unit or another one is
+    left in ``src`` and stays a difference."""
+    mine, theirs = _bare_powers(src), _bare_powers(out)
+    texts = []
+    for text, found in ((src, mine), (out, theirs)):
+        spans = [m.span() for unit in mine.keys() & theirs.keys()
+                 for m in found[unit][:min(len(mine[unit]), len(theirs[unit]))]]
+        for start, end in sorted(spans, reverse=True):
+            text = text[:start] + "¦" + text[end:]
+        texts.append(text)
+    return texts[0], texts[1]
+
+
 def _cancel(a: list, b: list, key) -> tuple[list, list]:
     """Drop pairs with equal ``key``; the rest keeps its order."""
     common = Counter(map(key, a)) & Counter(map(key, b))

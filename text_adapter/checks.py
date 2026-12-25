@@ -111,6 +111,8 @@ def compare(src: str, out: str, lang_from: str = "", lang_to: str = "") -> Issue
       are reported, also a changed sign, precision or thousands/decimal mark;
     * a number that kept its value but lost its unit or got another one is in
       ``units`` ("12.5 MPa" == "12,5 МПа", but not "12.5 kPa" or "12.5");
+    * a unit without a number, as in the heading "Flow, m3/h", may be spelled
+      in the other language ("м³/год"); another or a lost one is ``missing``;
     * a number that kept its spelling but reads as another value in the other
       language is in ``notation`` ("1,234" from English to Ukrainian);
     * if the numbers are the same but come in another order, ``reordered``
@@ -126,6 +128,7 @@ def compare(src: str, out: str, lang_from: str = "", lang_to: str = "") -> Issue
                                             quantities.find(out, style=style_out))
     # units were compared above: "m3/h" is not a technical code
     src, out = quantities.blank_units(src), quantities.blank_units(out)
+    src, out = quantities.blank_same_units(src, out)
     f_src, f_out = _fold(src), _fold(out)
     for token, n in Counter(_fold(t) for t in _identifiers(src)).items():
         have = _count(f_out, token)

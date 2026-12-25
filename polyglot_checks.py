@@ -267,9 +267,12 @@ def _check_numbers(unit: Unit, lang_from: str, lang_to: str, add) -> None:
                                 f"{ref.replace('.', ',')}")
     src, out = _plain_numbers(src), _plain_numbers(out)
     q_src, q_out = quantities.find(src, lang_from), quantities.find(out, lang_to)
+    # the "3" of a lone "m3/h" is not a number that "м³/год" lost
+    bare_src, bare_out = quantities.blank_same_units(quantities.blank_units(src),
+                                                     quantities.blank_units(out))
     missing, extra, unclear = quantities.difference(
-        quantities.find(quantities.blank_units(src), style=quantities.comma_style(src, lang_from)),
-        quantities.find(quantities.blank_units(out), style=quantities.comma_style(out, lang_to)))
+        quantities.find(bare_src, style=quantities.comma_style(src, lang_from)),
+        quantities.find(bare_out, style=quantities.comma_style(out, lang_to)))
     if missing or extra:
         add("numbers", f"{where}: " + _pairs([q.text for q in missing], [q.text for q in extra]))
     for n in dict.fromkeys(map(str, unclear)):
