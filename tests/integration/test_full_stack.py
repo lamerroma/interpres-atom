@@ -200,6 +200,19 @@ def test_everything_at_once_in_one_queue(stack):
 
 
 @up
+def test_admin_panel_sees_the_services(stack):
+    if not stack.own:
+        pytest.skip("needs the admin password of the stack")
+    s = httpx.get(stack.web_url + "/admin/status", auth=("admin", stack.admin_password),
+                  timeout=30, trust_env=False).json()
+    assert s["gateway"]["problem"] is None and s["gateway"]["queue"]["slots"] == 1
+    assert s["gateway"]["models"][0]["size_vram_bytes"] > 0
+    assert s["ollama_ok"] and s["model_available"]
+    assert s["docutranslate"]["ok"] and s["docutranslate"]["formats"] == ["docx", "xlsx", "pptx"]
+    assert s["builtin_formats"] == ["pdf", "txt"]
+    assert stack._tokens[0] not in str(s) and stack._tokens[1] not in str(s)
+
+
 def test_stop_frees_the_queue(stack):
     if stack.own:
         stack.ollama.doc_delay = 1.0

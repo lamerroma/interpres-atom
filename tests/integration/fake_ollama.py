@@ -70,10 +70,18 @@ class FakeOllama:
                 pass
 
             def do_GET(self):
-                if self.path != "/api/tags":
+                answers = {
+                    "/api/tags": {"models": [{"name": m} for m in MODELS]},
+                    "/api/version": {"version": "0.0-fake"},
+                    "/api/ps": {"models": [{
+                        "name": MODELS[0], "size": 9 << 30, "size_vram": 8 << 30,
+                        "expires_at": "2999-01-01T00:00:00Z", "context_length": 8192,
+                        "details": {"quantization_level": "Q4_K_S"}}]},
+                }
+                if self.path not in answers:
                     self.send_error(404)
                     return
-                body = json.dumps({"models": [{"name": m} for m in MODELS]}).encode()
+                body = json.dumps(answers[self.path]).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))

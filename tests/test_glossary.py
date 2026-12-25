@@ -144,6 +144,9 @@ class AdminGlossaryTests(unittest.TestCase):
     def test_bad_file_rejected(self):
         self.assertEqual(self.upload("g.docx", b"x").status_code, 400)
         self.assertEqual(self.upload("g.csv", b"only one column\n").status_code, 400)
+        answer = self.upload("g.csv", "en,uk\nvalve,клапан\n".encode("cp1251"))    # as Excel saves it
+        self.assertEqual(answer.status_code, 400)
+        self.assertIn("UTF-8", answer.json()["error"])
 
 
 if __name__ == "__main__":

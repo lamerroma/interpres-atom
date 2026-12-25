@@ -1,4 +1,4 @@
-// Shared by the sections: stream of events, running job, outcome, languages.
+// Shared by the pages: sections, stream of events, running job, outcome, languages.
 export const $ = (id) => document.getElementById(id);
 
 /** Element with text and children; text is never read as HTML. */
@@ -25,6 +25,22 @@ export function duration(ms) {
   if (s < 60) return `${s} с`;
   const m = Math.floor(s / 60);
   return m < 60 ? `${m} хв ${s % 60} с` : `${Math.floor(m / 60)} год ${m % 60} хв`;
+}
+
+/** Sections of one page, chosen by the address (#name); the first by default. */
+export function openSections(names, opened = () => {}) {
+  const open = () => {
+    const asked = location.hash.slice(1), name = names.includes(asked) ? asked : names[0];
+    for (const id of names) $(id).hidden = id !== name;
+    for (const a of document.querySelectorAll('nav a')) {
+      if (a.getAttribute('href') === '#' + name) a.setAttribute('aria-current', 'page');
+      else a.removeAttribute('aria-current');
+    }
+    scrollTo(0, 0);
+    opened(name);
+  };
+  addEventListener('hashchange', open);
+  open();
 }
 
 export async function getJson(url) {
