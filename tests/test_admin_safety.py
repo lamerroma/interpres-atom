@@ -205,11 +205,47 @@ class PanelTests(unittest.TestCase):
         self.assertIn("http://host:1/v1", stored)
 
     def test_failed_logins(self):
-        for _ in range(12):
-            self.client.get("/config", headers=basic("wrong"))
+        for n in range(12):
+            self.client.get("/config", headers=basic(f"wrong{n}"))
         with server._stats_conn() as conn:
             actions = [r["action"] for r in admin_log.recent(conn, 100)]
         self.assertEqual(actions, ["login_blocked"] + ["login_failed"] * 9)
+
+    def test_repeated_credentials_do_not_lock_out(self):
+        """An open page after a sign-out or a change of the password."""
+        logout = {"Authorization": "Basic " + base64.b64encode(b"logout:logout").decode()}
+        with patch.object(server, "check_credentials", side_effect=server.check_credentials) as check:
+            for _ in range(30):
+                self.assertEqual(self.client.get("/admin/status", headers=logout).status_code, 401)
+                self.assertEqual(self.client.get("/config", headers=basic("old")).status_code, 401)
+            self.assertEqual(check.call_count, 2)
+        self.assertEqual(self.client.get("/config").status_code, 200)
+
+    def test_different_guesses_still_lock_out(self):
+        codes = [self.client.get("/config", headers=basic(f"{n // 3}")).status_code for n in range(40)]
+        self.assertEqual(codes.index(429), 28)             # after the 10th different guess
+        self.assertEqual(self.client.get("/config").status_code, 429)
+
+    def test_refused_guess_works_once_it_is_the_password(self):
+        self.assertEqual(self.client.get("/config", headers=basic("next-password")).status_code, 401)
+        server.CFG["auth_pass_hash"] = hash_password("next-password")
+        self.assertEqual(self.client.get("/config", headers=basic("next-password")).status_code, 200)
+
+    def test_locked_page_tells_how_long(self):
+        for n in range(10):
+            self.client.get("/config", headers=basic(f"{n}"))
+        page = self.client.get("/admin")
+        self.assertEqual(page.status_code, 429)
+        self.assertIn("Вхід тимчасово заблоковано", page.text)
+        self.assertRegex(page.text, "через [1-6] хв")
+        self.assertTrue(0 < int(page.headers["Retry-After"]) <= 301)
+
+    def test_scripts_get_no_password_window(self):
+        anyone = TestClient(server.app)
+        self.assertIn("www-authenticate", anyone.get("/admin").headers)
+        answer = anyone.get("/admin/status", headers={"X-Requested-With": "fetch"})
+        self.assertEqual(answer.status_code, 401)
+        self.assertNotIn("www-authenticate", answer.headers)
 
     def test_journal_is_bounded_and_logins_do_not_push_out_changes(self):
         with patch.object(admin_log, "KEEP_LOGINS", 3), patch.object(admin_log, "KEEP_CHANGES", 2):

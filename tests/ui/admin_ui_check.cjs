@@ -245,9 +245,22 @@ const GOOD = {version: '2', ollama_ok: true, ollama_latency_ms: 5, models: ['gem
     }
   }
   check('no_horizontal_scroll', !wide.length, wide);
+  const other = await context.newPage();             // stays open after the sign-out
+  await other.clock.install();
+  await other.goto(base + '/admin');
+  await other.waitForSelector('#services li');
+  const answers = [], prompts = [];
+  other.on('response', (r) => { if (r.url().includes('/admin/')) {
+    answers.push(r.status());
+    if (r.headers()['www-authenticate']) prompts.push(r.url());
+  }});
   await page.click('#logout');
   await page.waitForURL(base + '/');
   check('logout', true);
+  await page.goto('about:blank');                   // the page of the user has checks of its own
+  for (let i = 0; i < 20; i++) { await other.clock.runFor(10000); await other.waitForTimeout(20); }
+  check('open_tab_stops_after_logout', answers.length >= 1 && answers.length <= 3 && answers.every((s) => s === 401)
+    && !prompts.length && (await other.innerText('#verdict')).includes('ввійти знову'), [answers, prompts]);
   check('no_errors_or_external_requests', !errors.length && !external.length, [errors, external]);
   console.log(JSON.stringify(results));
   await browser.close();

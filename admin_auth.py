@@ -71,13 +71,18 @@ def admin_password_configured(cfg: dict, env_password: str | None) -> bool:
 
 
 class LoginThrottle:
-    """Lock an IP out after too many failed logins within a time window."""
+    """Lock an IP out after too many failed logins within a time window.
+
+    The same wrong name and password count once: an open page may repeat them
+    many times, and a repeated guess tells an attacker nothing new.
+    """
 
     def __init__(self, max_failures: int = 10, window: float = 300.0, lockout: float = 300.0):
         self.max_failures = max_failures
         self.window = window
         self.lockout = lockout
-        self._failures: dict[str, list[float]] = {}
+        self._failures: dict[str, dict[bytes, float]] = {}   # ip -> guess -> time
+        self._key = secrets.token_bytes(32)                  # guesses are kept only as HMAC
         self._locked_until: dict[str, float] = {}
         self._lock = threading.Lock()
 
@@ -90,14 +95,26 @@ class LoginThrottle:
             self._locked_until.pop(ip, None)
             return 0
 
-    def failure(self, ip: str, now: float | None = None) -> None:
+    def guess(self, credentials: str, cfg: dict) -> bytes:
+        """What failure() and failed_before() know a guess by; another one
+        after the password was changed."""
+        current = f"{cfg.get('auth_user')}\0{cfg.get('auth_pass_hash')}\0{cfg.get('auth_pass')}"
+        return hmac.digest(self._key, f"{current}\0{credentials}".encode("utf-8"), "sha256")
+
+    def failed_before(self, ip: str, guess: bytes, now: float | None = None) -> bool:
+        """Refuse at once: checking a password is slow on purpose."""
         now = time.monotonic() if now is None else now
         with self._lock:
-            recent = [t for t in self._failures.get(ip, []) if now - t < self.window]
-            recent.append(now)
+            return now - self._failures.get(ip, {}).get(guess, float("-inf")) < self.window
+
+    def failure(self, ip: str, guess: bytes | None = None, now: float | None = None) -> None:
+        now = time.monotonic() if now is None else now
+        with self._lock:
+            recent = {g: t for g, t in self._failures.get(ip, {}).items() if now - t < self.window}
+            recent[secrets.token_bytes(8) if guess is None else guess] = now
             if len(recent) >= self.max_failures:
                 self._locked_until[ip] = now + self.lockout
-                recent = []
+                recent = {}
             self._failures[ip] = recent
             # Keep memory bounded if many IPs probe the server.
             if len(self._failures) > 10000:

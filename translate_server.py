@@ -570,6 +570,37 @@ ADMIN_SETTINGS_LOST_HTML = ADMIN_NOT_CONFIGURED_HTML.replace(
     "<code>.damaged</code>, щойно ви задасте пароль.</p>")
 
 
+def _admin_page(title: str, text: str) -> str:
+    return f"""<!doctype html><html lang="uk"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>:root{{color-scheme:light dark}}</style>
+<title>Interpres-Atom — {title}</title>
+<body style="font-family:sans-serif;max-width:640px;margin:40px auto;padding:0 16px;line-height:1.5">
+<h2>{title}</h2>
+<p>{text}</p>
+<p><a href="/admin">Увійти</a> · <a href="/">До перекладача</a></p>
+</body></html>"""
+
+
+def _login_blocked(wait: int) -> Response:
+    minutes = -(-wait // 60)
+    text = (f"З вашої адреси було {_login_throttle.max_failures} невдалих спроб входу. Спробуйте "
+            f"знову через {minutes} хв. Переклад працює, як звичайно.")
+    return HTMLResponse(_admin_page("Вхід тимчасово заблоковано", text), status_code=429,
+                        headers={"Retry-After": str(wait), "Cache-Control": "no-store"})
+
+
+def _login_needed(request: Request) -> Response:
+    headers = {"Cache-Control": "no-store"}
+    # A script of an open page gets no challenge: the browser would ask for the
+    # password out of the blue, again with every look at the state.
+    if not request.headers.get("X-Requested-With"):
+        headers["WWW-Authenticate"] = 'Basic realm="Translator Admin", charset="UTF-8"'
+    return HTMLResponse(_admin_page("Потрібен пароль адміністратора",
+                                    "Адміністрування відкривається після входу."),
+                        status_code=401, headers=headers)
+
+
 def _is_admin_path(path: str) -> bool:
     return any(path == p or path.startswith(p + "/") for p in ADMIN_PATHS)
 
@@ -590,27 +621,27 @@ async def basic_auth(request: Request, call_next):
     client_ip = _ip(request)
     wait = _login_throttle.retry_after(client_ip)
     if wait:
-        return Response(status_code=429, headers={"Retry-After": str(wait)})
+        return _login_blocked(wait)
 
     auth = request.headers.get("Authorization", "")
-    authorized = False
+    authorized, guess = False, None
     if auth.startswith("Basic "):
         try:
             decoded = base64.b64decode(auth[6:]).decode("utf-8")
+            guess = _login_throttle.guess(decoded, CFG)
+            if _login_throttle.failed_before(client_ip, guess):
+                return _login_needed(request)
             user, _, pwd = decoded.partition(":")
             authorized = check_credentials(user, pwd, CFG, ADMIN_ENV_PASSWORD)
         except Exception:
             authorized = False
         if not authorized:
-            _login_throttle.failure(client_ip)
+            _login_throttle.failure(client_ip, guess)
             log.warning("Admin login failed from %s", client_ip)
             _journal("login_blocked" if _login_throttle.retry_after(client_ip) else "login_failed",
                      client_ip)
     if not authorized:
-        return Response(
-            status_code=401,
-            headers={"WWW-Authenticate": 'Basic realm="Translator Admin", charset="UTF-8"'},
-        )
+        return _login_needed(request)
     _login_throttle.success(client_ip)
 
     if request.method not in ("GET", "HEAD", "OPTIONS") and not same_origin(

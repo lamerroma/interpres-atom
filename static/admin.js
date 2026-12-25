@@ -11,15 +11,21 @@ const FIELD_NAMES = {base_url: 'Адреса Ollama', model: 'Модель до�
   starts_at: 'Показувати від', ends_at: 'Показувати до', text: 'Текст'};
 
 // ── requests, answers, small parts ──────────────────────────────────────────
+let signedOut = false;      // the page stops asking by itself until the reader comes back
 async function request(url, options = {}) {
   let resp;
   try {
-    resp = await fetch(url, {cache: 'no-store', signal: AbortSignal.timeout(30000), ...options});
+    resp = await fetch(url, {cache: 'no-store', signal: AbortSignal.timeout(30000), ...options,
+      headers: {...options.headers, 'X-Requested-With': 'fetch'}});       // no password window for these
   } catch { throw new Error("Немає з'єднання із сервером"); }
+  signedOut = resp.status === 401 || resp.status === 429;
   const data = await resp.json().catch(() => null);
   if (resp.ok && data) return data;
-  if (resp.status === 401) throw new Error('Потрібно ввійти знову: оновіть сторінку');
-  if (resp.status === 429) throw new Error('Забагато невдалих спроб входу. Спробуйте за кілька хвилин');
+  if (resp.status === 401) throw new Error('Потрібно ввійти знову: відкрийте адміністрування в новій вкладці, увійдіть і поверніться сюди');
+  if (resp.status === 429) {
+    const minutes = Math.ceil((Number(resp.headers.get('Retry-After')) || 300) / 60);
+    throw new Error(`Забагато невдалих спроб входу. Спробуйте знову через ${minutes} хв`);
+  }
   if (Array.isArray(data?.detail)) {
     throw new Error('Перевірте поле: ' + data.detail.map((d) => FIELD_NAMES[d.loc?.at(-1)] || d.loc?.at(-1)).join(', '));
   }
@@ -630,7 +636,7 @@ openSections(['status', 'settings', 'glossary', 'stats', 'announcement', 'mainte
 loadSettings();
 loadAnnouncement();
 const watching = () => current === 'status' && !document.hidden;
-setInterval(() => { if (watching()) loadStatus(); }, 10000);
-setInterval(() => { if (watching()) loadHistory(); }, 60000);
+setInterval(() => { if (watching() && !signedOut) loadStatus(); }, 10000);
+setInterval(() => { if (watching() && !signedOut) loadHistory(); }, 60000);
 document.addEventListener('visibilitychange', () => { if (watching()) { loadStatus(); loadHistory(); } });
 addEventListener('resize', () => { if (current === 'status') drawHistory(); });
