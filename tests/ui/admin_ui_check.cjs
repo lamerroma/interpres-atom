@@ -28,7 +28,7 @@ const GOOD = {version: '2', ollama_ok: true, ollama_latency_ms: 5, models: ['gem
   const page = await context.newPage();
   const errors = [], external = [];
   page.on('pageerror', (e) => errors.push(e.message));
-  page.on('console', (m) => { if (m.type() === 'error' && !/40[01]/.test(m.text())) errors.push(m.text()); });
+  page.on('console', (m) => { if (m.type() === 'error' && !/40[019]/.test(m.text())) errors.push(m.text()); });
   page.on('request', (r) => { if (!/^(data|blob):/.test(r.url()) && !r.url().startsWith(base)) external.push(r.url()); });
   let state = GOOD;
   await page.route('**/admin/status', (route) => route.fulfill({json: state}));
@@ -57,7 +57,8 @@ const GOOD = {version: '2', ollama_ok: true, ollama_latency_ms: 5, models: ['gem
     ['documents', {docutranslate: {...GOOD.docutranslate, ok: false}}, 'DocuTranslate не відповідає: DOCX, XLSX, PPTX', 'bad'],
     ['refused', {docutranslate: {used: true, ok: false, formats: [], refused_formats: ['docx']}}, 'налаштовано неповністю: DOCX', 'bad'],
     ['model', {model: 'gone', model_available: false}, '«gone» немає на сервері', 'bad'],
-    ['text_model', {text_model: 'gone', text_model_available: false}, 'буде обрано іншу', 'warn']]) {
+    ['text_model', {text_model: 'gone', text_model_available: false}, 'буде обрано іншу', 'warn'],
+    ['settings_file', {settings_problem: 'previous'}, 'Файл налаштувань був пошкоджений', 'warn']]) {
     state = {...GOOD, ...change};
     await reload();
     const got = [await page.getAttribute('#verdict', 'class'), await page.$$eval('#verdict li', (l) => l.map((e) => e.textContent))];
@@ -119,6 +120,30 @@ const GOOD = {version: '2', ollama_ok: true, ollama_latency_ms: 5, models: ['gem
   await page.click('#settings-undo');
   state = GOOD;
 
+  // two administrators: each one edits an older page of the other
+  const second = await context.newPage();
+  await second.goto(base + '/admin#settings');
+  await second.waitForFunction(() => document.querySelector('[name=retry]').value);
+  const config = async () => (await context.request.get(base + '/config')).json();
+  await page.fill('[name=max_upload_mb]', '20');
+  await page.click('#settings-save');
+  await said('settings-said', 'Збережено');
+  await second.fill('[name=max_pdf_pages]', '7');
+  await second.click('#settings-save');
+  await second.waitForFunction(() => document.getElementById('settings-said').textContent.includes('Збережено'));
+  const both = await config(), told = await second.innerText('#settings-said');
+  check('other_changes_stay', both.max_upload_mb === 20 && both.max_pdf_pages === 7
+    && told.includes('Розмір файла') && await second.inputValue('[name=max_upload_mb]') === '20', [both, told]);
+  await page.fill('[name=max_pdf_pages]', '9');
+  await page.click('#settings-save');
+  await said('settings-said', 'Не збережено');
+  const refusedText = await text('settings-said'), untouched = (await config()).max_pdf_pages;
+  await page.click('#settings-save');
+  await said('settings-said', 'Збережено');
+  check('same_setting_asks_first', refusedText.includes('Сторінок у PDF (зараз 7)') && untouched === 7
+    && (await config()).max_pdf_pages === 9, [refusedText, untouched]);
+  await second.close();
+
   // ── glossary ─────────────────────────────────────────────────────────────
   await open('glossary');
   const upload = async (content) => {
@@ -176,6 +201,35 @@ const GOOD = {version: '2', ollama_ok: true, ollama_latency_ms: 5, models: ['gem
   await said('ann-state', 'Збережено');
   check('announcement_time_of_the_reader', await page.inputValue('[name=ends_at]') === '2099-01-02T10:30');
 
+  // ── journal, copy ────────────────────────────────────────────────────────
+  await context.request.post(base + '/admin/announcement', {data: {enabled: false, text: 'інше', level: 'info'}});
+  await page.fill('[name=text]', 'моє');
+  await page.click('#ann-form button');
+  const clash = await said('ann-said', '«інше»');
+  await page.click('#ann-form button');
+  check('announcement_of_another', clash && await said('ann-said', 'Збережено')
+    && (await (await context.request.get(base + '/admin/announcement')).json()).text === 'моє', await text('ann-said'));
+  await open('maintenance');
+  const [copy] = await Promise.all([page.waitForEvent('download'), page.click('#backup')]);
+  const saved = require('fs').readFileSync(await copy.path());
+  await context.request.patch(base + '/config', {data: {changes: {retry: 6}, base: {retry: (await config()).retry}}});
+  const restore = async (buffer) => {
+    await page.setInputFiles('#restore-file', {name: 'copy.json', mimeType: 'application/json', buffer});
+    await page.click('#restore-form button');
+  };
+  await restore(Buffer.from('{}'));
+  const notCopy = await said('restore-said', 'не резервна копія');
+  await restore(saved);
+  await page.waitForSelector('#confirm[open]');
+  const plan = await text('confirm-text');
+  await page.click('#confirm-yes');
+  check('backup_and_restore', notCopy && plan.includes('Спроб на один запит: 6 → ') && await said('restore-said', 'Відновлено')
+    && (await config()).retry === JSON.parse(saved).settings.retry && !/auth|pass/.test(saved), plan);
+  await said('journal-table', 'Відновлено з копії');
+  const journal = await text('journal-table');
+  check('journal', ['Розмір файла, МБ: 77 → 20', 'Видалено власні терміни', 'Очищено статистику', 'Завантажено резервну копію',
+    'Змінено оголошення'].every((t) => journal.includes(t)) && !journal.includes('моє'), journal);
+
   // ── frame ────────────────────────────────────────────────────────────────
   const theme = () => page.evaluate(() => document.documentElement.dataset.theme);
   await page.click('#theme');
@@ -184,7 +238,7 @@ const GOOD = {version: '2', ollama_ok: true, ollama_latency_ms: 5, models: ['gem
   const wide = [];
   for (const width of [360, 768, 1280, 2560]) {
     await page.setViewportSize({width, height: 800});
-    for (const id of ['status', 'settings', 'glossary', 'stats', 'announcement']) {
+    for (const id of ['status', 'settings', 'glossary', 'stats', 'announcement', 'maintenance']) {
       await open(id);
       const over = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
       if (over > 0) wide.push([width, id, over]);

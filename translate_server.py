@@ -60,13 +60,16 @@ import requests as req_lib
 from starlette.concurrency import run_in_threadpool
 from fastapi import FastAPI, UploadFile, File, Form, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from admin_auth import (
     LoginThrottle, admin_password_configured, check_credentials, hash_password,
     same_origin,
 )
-from announcement import AnnouncementStore, AnnouncementUpdate
+import admin_backup
+import admin_log
+import settings_file
+from announcement import AnnouncementConflict, AnnouncementStore, AnnouncementUpdate
 from session_store import (
     OWNER_COOKIE, ActiveJobs, Job, JobLimitError, ResultQuotaError, ResultStore,
     new_owner_token, valid_owner_token,
@@ -198,24 +201,22 @@ LANG_MAP = {
 
 
 
+SETTINGS_PROBLEM = None       # "previous" or "lost", see settings_file.load
+_config_lock = threading.RLock()
+
+
 def load_config() -> dict:
-    if os.path.exists(CONFIG_FILE):
-        try:
-            with open(CONFIG_FILE, encoding="utf-8") as f:
-                data = json.load(f)
-            return {**DEFAULTS, **data}
-        except Exception:
-            pass
-    return dict(DEFAULTS)
+    global SETTINGS_PROBLEM
+    data, SETTINGS_PROBLEM = settings_file.load(CONFIG_FILE)
+    if SETTINGS_PROBLEM:
+        log.error("The settings file %s is damaged or not readable; %s", CONFIG_FILE,
+                  "the previous version is used" if SETTINGS_PROBLEM == "previous"
+                  else "default settings are used")
+    return {**DEFAULTS, **data}
 
 
 def save_config(cfg: dict) -> None:
-    with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, ensure_ascii=False, indent=2)
-    try:
-        os.chmod(CONFIG_FILE, 0o600)
-    except OSError:
-        pass
+    settings_file.save(CONFIG_FILE, cfg)
 
 
 CFG = load_config()
@@ -234,6 +235,17 @@ def _custom_glossary_entries() -> list:
             return glossary_mod.parse_csv(fh.read())
     except FileNotFoundError:
         return []
+
+
+_glossary_lock = threading.Lock()
+
+
+def _save_glossary(entries) -> None:
+    tmp = GLOSSARY_CUSTOM + ".tmp"
+    with open(tmp, "wb") as fh:
+        fh.write(glossary_mod.to_csv(entries))
+    os.replace(tmp, GLOSSARY_CUSTOM)
+    reload_glossary()
 
 
 def reload_glossary() -> None:
@@ -360,6 +372,7 @@ def init_stats_db():
             CREATE INDEX IF NOT EXISTS idx_gpu_metrics_timestamp
             ON gpu_metrics(timestamp)
         """)
+        admin_log.init(conn)
         conn.commit()
     if scrubbed:
         with _stats_conn() as conn:
@@ -502,6 +515,24 @@ def clear_stats():
 
 init_stats_db()
 
+
+def _journal(action: str, ip: str | None = None, **details) -> None:
+    """A journal that cannot be written must not stop the administrator."""
+    try:
+        with _stats_lock, _stats_conn() as conn:
+            admin_log.add(conn, action, ip, details)
+            conn.commit()
+    except Exception as e:
+        log.error("Admin journal failed: %s", type(e).__name__)
+
+
+def _ip(request: Request) -> str:
+    return request.client.host if request.client else "unknown"
+
+
+if SETTINGS_PROBLEM:
+    _journal("settings_recovered", version=SETTINGS_PROBLEM)
+
 # ─────────────────────────────────────────────────────────────────────────────
 
 app = FastAPI()
@@ -510,7 +541,7 @@ app = FastAPI()
 ADMIN_PATHS = ("/admin", "/config")
 ADMIN_ENV_PASSWORD = os.environ.get("INTERPRES_ADMIN_PASSWORD") or None
 # Fields that never leave the server through /config.
-SECRET_CONFIG_KEYS = ("auth_pass", "auth_pass_hash")
+SECRET_CONFIG_KEYS = settings_file.SECRET_KEYS
 _login_throttle = LoginThrottle()
 
 ADMIN_NOT_CONFIGURED_HTML = """<!doctype html><html lang="uk"><meta charset="utf-8">
@@ -531,6 +562,14 @@ systemctl restart interpres-atom</pre>
 </body></html>"""
 
 
+# a damaged file must not look like a password that was never set
+ADMIN_SETTINGS_LOST_HTML = ADMIN_NOT_CONFIGURED_HTML.replace(
+    "<h2>Пароль адміністратора не задано</h2>",
+    "<h2>Файл налаштувань пошкоджено</h2>\n<p>Файл налаштувань не вдалося прочитати, попередньої "
+    "версії немає. Діють типові налаштування. Пошкоджений файл збережеться поруч із закінченням "
+    "<code>.damaged</code>, щойно ви задасте пароль.</p>")
+
+
 def _is_admin_path(path: str) -> bool:
     return any(path == p or path.startswith(p + "/") for p in ADMIN_PATHS)
 
@@ -545,9 +584,10 @@ async def basic_auth(request: Request, call_next):
         # credentials without a new prompt. Not counted as a failed login.
         return Response(status_code=401, headers={"Cache-Control": "no-store"})
     if not admin_password_configured(CFG, ADMIN_ENV_PASSWORD):
-        return HTMLResponse(ADMIN_NOT_CONFIGURED_HTML, status_code=503)
+        return HTMLResponse(ADMIN_SETTINGS_LOST_HTML if SETTINGS_PROBLEM == "lost"
+                            else ADMIN_NOT_CONFIGURED_HTML, status_code=503)
 
-    client_ip = request.client.host if request.client else "unknown"
+    client_ip = _ip(request)
     wait = _login_throttle.retry_after(client_ip)
     if wait:
         return Response(status_code=429, headers={"Retry-After": str(wait)})
@@ -564,6 +604,8 @@ async def basic_auth(request: Request, call_next):
         if not authorized:
             _login_throttle.failure(client_ip)
             log.warning("Admin login failed from %s", client_ip)
+            _journal("login_blocked" if _login_throttle.retry_after(client_ip) else "login_failed",
+                     client_ip)
     if not authorized:
         return Response(
             status_code=401,
@@ -786,7 +828,7 @@ _input_budget = MemoryBudget(INPUT_MAX_MB * _MIB + _FORM_OVERHEAD, max_requests=
 PARSE_MAX_MB = _env_int("INTERPRES_PARSE_MAX_MB", 768, 16)
 _MAX_UNPACKED = 512 * _MIB                     # sum of the parts of one file
 _parse_budget = MemoryBudget(PARSE_MAX_MB * _MIB, max_requests=200)
-_UPLOAD_PATHS = frozenset({"/translate-file", "/admin/glossary"})
+_UPLOAD_PATHS = frozenset({"/translate-file", "/admin/glossary", "/admin/restore"})
 
 
 def _max_upload_mb() -> int:
@@ -2108,6 +2150,7 @@ def admin_status():
     options = _document_options()
     return JSONResponse({
         "version": APP_VERSION,
+        "settings_problem": SETTINGS_PROBLEM,
         **llm,
         "model": current_model,
         "model_available": current_model in llm["models"],
@@ -2177,7 +2220,7 @@ def admin_glossary():
 
 
 @app.post("/admin/glossary")
-async def admin_glossary_upload(file: UploadFile = File(...), mode: str = Form("merge")):
+async def admin_glossary_upload(request: Request, file: UploadFile = File(...), mode: str = Form("merge")):
     """Upload a CSV/TBX glossary; ``mode`` is ``merge`` (default) or ``replace``."""
     data = await _read_upload_limited(file, 5 * 1024 * 1024)
     await file.close()
@@ -2192,14 +2235,13 @@ async def admin_glossary_upload(file: UploadFile = File(...), mode: str = Form("
         return JSONResponse({"error": str(e)}, status_code=400)
     if not entries:
         return JSONResponse({"error": "У файлі не знайдено пар термінів EN/UK"}, status_code=400)
-    if mode == "merge":
-        new_keys = {e.en.lower() for e in entries}
-        entries = entries + [e for e in _custom_glossary_entries() if e.en.lower() not in new_keys]
-    tmp = GLOSSARY_CUSTOM + ".tmp"
-    with open(tmp, "wb") as fh:
-        fh.write(glossary_mod.to_csv(entries))
-    os.replace(tmp, GLOSSARY_CUSTOM)
-    reload_glossary()
+    with _glossary_lock:
+        if mode == "merge":
+            new_keys = {e.en.lower() for e in entries}
+            entries = entries + [e for e in _custom_glossary_entries() if e.en.lower() not in new_keys]
+        _save_glossary(entries)
+    _journal("glossary_upload", _ip(request), mode="merge" if mode == "merge" else "replace",
+             terms=len(entries))
     return JSONResponse({"ok": True, "custom_terms": len(entries), "active_terms": len(GLOSSARY)})
 
 
@@ -2213,18 +2255,81 @@ def admin_glossary_export():
 
 
 @app.post("/admin/glossary/clear")
-def admin_glossary_clear():
-    try:
-        os.remove(GLOSSARY_CUSTOM)
-    except FileNotFoundError:
-        pass
-    reload_glossary()
+def admin_glossary_clear(request: Request):
+    with _glossary_lock:
+        try:
+            os.remove(GLOSSARY_CUSTOM)
+        except FileNotFoundError:
+            pass
+        reload_glossary()
+    _journal("glossary_clear", _ip(request))
     return JSONResponse({"ok": True, "active_terms": len(GLOSSARY)})
 
 
 @app.post("/admin/stats/clear")
-def admin_stats_clear():
+def admin_stats_clear(request: Request):
     clear_stats()
+    _journal("stats_clear", _ip(request))
+    return JSONResponse({"ok": True})
+
+
+@app.get("/admin/log")
+def admin_journal(limit: int = 200):
+    with _stats_lock, _stats_conn() as conn:
+        admin_log.purge(conn)
+        conn.commit()
+        rows = admin_log.recent(conn, max(1, min(limit, 1000)))
+    return JSONResponse({"recent": rows, "keep_days": admin_log.KEEP_DAYS}, headers=_NO_STORE)
+
+
+@app.get("/admin/backup")
+def admin_backup_file(request: Request):
+    now = datetime.datetime.now(datetime.timezone.utc)
+    content = admin_backup.build(CFG, ConfigUpdate.model_fields, _custom_glossary_entries(),
+                                 ANNOUNCEMENT.get(), APP_VERSION, now.isoformat(timespec="seconds"))
+    _journal("backup", _ip(request), terms=len(content["glossary"]))
+    return Response(
+        content=json.dumps(content, ensure_ascii=False, indent=1).encode("utf-8"),
+        media_type="application/json",
+        headers={**_NO_STORE, "Content-Disposition":
+                 f"attachment; filename=interpres-atom-{now:%Y-%m-%d}.json"})
+
+
+@app.post("/admin/restore")
+async def admin_restore(request: Request, file: UploadFile = File(...), check: bool = Form(True)):
+    """``check``: only tell what the copy would change."""
+    data = await _read_upload_limited(file, admin_backup.MAX_MB * _MIB)
+    await file.close()
+    if data is None:
+        return JSONResponse({"error": f"Файл завеликий (максимум {admin_backup.MAX_MB} МБ)"},
+                            status_code=413)
+    return await run_in_threadpool(_restore, data, check, _ip(request))
+
+
+def _restore(data: bytes, check: bool, ip: str) -> JSONResponse:
+    try:
+        settings, terms, notice = admin_backup.parse(data, ConfigUpdate, DEFAULTS)
+    except admin_backup.BackupError as e:
+        return JSONResponse({"error": str(e)}, status_code=400)
+    if check:
+        return JSONResponse({
+            "changes": admin_log.setting_changes(CFG, {**CFG, **settings}, settings),
+            "terms": len(terms), "current_terms": len(_custom_glossary_entries())})
+    done = []
+    try:
+        changes = _apply_settings(settings)
+        done.append("налаштування")
+        with _glossary_lock:
+            _save_glossary(terms)
+        done.append("глосарій")
+        ANNOUNCEMENT.update(notice)
+    except OSError as e:
+        log.error("Restore failed: %s", type(e).__name__)
+        if done:
+            _journal("restore", ip, complete=False)
+        return JSONResponse({"error": "Не вдалося записати файл на сервері. Відновлено: "
+                             + (", ".join(done) or "нічого")}, status_code=500)
+    _journal("restore", ip, complete=True, changes=changes, terms=len(terms))
     return JSONResponse({"ok": True})
 
 
@@ -2240,14 +2345,18 @@ def admin_get_announcement():
 
 
 @app.post("/admin/announcement")
-def admin_set_announcement(data: AnnouncementUpdate):
+def admin_set_announcement(data: AnnouncementUpdate, request: Request):
     try:
         saved = ANNOUNCEMENT.update(data)
+    except AnnouncementConflict as exc:
+        return JSONResponse({"ok": False, "error": str(exc), "announcement": ANNOUNCEMENT.get()},
+                            status_code=409)
     except ValueError as exc:
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
     except OSError as exc:
         log.error(f"Announcement save failed: {exc}")
         return JSONResponse({"ok": False, "error": "Не вдалося зберегти"}, status_code=500)
+    _journal("announcement", _ip(request), enabled=saved["enabled"], level=saved["level"])
     log.info("Announcement updated: enabled=%s level=%s", saved["enabled"], saved["level"])
     return JSONResponse({"ok": True, "announcement": saved, "public": ANNOUNCEMENT.public()})
 
@@ -2329,17 +2438,70 @@ def get_defaults():
     return JSONResponse(_public_config(DEFAULTS))
 
 
-@app.post("/config")
-def post_config(data: ConfigUpdate):
-    global CFG
-    updates = data.model_dump()
-    updates["polyglot_model"] = data.polyglot_model.strip() or CFG.get("polyglot_model", "")
-    CFG = {**CFG, **updates}
+def _apply_settings(updates: dict) -> list[dict]:
+    """Save, then use; returns the changes for the journal."""
+    global CFG, SETTINGS_PROBLEM
+    with _config_lock:
+        cfg = {**CFG, **updates}
+        if not updates.get("polyglot_model", "").strip():
+            cfg["polyglot_model"] = CFG.get("polyglot_model", "")
+        # --set-admin-password may have been run since the start
+        stored, problem = settings_file.load(CONFIG_FILE)
+        if not problem and stored.get("auth_pass_hash"):
+            cfg = {k: v for k, v in cfg.items() if k not in SECRET_CONFIG_KEYS}
+            cfg["auth_pass_hash"] = stored["auth_pass_hash"]
+        changes = admin_log.setting_changes(CFG, cfg, ConfigUpdate.model_fields)
+        save_config(cfg)
+        CFG, SETTINGS_PROBLEM = cfg, None
+    return changes
+
+
+def _save_settings(updates: dict, ip: str) -> JSONResponse | None:
     try:
-        save_config(CFG)
-    except Exception as e:
-        return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
-    return JSONResponse({"ok": True})
+        changes = _apply_settings(updates)
+    except OSError as e:
+        log.error("Settings not saved: %s", type(e).__name__)
+        return JSONResponse({"ok": False, "error": "Не вдалося записати файл налаштувань на сервері"},
+                            status_code=500)
+    if changes:
+        _journal("settings", ip, changes=changes)
+    return None
+
+
+@app.post("/config")
+def post_config(data: ConfigUpdate, request: Request):
+    """All settings at once, for scripts; the panel uses PATCH."""
+    return _save_settings(data.model_dump(), _ip(request)) or JSONResponse({"ok": True})
+
+
+class ConfigPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    changes: dict
+    base: dict          # the same settings as the administrator saw them
+
+
+@app.patch("/config")
+def patch_config(data: ConfigPatch, request: Request):
+    """Only the settings that were edited.  If somebody else has changed one
+    of them meanwhile, nothing is saved: 409 with the current values."""
+    if not data.changes or set(data.changes) != set(data.base):
+        return JSONResponse({"error": "Немає змін або початкових значень"}, status_code=400)
+    try:
+        checked = ConfigUpdate.model_validate(
+            {**{n: DEFAULTS[n] for n in ConfigUpdate.model_fields}, **data.changes}).model_dump()
+    except ValidationError as e:
+        return JSONResponse({"detail": e.errors(include_url=False, include_input=False,
+                                                include_context=False)}, status_code=422)
+    changes = {n: checked[n] for n in data.changes}
+    with _config_lock:
+        conflicts = [n for n, new in changes.items()
+                     if CFG.get(n) != data.base[n] and CFG.get(n) != new]
+        if conflicts:
+            return JSONResponse({"error": "Інший адміністратор уже змінив ці налаштування",
+                                 "conflicts": conflicts, "config": _public_config(CFG)}, status_code=409)
+        failed = _save_settings(changes, _ip(request))
+        return failed or JSONResponse({"ok": True, "config": _public_config(CFG)})
 
 
 @app.get("/jobs/{request_id}/progress")
@@ -3719,6 +3881,10 @@ def _set_admin_password_cli() -> int:
     cfg["auth_pass_hash"] = hash_password(pwd)
     cfg.pop("auth_pass", None)
     save_config(cfg)
+    _journal("password_changed")
+    if SETTINGS_PROBLEM == "lost":
+        print("Файл налаштувань був пошкоджений: діють типові налаштування, старий файл "
+              f"збережено як {CONFIG_FILE}.damaged.")
     print(f"Пароль збережено як хеш у {CONFIG_FILE}. Перезапустіть сервіс.")
     return 0
 
@@ -3733,6 +3899,8 @@ def _body_limit_for(path: str):
         return mb * _MB + _FORM_OVERHEAD, True, f"Файл завеликий: максимальний розмір {mb} MB"
     if path == "/admin/glossary":
         return 5 * _MB + 64 * 1024, False, "Файл глосарію завеликий (максимум 5 MB)"
+    if path == "/admin/restore":
+        return admin_backup.MAX_MB * _MB + 64 * 1024, False, f"Файл завеликий (максимум {admin_backup.MAX_MB} МБ)"
     limit = max(2 * _MB, int(CFG.get("max_chars", 30000)) * 6 + 64 * 1024)
     sse = path in ("/translate", "/translate-html", "/polyglot/translate")
     return limit, sse, "Запит завеликий"

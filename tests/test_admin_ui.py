@@ -44,7 +44,7 @@ class AdminBrowserTests(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stderr[-3000:])
         results = json.loads(run.stdout.strip().splitlines()[-1])
         self.assertEqual({k: v for k, v in results.items() if v != "ok"}, {})
-        self.assertEqual(len(results), 22)
+        self.assertEqual(len(results), 27)
 
 
 if __name__ == "__main__":

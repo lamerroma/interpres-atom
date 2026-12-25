@@ -417,7 +417,7 @@ def test_model_changes_without_restart_and_active_job_keeps_its_own(ia, ollama):
     config = {k: server.CFG.get(k, server.DEFAULTS[k]) for k in server.ConfigUpdate.model_fields}
     with patch.object(server, "save_config"), patch.object(server, "CFG", dict(server.CFG)):
         polyglot = server.CFG.get("polyglot_model")
-        server.post_config(server.ConfigUpdate(**{**config, "model": OTHER}))
+        server._apply_settings(server.ConfigUpdate(**{**config, "model": OTHER}).model_dump())
         assert server.CFG.get("polyglot_model") == polyglot
         seen = len(ollama.doc_models)
         first.join()

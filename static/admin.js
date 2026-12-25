@@ -4,6 +4,10 @@ import {$, duration, el, list, number, openSections, plural, showOutcome} from '
 
 const OFFICE = ['docx', 'xlsx', 'pptx'];
 const FIELD_NAMES = {base_url: 'Адреса Ollama', model: 'Модель документів', polyglot_model: 'Модель тексту',
+  max_chars: 'Символів за один раз', max_upload_mb: 'Розмір файла, МБ', max_pdf_pages: 'Сторінок у PDF',
+  temperature: 'Температура', max_tokens: 'Токенів у відповіді', chunk_size: 'Символів в одному запиті',
+  llm_timeout: 'Очікування відповіді, с', retry: 'Спроб на один запит', insert_mode: 'Куди вставляти переклад',
+  separator: 'Роздільник', custom_prompt: 'Додаткова вказівка для моделі',
   starts_at: 'Показувати від', ends_at: 'Показувати до', text: 'Текст'};
 
 // ── requests, answers, small parts ──────────────────────────────────────────
@@ -19,10 +23,10 @@ async function request(url, options = {}) {
   if (Array.isArray(data?.detail)) {
     throw new Error('Перевірте поле: ' + data.detail.map((d) => FIELD_NAMES[d.loc?.at(-1)] || d.loc?.at(-1)).join(', '));
   }
-  throw new Error(data?.error || `Сервер відповів помилкою ${resp.status}`);
+  throw Object.assign(new Error(data?.error || `Сервер відповів помилкою ${resp.status}`), {status: resp.status, data});
 }
 
-const post = (url, data) => request(url, {method: 'POST', headers: {'Content-Type': 'application/json'},
+const post = (url, data, method = 'POST') => request(url, {method, headers: {'Content-Type': 'application/json'},
                                           body: JSON.stringify(data)});
 
 function say(node, text, kind = '') {
@@ -76,6 +80,11 @@ const GATEWAY_PROBLEMS = {
 /** [stops, text]: `stops` means that something is not translated at all. */
 function problemsOf(s) {
   const out = [], {gateway, polyglot, docutranslate: docs} = s;
+  if (s.settings_problem === 'previous') {
+    out.push([false, 'Файл налаштувань був пошкоджений. Відновлено попередню збережену версію: перевірте налаштування, останньої зміни в них може не бути.']);
+  } else if (s.settings_problem) {
+    out.push([false, 'Файл налаштувань не вдалося прочитати. Діють типові значення: перевірте налаштування або відновіть їх із копії.']);
+  }
   if (gateway.problem) out.push([gateway.problem !== 'refused', GATEWAY_PROBLEMS[gateway.problem]]);
   if (!s.ollama_ok && (!gateway.problem || gateway.problem === 'refused')) {
     out.push([true, 'Сервер Ollama не відповідає: переклад не працює.']);
@@ -289,10 +298,24 @@ let saved = null;           // values of the server
 
 const values = () => Object.fromEntries(inputs.map((i) => [i.name, 
   i.type === 'number' ? i.valueAsNumber : i.value]));
-const changed = () => {
+/** What the administrator changed on this page. */
+const edits = () => {
   const now = values();
-  return saved !== null && inputs.some((i) => String(now[i.name]) !== String(saved[i.name]));
+  return Object.fromEntries(inputs.map((i) => i.name)
+    .filter((n) => String(now[n]) !== String(saved[n])).map((n) => [n, now[n]]));
 };
+const changed = () => saved !== null && Object.keys(edits()).length > 0;
+const fieldNames = (names) => names.map((n) => FIELD_NAMES[n]).join(', ');
+const shown = (value) => value === '' ? 'порожньо' : String(value).slice(0, 80);
+
+/** Take the settings of the server, keep what is still being edited here.
+    Returns the names of the settings that are new for this page. */
+function accept(config) {
+  const mine = edits(), news = inputs.map((i) => i.name).filter((n) => String(config[n]) !== String(saved[n]));
+  saved = config;
+  fill({...saved, ...mine});
+  return news;
+}
 
 /** Models of the server; one that is set but missing stays visible. */
 function fillModels(select, value) {
@@ -350,15 +373,22 @@ form.addEventListener('submit', async (e) => {
   e.preventDefault();
   const wrong = inputs.find((i) => i.offsetParent && !i.checkValidity());
   if (wrong) { wrong.reportValidity(); return; }
-  const sent = values();
+  // only what was edited here, so that the changes of another administrator stay
+  const sent = edits(), names = Object.keys(sent);
   $('settings-save').disabled = true;
   try {
-    await post('/config', sent);
-    saved = {...saved, ...sent};
-    say($('settings-said'), 'Збережено', 'ok');
+    const {config} = await post('/config', {changes: sent, base: Object.fromEntries(names.map((n) => [n, saved[n]]))}, 'PATCH');
+    const others = accept(config).filter((n) => !names.includes(n));
+    say($('settings-said'), 'Збережено' + (others.length ? `. Інший адміністратор тим часом змінив: ${fieldNames(others)}` : ''), 'ok');
     loadStatus();
-  } catch (error) { say($('settings-said'), 'Не збережено. ' + error.message, 'bad'); }
-  markChanges();
+  } catch (error) {
+    if (error.status === 409) {
+      accept(error.data.config);
+      say($('settings-said'), `Не збережено. Інший адміністратор уже змінив: ${error.data.conflicts
+        .map((n) => `${FIELD_NAMES[n]} (зараз ${shown(error.data.config[n])})`).join(', ')}. Щоб поставити своє значення, збережіть ще раз.`, 'bad');
+    } else say($('settings-said'), 'Не збережено. ' + error.message, 'bad');
+  }
+  fitSettings();
 });
 $('settings-undo').onclick = () => { fill(saved); say($('settings-said'), ''); };
 $('settings-defaults').onclick = async () => {
@@ -475,6 +505,7 @@ const utc = (value) => value ? new Date(value).toISOString() : null;
 
 const announcement = () => ({enabled: ann.enabled.checked, text: ann.text.value, level: ann.level.value,
   dismissible: ann.dismissible.checked, starts_at: utc(ann.starts_at.value), ends_at: utc(ann.ends_at.value)});
+let annSeen = null;          // which version is edited here
 const announcementChanged = () => annSaved !== null && JSON.stringify(announcement()) !== annSaved;
 
 function previewAnnouncement() {
@@ -495,6 +526,7 @@ function showAnnouncement(a, active) {
   ann.ends_at.value = localTime(a.ends_at);
   previewAnnouncement();
   annSaved = JSON.stringify(announcement());
+  annSeen = a.updated_at;
   $('ann-state').textContent = (active ? 'Зараз його бачать користувачі.'
     : a.enabled ? 'Зараз не показується: час показу ще не настав або минув.' : 'Зараз не показується.')
     + (a.updated_at ? ` Збережено ${new Date(a.updated_at).toLocaleString('uk-UA')}.` : '');
@@ -510,10 +542,69 @@ $('ann-form').addEventListener('input', () => { say($('ann-said'), ''); previewA
 $('ann-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   try {
-    const answer = await post('/admin/announcement', announcement());
+    const answer = await post('/admin/announcement', {...announcement(), seen: annSeen});
     showAnnouncement(answer.announcement, answer.public.active);
     say($('ann-said'), 'Збережено', 'ok');
-  } catch (error) { say($('ann-said'), 'Не збережено. ' + error.message, 'bad'); }
+  } catch (error) {
+    const now = error.status === 409 && error.data.announcement;
+    if (now) annSeen = now.updated_at;
+    say($('ann-said'), `Не збережено. ${error.message}` + (now ? `: ${now.enabled ? 'показується' : 'вимкнено'}, `
+      + `«${shown(now.text)}». Щоб поставити своє, збережіть ще раз.` : ''), 'bad');
+  }
+});
+
+// ── maintenance: copy and journal ───────────────────────────────────────────
+const LEVELS = {info: 'інформація', warning: 'попередження', critical: 'критичне'};
+const change = (c) => 'old' in c ? `${FIELD_NAMES[c.field]}: ${shown(c.old)} → ${shown(c.new)}` : `${FIELD_NAMES[c.field]}: змінено`;
+const terms = (n) => `власних термінів: ${number(n)}`;
+const EVENTS = {
+  settings: ['Змінено налаштування', (d) => d.changes.map(change).join('; ')],
+  settings_recovered: ['Файл налаштувань був пошкоджений', (d) => d.version === 'previous' ? 'відновлено попередню версію' : 'діють типові значення'],
+  password_changed: ['Змінено пароль адміністратора', () => 'командою на сервері'],
+  glossary_upload: ['Завантажено глосарій', (d) => `${d.mode === 'merge' ? 'додано' : 'замінено'}, ${terms(d.terms)}`],
+  glossary_clear: ['Видалено власні терміни'],
+  announcement: ['Змінено оголошення', (d) => `${d.enabled ? 'показується' : 'вимкнено'}, ${LEVELS[d.level]}`],
+  stats_clear: ['Очищено статистику'],
+  backup: ['Завантажено резервну копію', (d) => terms(d.terms)],
+  restore: ['Відновлено з копії', (d) => d.complete ? [...d.changes.map(change), terms(d.terms)].join('; ') : 'не повністю: помилка запису'],
+  login_failed: ['Невдалий вхід'],
+  login_blocked: ['Вхід заблоковано', () => 'забагато невдалих спроб, на 5 хвилин'],
+};
+
+async function loadJournal() {
+  try {
+    const data = await request('/admin/log');
+    table($('journal-table'), [['Час', 'when'], ['IP'], ['Подія'], ['Подробиці']], data.recent.map((r) => {
+      const [name, details] = EVENTS[r.action] || [r.action];
+      return [new Date(r.time).toLocaleString('uk-UA'), r.ip || 'сервер',
+        [name, r.action.startsWith('login') || r.action === 'settings_recovered' ? 'bad' : ''], details?.(r.details) || ''];
+    }), 'Записів ще немає.');
+    $('journal-note').textContent = `Показано останні ${data.recent.length}. Записи зберігаються ${data.keep_days} днів. `
+      + 'Текстів, назв файлів і паролів тут немає.';
+  } catch (e) { $('journal-table').replaceChildren(el('p', e.message, 'empty')); }
+}
+$('journal-refresh').onclick = loadJournal;
+$('backup').addEventListener('click', () => setTimeout(loadJournal, 1000));
+
+$('restore-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const file = $('restore-file').files[0], said = $('restore-said');
+  const send = (check) => {
+    const data = new FormData();
+    data.append('file', file);
+    data.append('check', check);
+    return request('/admin/restore', {method: 'POST', body: data});
+  };
+  try {
+    if (changed() || announcementChanged()) throw new Error('Спершу збережіть або скасуйте зміни в налаштуваннях та оголошенні');
+    const plan = await send(true);
+    if (!await confirmed(`${plan.changes.length ? 'Зміняться налаштування: ' + plan.changes.map(change).join('; ') : 'Налаштування не зміняться'}. `
+      + `Власних термінів буде ${number(plan.terms)} замість ${number(plan.current_terms)}. Оголошення з копії буде вимкнене. Пароль не зміниться.`, 'Відновити')) return;
+    await send(false);
+    e.target.reset();
+    showOutcome(said, 'ok', 'Відновлено');
+  } catch (error) { showOutcome(said, 'bad', 'Не відновлено. ' + error.message); }
+  await Promise.all([loadSettings(), loadAnnouncement(), loadJournal()]);
 });
 
 // ── frame ───────────────────────────────────────────────────────────────────
@@ -528,12 +619,13 @@ $('logout').onclick = async () => {
 };
 
 let current = '';
-openSections(['status', 'settings', 'glossary', 'stats', 'announcement'], (name) => {
+openSections(['status', 'settings', 'glossary', 'stats', 'announcement', 'maintenance'], (name) => {
   current = name;
   if (name === 'status') { loadStatus(); loadHistory(); }
   if (name === 'settings') loadStatus();
   if (name === 'glossary') loadGlossary();
   if (name === 'stats') loadStats();
+  if (name === 'maintenance') loadJournal();
 });
 loadSettings();
 loadAnnouncement();

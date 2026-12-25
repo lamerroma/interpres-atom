@@ -15,6 +15,7 @@ bench-results/
 translator_config.json
 glossary_custom.csv
 glossary_custom.csv.tmp
+translator_config.json.*
 deploy/ollama-gateway/gateway.env
 deploy/stack/secrets/
 deploy/stack/gateway.env

@@ -19,6 +19,7 @@
     <a href="#glossary">Глосарій</a>
     <a href="#stats">Статистика</a>
     <a href="#announcement">Оголошення</a>
+    <a href="#maintenance">Журнал і копія</a>
   </nav>
   <div class="top-side">
     <a href="/">До перекладача</a>
@@ -228,6 +229,33 @@
       <div class="row save-row"><button class="primary" type="submit">Зберегти</button>
         <span class="said" id="ann-said" role="status"></span></div>
     </form>
+  </section>
+
+  <section id="maintenance" aria-label="Журнал і копія" hidden>
+    <div class="cards">
+      <div class="card">
+        <h2>Резервна копія</h2>
+        <p>Один файл: налаштування, власний глосарій, оголошення. Пароля, токенів і статистики в ньому немає.</p>
+        <div class="row"><a class="button" id="backup" href="/admin/backup" download>Завантажити копію</a></div>
+      </div>
+      <div class="card">
+        <h2>Відновлення</h2>
+        <form class="stack" id="restore-form">
+          <input type="file" id="restore-file" accept=".json,application/json" aria-label="Файл резервної копії" required>
+          <small>Перед заміною панель покаже, що зміниться.</small>
+          <div class="row"><button class="primary" type="submit">Перевірити й відновити</button></div>
+        </form>
+      </div>
+    </div>
+    <div class="outcome" id="restore-said" role="status" hidden></div>
+    <div class="card">
+      <div class="card-head">
+        <h2>Журнал змін</h2>
+        <button id="journal-refresh" type="button">Оновити</button>
+      </div>
+      <div class="table" id="journal-table" tabindex="0" role="region" aria-label="Журнал змін"></div>
+      <small id="journal-note"></small>
+    </div>
   </section>
 </main>
 
