@@ -58,7 +58,7 @@ if _missing_opt:
 
 import requests as req_lib
 from starlette.concurrency import run_in_threadpool
-from fastapi import FastAPI, UploadFile, File, Form, Request
+from fastapi import FastAPI, UploadFile, File, Form, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -69,6 +69,7 @@ from admin_auth import (
 import admin_backup
 import admin_log
 import settings_file
+import usage_stats
 from announcement import AnnouncementConflict, AnnouncementStore, AnnouncementUpdate
 from session_store import (
     OWNER_COOKIE, ActiveJobs, Job, JobLimitError, ResultQuotaError, ResultStore,
@@ -303,7 +304,9 @@ def _stats_conn():
         conn.close()
 
 
-_STATS_KEEP = 200  # max detailed records to keep
+# Detailed records are kept for the retention period, which the summaries by
+# period and by IP need; this many are the limit for the size of the database.
+_STATS_KEEP = 50000
 
 
 def init_stats_db():
@@ -372,6 +375,7 @@ def init_stats_db():
             CREATE INDEX IF NOT EXISTS idx_gpu_metrics_timestamp
             ON gpu_metrics(timestamp)
         """)
+        usage_stats.migrate(conn)
         admin_log.init(conn)
         conn.commit()
     if scrubbed:
@@ -380,42 +384,26 @@ def init_stats_db():
         log.info(f"Removed file names from {scrubbed} stats record(s)")
 
 
-def _rotate_stats(conn):
-    """Move oldest records beyond _STATS_KEEP into totals, then delete them."""
-    count = conn.execute("SELECT COUNT(*) FROM stats").fetchone()[0]
-    overflow = count - _STATS_KEEP
-    if overflow <= 0:
-        return
-    rows = conn.execute("""
-        SELECT status, chars, duration, pages FROM stats
-        ORDER BY id ASC LIMIT ?
-    """, (overflow,)).fetchall()
-    totals = {"total": 0, "success": 0, "errors": 0, "stopped": 0,
-              "total_chars": 0, "total_seconds": 0.0, "total_pages": 0}
-    for r in rows:
-        totals["total"] += 1
-        if r["status"] == "success":  totals["success"] += 1
-        elif r["status"] == "error":  totals["errors"] += 1
-        elif r["status"] == "stopped": totals["stopped"] += 1
-        totals["total_chars"]   += r["chars"] or 0
-        totals["total_seconds"] += r["duration"] or 0.0
-        totals["total_pages"]   += r["pages"] or 0
-    conn.execute("""
+def _fold_stats(conn, where: str, params: tuple) -> int:
+    """Add the chosen records to the totals, then delete them."""
+    conn.execute(f"""
         UPDATE stats_totals SET
-            total         = total         + :total,
-            success       = success       + :success,
-            errors        = errors        + :errors,
-            stopped       = stopped       + :stopped,
-            total_chars   = total_chars   + :total_chars,
-            total_seconds = total_seconds + :total_seconds,
-            total_pages   = total_pages   + :total_pages
+            total = total + s.n, success = success + s.ok, errors = errors + s.bad,
+            stopped = stopped + s.halted, total_chars = total_chars + s.chars,
+            total_seconds = total_seconds + s.seconds, total_pages = total_pages + s.pages
+        FROM (SELECT COUNT(*) AS n, COALESCE(SUM(status = 'success'), 0) AS ok,
+                     COALESCE(SUM(status = 'error'), 0) AS bad,
+                     COALESCE(SUM(status = 'stopped'), 0) AS halted,
+                     COALESCE(SUM(chars), 0) AS chars, COALESCE(SUM(duration), 0) AS seconds,
+                     COALESCE(SUM(pages), 0) AS pages FROM stats WHERE {where}) AS s
         WHERE id = 1
-    """, totals)
-    conn.execute("""
-        DELETE FROM stats WHERE id IN (
-            SELECT id FROM stats ORDER BY id ASC LIMIT ?
-        )
-    """, (overflow,))
+    """, params)
+    return conn.execute(f"DELETE FROM stats WHERE {where}", params).rowcount or 0
+
+
+def _rotate_stats(conn):
+    """Only the newest _STATS_KEEP records stay detailed."""
+    _fold_stats(conn, "id <= (SELECT id FROM stats ORDER BY id DESC LIMIT 1 OFFSET ?)", (_STATS_KEEP,))
 
 
 def _sanitize_stat_error(error, filename: str | None = None) -> str | None:
@@ -427,11 +415,20 @@ def _sanitize_stat_error(error, filename: str | None = None) -> str | None:
     return error_codes.safe_code(error)
 
 
+_FILE_FORMATS = ("docx", "xlsx", "pptx", "pdf", "txt")
+
+
 def log_stat(**kwargs):
     """Record technical statistics only: never file names or document text."""
     fields = ["timestamp", "ip", "kind", "filename", "file_ext",
               "lang_from", "lang_to", "chars", "pages", "duration",
-              "status", "error"]
+              "status", "error", "waited_ms", "size_bytes"]
+    # these come from the request: the end of a file name is not a format
+    if kwargs.get("file_ext") not in (None, *_FILE_FORMATS):
+        kwargs["file_ext"] = "інший"
+    for name in ("lang_from", "lang_to"):
+        if kwargs.get(name) not in (None, "auto", *LANG_MAP):
+            kwargs[name] = None
     kwargs["error"] = _sanitize_stat_error(kwargs.get("error"), kwargs.get("filename"))
     kwargs["filename"] = None
     values = [kwargs.get(f) for f in fields]
@@ -486,7 +483,7 @@ def get_stats_summary():
 
 def purge_old_stats(days: int | None = None, now: float | None = None) -> int:
     """Delete per-request rows (they hold client IPs) older than the retention
-    period. Aggregated totals in stats_totals are kept."""
+    period; only the totals keep their numbers."""
     try:
         days = int(CFG.get("stats_retention_days", 30) if days is None else days)
     except (TypeError, ValueError):
@@ -496,9 +493,9 @@ def purge_old_stats(days: int | None = None, now: float | None = None) -> int:
     cutoff = datetime.datetime.fromtimestamp((now or time.time()) - days * 86400)
     cutoff_str = cutoff.isoformat(timespec="seconds")
     with _stats_lock, _stats_conn() as conn:
-        cur = conn.execute("DELETE FROM stats WHERE timestamp < ?", (cutoff_str,))
+        deleted = _fold_stats(conn, "timestamp < ?", (cutoff_str,))
         conn.commit()
-        return cur.rowcount or 0
+        return deleted
 
 
 def clear_stats():
@@ -828,6 +825,12 @@ def _llm_bound(on_stop):
     return decorate
 
 
+def _finish_job(request_id: str, job: Job, link=None, **stat) -> None:
+    """The job is over: its place is free, its numbers go to the statistics."""
+    _active.finish(request_id)
+    log_stat(waited_ms=_job_times(job, link)["waited_ms"], **stat)
+
+
 def _start_job(request: Request, kind: str):
     """Register a job, or build an SSE 429 response if limits are reached."""
     try:
@@ -1057,8 +1060,11 @@ def _store_gpu_metrics(status: dict, timestamp: float | None = None) -> None:
         log.warning(f"GPU metrics storage failed: {exc}")
 
 
+GPU_HISTORY_HOURS = 12      # a working day and more; the records are kept for 24
+
+
 def get_gpu_history(hours: int = 3) -> list[dict]:
-    hours = max(1, min(int(hours), 6))
+    hours = max(1, min(int(hours), GPU_HISTORY_HOURS))
     since = time.time() - hours * 60 * 60
     with _stats_conn() as conn:
         rows = conn.execute(
@@ -2231,6 +2237,29 @@ def admin_stats(limit: int = 100):
     }, headers=_NO_STORE)
 
 
+@app.get("/admin/usage")
+def admin_usage(since: float = Query(ge=0, le=1e11)):
+    """``since``: seconds since 1970; the page knows when the day of its reader began."""
+    with _stats_conn() as conn:
+        data = usage_stats.usage(conn, since)
+    for row in data["by_ip"]:
+        row["last"] = datetime.datetime.fromisoformat(row["last"]).timestamp()
+    return JSONResponse({**data, "retention_days": CFG.get("stats_retention_days", 30)},
+                        headers=_NO_STORE)
+
+
+@app.get("/admin/usage/export")
+def admin_usage_export(what: Literal["ip", "jobs"], since: float = Query(ge=0, le=1e11),
+                       offset: int = Query(0, ge=-840, le=840)):
+    with _stats_conn() as conn:
+        if what == "ip":
+            content = usage_stats.by_ip_csv(usage_stats.usage(conn, since)["by_ip"], offset)
+        else:
+            content = usage_stats.jobs_csv(usage_stats.jobs(conn, since), offset, error_codes.message)
+    return Response(content=content, media_type="text/csv; charset=utf-8", headers={
+        **_NO_STORE, "Content-Disposition": f"attachment; filename=interpres-atom-{what}.csv"})
+
+
 @app.get("/admin/glossary")
 def admin_glossary():
     custom = _custom_glossary_entries()
@@ -2450,7 +2479,7 @@ def get_limits():
 @app.get("/admin/gpu-history")
 def admin_gpu_history(hours: int = 3):
     return JSONResponse({
-        "hours": max(1, min(hours, 6)),
+        "hours": max(1, min(hours, GPU_HISTORY_HOURS)),
         "points": get_gpu_history(hours),
     })
 
@@ -2767,8 +2796,8 @@ def _translate_v2(req: "TranslateRequest", request: Request):
                 # stop, disconnect or error: drop any call of this job still
                 # queued or running at the gateway and refuse late retries
                 _gateway_cancel(request_id)
-            _active.finish(request_id)
-            log_stat(
+            _finish_job(
+                request_id, stop_event,
                 ip=client_ip, kind="text", filename=None, file_ext=None,
                 lang_from=req.lang_from, lang_to=req.lang_to,
                 chars=len(req.text), pages=None,
@@ -2872,8 +2901,8 @@ def translate(req: TranslateRequest, request: Request):
         finally:
             if llm_ticket is not None:
                 llm_ticket.close()
-            _active.finish(request_id)
-            log_stat(
+            _finish_job(
+                request_id, stop_event,
                 ip=client_ip,
                 kind="text",
                 filename=None,
@@ -3159,8 +3188,8 @@ def polyglot_translate(req: PolyglotRequest, request: Request):
         finally:
             if final_status != "success":
                 _gateway_cancel(request_id, _POLYGLOT_GATEWAY)
-            _active.finish(request_id)
-            log_stat(ip=client_ip, kind="polyglot", filename=None, file_ext=None,
+            _finish_job(request_id, stop_event, _POLYGLOT_GATEWAY,
+                     ip=client_ip, kind="polyglot", filename=None, file_ext=None,
                      lang_from=req.lang_from, lang_to=req.lang_to,
                      chars=len(req.text), pages=None,
                      duration=round(time.time() - started, 2),
@@ -3281,8 +3310,8 @@ def translate_html(req: TranslateHtmlRequest, request: Request):
         finally:
             if llm_ticket is not None:
                 llm_ticket.close()
-            _active.finish(request_id)
-            log_stat(
+            _finish_job(
+                request_id, stop_event,
                 ip=client_ip, kind="text", filename=None, file_ext=None,
                 lang_from=req.lang_from, lang_to=req.lang_to,
                 chars=len(req.html), pages=None,
@@ -3501,8 +3530,8 @@ def _translate_file_builtin(request: Request, content: bytes, filename: str, bas
                 return
 
         finally:
-            _active.finish(request_id)
-            log_stat(
+            _finish_job(
+                request_id, stop_event,
                 ip=client_ip,
                 kind="file",
                 filename=filename,
@@ -3511,6 +3540,7 @@ def _translate_file_builtin(request: Request, content: bytes, filename: str, bas
                 lang_to=lang_to,
                 chars=meta.get("chars"),
                 pages=meta.get("pages"),
+                size_bytes=len(content),
                 duration=round(time.time() - started, 2),
                 status=final_status,
                 error=final_error,
@@ -3617,7 +3647,7 @@ def _doc_glossary_enabled() -> bool:
 
 def _document_options() -> dict:
     """What the page can offer for documents with the current settings."""
-    formats = [f for f in ("docx", "xlsx", "pptx", "pdf", "txt") if f not in _DOC_REFUSED]
+    formats = [f for f in _FILE_FORMATS if f not in _DOC_REFUSED]
     return {
         "formats": formats,
         # where the user can switch the glossary off
@@ -3698,6 +3728,7 @@ def _translate_file_docutranslate(request: Request, content: bytes, filename: st
 
     state = {"status": "error", "error": None, "job_id": None, "content": content,
              "finished": False}
+    size = len(content)
     del content
 
     def run():
@@ -3811,8 +3842,8 @@ def _translate_file_docutranslate(request: Request, content: bytes, filename: st
                 adapter.release(job_id)
             if not state["finished"]:
                 _gateway_cancel(request_id, link)
-            _active.finish(request_id)
-            log_stat(ip=client_ip, kind="file", filename=filename, file_ext=ext,
+            _finish_job(request_id, job, link, size_bytes=size,
+                     ip=client_ip, kind="file", filename=filename, file_ext=ext,
                      lang_from=lang_from, lang_to=lang_to, chars=None, pages=None,
                      duration=round(time.time() - started, 2),
                      status=state["status"], error=state["error"])

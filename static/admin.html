@@ -66,6 +66,8 @@
           <option value="1">1 година</option>
           <option value="3" selected>3 години</option>
           <option value="6">6 годин</option>
+          <option value="8">8 годин</option>
+          <option value="12">12 годин</option>
         </select>
       </div>
       <div class="chart" id="gpu-chart"></div>
@@ -175,7 +177,32 @@
   </section>
 
   <section id="stats" aria-label="Статистика" hidden>
-    <div class="card"><dl class="tiles" id="stats-summary"></dl></div>
+    <div class="card">
+      <div class="card-head">
+        <h2>Використання</h2>
+        <select id="usage-days" aria-label="Період">
+          <option value="1">Сьогодні</option>
+          <option value="7">7 днів</option>
+          <option value="30">30 днів</option>
+        </select>
+        <a class="button" id="usage-jobs" download>CSV завдань</a>
+        <button id="usage-refresh" type="button">Оновити</button>
+      </div>
+      <dl class="tiles" id="usage-total"></dl>
+      <div class="charts">
+        <div><h3 id="hours-title"></h3><div class="chart bars" id="hours-chart"></div></div>
+        <div id="days"><h3>Завдань за днями</h3><div class="chart bars" id="days-chart"></div></div>
+      </div>
+      <small id="usage-note"></small>
+    </div>
+    <div class="card">
+      <div class="card-head">
+        <h2>За IP-адресами</h2>
+        <a class="button" id="usage-ip" download>CSV за адресами</a>
+      </div>
+      <div class="table" id="ip-table" tabindex="0" role="region" aria-label="Використання за IP-адресами"></div>
+      <small>Виконання не охоплює час у черзі. Обсяг рахується лише для виданих перекладів. Кілька людей можуть мати одну адресу.</small>
+    </div>
     <div class="card">
       <div class="card-head">
         <h2>Останні завдання</h2>
@@ -198,6 +225,7 @@
       <div class="table" id="stats-table" tabindex="0" role="region" aria-label="Останні завдання"></div>
       <small id="stats-note"></small>
     </div>
+    <div class="card"><h2>За весь час</h2><dl class="tiles" id="stats-summary"></dl></div>
   </section>
 
   <section id="announcement" aria-label="Оголошення" hidden>

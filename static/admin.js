@@ -446,6 +446,104 @@ $('glossary-clear').onclick = async () => {
   loadGlossary();
 };
 
+// ── usage for a period ──────────────────────────────────────────────────────
+/** Bars from zero: [{label, value, tip}]; a label is shown where there is room. */
+function drawBars(root, bars, title) {
+  const width = root.clientWidth, height = root.clientHeight;
+  if (!width) return;
+  const left = 36, right = 4, top = 12, bottom = 22, most = Math.max(1, ...bars.map((b) => b.value));
+  const step = Math.ceil(niceStep(most)), highest = step * Math.ceil(most / step);
+  const slot = (width - left - right) / bars.length, y = (v) => height - bottom - v / highest * (height - top - bottom);
+  const busiest = bars.reduce((a, b) => b.value > a.value ? b : a);
+  const picture = svg('svg', {role: 'img', 'aria-label': `${title}. Найбільше: ${busiest.tip}`});
+  for (let v = 0; v <= highest; v += step) {
+    picture.append(svg('line', {class: 'grid', x1: left, x2: width - right, y1: y(v), y2: y(v)}),
+      svg('text', {x: left - 8, y: y(v) + 4, 'text-anchor': 'end'}, number(v)));
+  }
+  const tip = el('div', '', 'tip'), every = Math.ceil(44 / slot);
+  tip.hidden = true;
+  bars.forEach((b, i) => {
+    const x = left + i * slot, w = Math.min(36, slot - 2), h = y(0) - y(b.value), r = Math.min(4, h, w / 2);
+    if (h > 0) {
+      picture.append(svg('path', {class: 'bar', d: `M${x + (slot - w) / 2} ${y(0)}v${r - h}q0 ${-r} ${r} ${-r}h${w - 2 * r}q${r} 0 ${r} ${r}v${h - r}z`}));
+    }
+    if (i % every === 0) picture.append(svg('text', {x: x + slot / 2, y: height - 4, 'text-anchor': 'middle'}, b.label));
+    const hit = svg('rect', {class: 'hit', x, y: top, width: slot, height: height - top - bottom});
+    hit.onpointerenter = () => {
+      tip.textContent = b.tip;
+      tip.hidden = false;
+      tip.style.left = `${Math.min(Math.max(0, x + slot / 2 - tip.offsetWidth / 2), width - tip.offsetWidth)}px`;
+    };
+    picture.append(hit);
+  });
+  root.onpointerleave = () => { tip.hidden = true; };
+  root.replaceChildren(picture, tip);
+}
+
+const jobsText = (n, errors) => `${number(n)} ${plural(n, 'завдання', 'завдання', 'завдань')}`
+  + (errors ? `, з помилкою ${number(errors)}` : '');
+const dayMonth = (date) => date.toLocaleDateString('uk-UA', {day: '2-digit', month: '2-digit'});
+const kilobytes = (bytes) => bytes < 1048576 ? `${number(Math.ceil(bytes / 1024))} КБ`
+  : `${(bytes / 1048576).toLocaleString('uk-UA', {maximumFractionDigits: 1})} МБ`;
+const waitOf = (ms) => ms == null ? 'невідомо' : duration(ms);
+const percent = (part, all) => `${(all ? part / all * 100 : 0).toLocaleString('uk-UA', {maximumFractionDigits: 1})} %`;
+let usage = null;
+
+/** Midnight here, `days` - 1 days ago. */
+function periodStart() {
+  const start = new Date();
+  start.setHours(0, 0, 0, 0);
+  start.setDate(start.getDate() + 1 - $('usage-days').value);
+  return start;
+}
+
+async function loadUsage() {
+  const start = periodStart(), since = start.getTime() / 1000;
+  for (const what of ['jobs', 'ip']) {
+    $('usage-' + what).href = `/admin/usage/export?what=${what}&since=${since}&offset=${-start.getTimezoneOffset()}`;
+  }
+  try { usage = {start, ...await request('/admin/usage?since=' + since)}; }
+  catch (e) { $('usage-note').textContent = e.message; return; }
+  const t = usage.total;
+  $('usage-total').replaceChildren(...[['Завдань', number(t.jobs)], ['Текстів', number(t.texts)], ['Документів', number(t.files)],
+    ['IP-адрес', number(usage.by_ip.length)], ['Помилок і неповних', `${number(t.errors)} (${percent(t.errors, t.jobs)})`],
+    ['Скасованих', number(t.stopped)], ['Символів тексту', number(t.chars)], ['Обсяг файлів', kilobytes(t.bytes)],
+    ['Середнє в черзі', waitOf(t.waited_avg_ms)], ['Найдовше в черзі', waitOf(t.waited_max_ms)]]
+    .map(([name, value]) => el('div', [el('dt', name), el('dd', value)])));
+  table($('ip-table'), [['IP'], ['Завдань', 'num'], ['Текстів', 'num'], ['Документів', 'num'], ['Символів', 'num'], ['Файли', 'num'],
+    ['Сторінок PDF', 'num'], ['Виконання', 'num'], ['Середнє в черзі', 'num'], ['Помилок і неповних', 'num'], ['Останнє', 'when']],
+    usage.by_ip.map((r) => [r.ip || 'невідомо', number(r.jobs), number(r.texts), number(r.files), number(r.chars), kilobytes(r.bytes),
+      number(r.pages), duration(r.worked_ms), waitOf(r.waited_avg_ms), [number(r.errors), r.errors ? 'bad' : ''],
+      new Date(r.last * 1000).toLocaleString('uk-UA', {day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit'})]),
+    'За цей час завдань не було.');
+  const first = usage.first && new Date(usage.first * 1000);
+  $('usage-note').textContent = 'Час за годинником цього комп\'ютера.'
+    + (usage.retention_days > 0 ? ` Записи зберігаються ${usage.retention_days} ${plural(usage.retention_days, 'день', 'дні', 'днів')}.` : '')
+    + (first > start ? ` Найстаріший запис: ${first.toLocaleString('uk-UA', {dateStyle: 'short', timeStyle: 'short'})}.` : '');
+  drawUsage();
+}
+
+function drawUsage() {
+  if (!usage) return;
+  const days = Number($('usage-days').value), sum = (list) => list.reduce((a, h) => [a[0] + h.jobs, a[1] + h.errors], [0, 0]);
+  const hours = usage.hours.map((h) => ({...h, at: new Date(h.time * 1000)}));
+  $('days').hidden = days === 1;                            // first: it halves the other chart
+  $('hours-title').textContent = days === 1 ? 'Завдань за годинами' : 'Завдань за годинами доби, разом за період';
+  drawBars($('hours-chart'), Array.from({length: 24}, (_, i) => {
+    const [value, errors] = sum(hours.filter((h) => h.at.getHours() === i));
+    return {label: String(i), value, tip: `${i}:00–${i}:59 · ${jobsText(value, errors)}`};
+  }), $('hours-title').textContent);
+  if (days > 1) {
+    drawBars($('days-chart'), Array.from({length: days}, (_, i) => {
+      const day = new Date(usage.start);
+      day.setDate(day.getDate() + i);
+      const [value, errors] = sum(hours.filter((h) => h.at.toDateString() === day.toDateString()));
+      return {label: dayMonth(day), value, tip: `${dayMonth(day)} · ${jobsText(value, errors)}`};
+    }), 'Завдань за днями');
+  }
+}
+$('usage-days').onchange = $('usage-refresh').onclick = loadUsage;
+
 // ── statistics ──────────────────────────────────────────────────────────────
 let stats = [], retention = 30;
 const languages = new Map();
@@ -493,7 +591,7 @@ for (const id of ['stats-kind', 'stats-status', 'stats-search']) $(id).addEventL
 $('stats-refresh').onclick = loadStats;
 $('stats-clear').onclick = async () => {
   if (!await confirmed('Видалити всю статистику, разом із підсумками? Повернути її не можна.', 'Видалити')) return;
-  try { await request('/admin/stats/clear', {method: 'POST'}); await loadStats(); }
+  try { await request('/admin/stats/clear', {method: 'POST'}); await Promise.all([loadStats(), loadUsage()]); }
   catch (e) { $('stats-note').textContent = 'Статистику не видалено. ' + e.message; }
 };
 
@@ -630,7 +728,7 @@ openSections(['status', 'settings', 'glossary', 'stats', 'announcement', 'mainte
   if (name === 'status') { loadStatus(); loadHistory(); }
   if (name === 'settings') loadStatus();
   if (name === 'glossary') loadGlossary();
-  if (name === 'stats') loadStats();
+  if (name === 'stats') { loadStats(); loadUsage(); }
   if (name === 'maintenance') loadJournal();
 });
 loadSettings();
@@ -639,4 +737,4 @@ const watching = () => current === 'status' && !document.hidden;
 setInterval(() => { if (watching() && !signedOut) loadStatus(); }, 10000);
 setInterval(() => { if (watching() && !signedOut) loadHistory(); }, 60000);
 document.addEventListener('visibilitychange', () => { if (watching()) { loadStatus(); loadHistory(); } });
-addEventListener('resize', () => { if (current === 'status') drawHistory(); });
+addEventListener('resize', () => { if (current === 'status') drawHistory(); if (current === 'stats') drawUsage(); });
