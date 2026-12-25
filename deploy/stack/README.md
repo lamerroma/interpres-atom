@@ -52,7 +52,7 @@ INTERPRES_DOCUTRANSLATE_FORMATS=docx,xlsx,pptx docker compose up -d interpres-at
 
 ## Polyglot: переклад тексту
 
-Основний рушій тексту, вкладка «Текст» (`/polyglot`). Опис і лабораторний сценарій: [`docs/v2/adapters/POLYGLOT.md`](../../docs/v2/adapters/POLYGLOT.md). Контейнер `polyglot` — лише в `backend`, без виходу назовні, порт не публікується; токен шлюзу дозволяє тільки `text`.
+Основний рушій тексту, розділ «Текст». Опис і лабораторний сценарій: [`docs/v2/adapters/POLYGLOT.md`](../../docs/v2/adapters/POLYGLOT.md). Контейнер `polyglot` — лише в `backend`, без виходу назовні, порт не публікується; токен шлюзу дозволяє тільки `text`.
 
 Моделі мають бути в Ollama і в `GATEWAY_ALLOWED_MODELS` (`gateway.env`): типова `hf.co/tencent/Hy-MT3-7B-GGUF:Q8_0`, альтернатива `rinex20/translategemma3:12b`; після зміни: `docker compose up -d ollama-gateway`. Автоматично моделі не завантажуються. Типову модель тексту змінюють в адмінці.
 

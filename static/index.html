@@ -1,0 +1,187 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Interpres-Atom</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230b6e75'/%3E%3Cpath d='M9 8h5M11.5 8v16M9 24h5M17 24l4-16 4 16M18.5 18.5h5' stroke='white' stroke-width='2.4' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/static/app.css">
+<script src="/static/theme.js"></script>
+<script type="module" src="/static/app.js"></script>
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="#text">Interpres-Atom</a>
+  <nav aria-label="Розділи">
+    <a href="#text">Текст</a>
+    <a href="#documents">Документи</a>
+    <a href="/admin" target="interpres-admin">Адміністрування</a>
+    <a href="#about">Про програму</a>
+  </nav>
+  <div class="top-side">
+    <span class="server" id="server" role="status"><i></i><span id="server-text">Перевіряємо сервер</span></span>
+    <button class="icon" id="theme" type="button" title="Змінити тему" aria-label="Змінити світлу або темну тему">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path class="fill" d="M12 3.5a8.5 8.5 0 0 1 0 17z"/></svg>
+    </button>
+  </div>
+</header>
+
+<div id="announce" class="notice" role="status" aria-live="polite" hidden>
+  <div id="announce-text"></div>
+  <button class="icon" id="announce-close" type="button" title="Сховати" aria-label="Сховати оголошення">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+</div>
+
+<main>
+  <section id="text" aria-label="Переклад тексту" hidden>
+    <div class="bar">
+      <div class="langs">
+        <select id="text-from" aria-label="Мова оригіналу"></select>
+        <button class="icon" id="text-swap" type="button" title="Поміняти мови місцями" aria-label="Поміняти мови місцями">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h15M15 4l4 4-4 4M20 16H5M9 12l-4 4 4 4"/></svg></button>
+        <select id="text-to" aria-label="Мова перекладу"></select>
+      </div>
+      <label class="check" id="text-glossary-label"><input type="checkbox" id="text-glossary" checked> Глосарій</label>
+      <button class="quiet" id="text-more" type="button" aria-expanded="false" aria-controls="text-settings">Додаткові налаштування</button>
+      <div class="bar-actions">
+        <button class="danger" id="text-stop" type="button" hidden>Скасувати</button>
+        <button class="primary" id="text-go" type="button" title="Ctrl+Enter" disabled>Перекласти</button>
+      </div>
+    </div>
+
+    <div class="card settings" id="text-settings" hidden>
+      <div>
+        <label for="text-model">Модель</label>
+        <select id="text-model"></select>
+        <label for="text-mode">Запит до моделі</label>
+        <select id="text-mode">
+          <option value="auto">За моделлю</option>
+          <option value="polyglot">Polyglot без змін (контроль)</option>
+        </select>
+      </div>
+      <fieldset id="text-glossaries">
+        <legend>Глосарії (лише англійська ⇄ українська)</legend>
+        <label class="check"><input type="checkbox" id="text-shared" checked>
+          <span>Загальний <small id="text-shared-count"></small></span></label>
+        <label class="check"><input type="checkbox" id="text-npp" checked>
+          <span>АЕС, на перевірці фахівця <small id="text-npp-count"></small></span></label>
+      </fieldset>
+      <div class="wide">
+        <label for="text-terms">Власні терміни, мають перевагу</label>
+        <textarea id="text-terms" spellcheck="false" autocomplete="off" placeholder="primary circuit = перший контур"></textarea>
+        <small>Один термін на рядок: «термін = переклад», до 100 рядків. Інші форми додавайте через «|»:
+          «MSIV | main steam isolation valve = головний паровий відсічний клапан».</small>
+      </div>
+    </div>
+
+    <div class="panes">
+      <div class="pane">
+        <div class="pane-head"><label for="text-input">Оригінал</label><small id="text-detected"></small>
+          <button class="quiet" id="text-clear" type="button">Очистити</button></div>
+        <textarea id="text-input" spellcheck="false" autocomplete="off" placeholder="Введіть або вставте текст"></textarea>
+        <div class="pane-foot" id="text-counter"></div>
+      </div>
+      <div class="pane">
+        <div class="pane-head"><label for="text-result">Переклад</label>
+          <button class="quiet" id="text-copy" type="button" disabled>Копіювати</button></div>
+        <textarea id="text-result" readonly spellcheck="false" placeholder="Тут з'явиться переклад"></textarea>
+        <div class="pane-foot" id="text-result-counter"></div>
+      </div>
+    </div>
+
+    <div class="job" id="text-job" hidden></div>
+    <div class="outcome" id="text-outcome" role="status" aria-live="polite" hidden></div>
+  </section>
+
+  <section id="documents" aria-label="Переклад документів" hidden>
+    <div class="halves">
+      <div class="card">
+        <div class="langs">
+          <select id="doc-from" aria-label="Мова оригіналу"></select>
+          <button class="icon" id="doc-swap" type="button" title="Поміняти мови місцями" aria-label="Поміняти мови місцями">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h15M15 4l4 4-4 4M20 16H5M9 12l-4 4 4 4"/></svg></button>
+          <select id="doc-to" aria-label="Мова перекладу"></select>
+        </div>
+        <input type="file" id="doc-input" class="visually-hidden" tabindex="-1" aria-label="Файл для перекладу">
+        <button class="drop" id="doc-drop" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V5M7.5 9.5L12 5l4.5 4.5M5 16v3h14v-3"/></svg>
+          <strong id="doc-name">Перетягніть файл сюди або натисніть, щоб вибрати</strong>
+          <small id="doc-meta"></small>
+        </button>
+        <label class="check" id="doc-glossary-label"><input type="checkbox" id="doc-glossary" checked>
+          <span>Глосарій <small id="doc-glossary-hint"></small></span></label>
+        <div class="row">
+          <button class="primary" id="doc-go" type="button" disabled>Перекласти документ</button>
+          <button class="danger" id="doc-stop" type="button" hidden>Скасувати</button>
+          <button class="quiet" id="doc-clear" type="button" hidden>Прибрати файл</button>
+        </div>
+      </div>
+      <div class="card result">
+        <p class="empty" id="doc-empty">Тут з'явиться хід перекладу й готовий файл.</p>
+        <div class="job" id="doc-job" hidden></div>
+        <div class="outcome" id="doc-outcome" role="status" aria-live="polite" hidden></div>
+        <div class="row" id="doc-ready" hidden>
+          <a class="button primary" id="doc-download">Завантажити переклад</a>
+          <button id="doc-preview" type="button" hidden>Переглянути</button>
+        </div>
+        <small id="doc-kept" hidden></small>
+      </div>
+    </div>
+  </section>
+
+  <section id="about" aria-label="Про програму" hidden>
+    <div class="about">
+      <div>
+        <h1>Interpres-Atom</h1>
+        <p>Локальний переклад технічних текстів і документів. Версія __APP_VERSION__.</p>
+        <p id="about-online"></p>
+      </div>
+      <div>
+        <h2>Текст</h2>
+        <p>Вставте текст, перевірте мови й натисніть «Перекласти» або Ctrl+Enter. За один раз можна
+          перекласти до <span id="about-chars"></span> символів.</p>
+        <p>Автовизначення мови працює за абеткою та поширеними словами. Для короткого фрагмента вкажіть мову самі.</p>
+      </div>
+      <div>
+        <h2>Документи</h2>
+        <p>Формати: <span id="about-formats"></span>. Файл до <span id="about-upload"></span> МБ<span id="about-pdf"></span>.</p>
+        <p>Розміри таблиць, шрифти й макет не підлаштовуються під довжину перекладу. Остаточне форматування за вами.</p>
+      </div>
+      <div>
+        <h2>Що означають кольори</h2>
+        <ul class="legend">
+          <li class="ok">Переклад завершено, зауважень немає.</li>
+          <li class="warn">Переклад завершено, але є місця, які варто перевірити.</li>
+          <li class="bad">Перекладено неповністю: частину змісту втрачено або залишено мовою оригіналу.</li>
+        </ul>
+      </div>
+      <div>
+        <h2>Якість</h2>
+        <p>Перекладає мовна модель, тому помилки можливі й там, де зауважень немає. Перевіряйте числа,
+          терміни та заперечення перед використанням. Терміни глосарія АЕС ще перевіряє фахівець.</p>
+      </div>
+      <div>
+        <h2>Конфіденційність</h2>
+        <p>Тексти й документи обробляються на сервері організації та не передаються стороннім сервісам.
+          Історії перекладів немає. Готовий файл лежить лише в пам'яті сервера й видаляється, коли ви
+          закриєте сторінку, або через <span id="about-ttl"></span> хв.</p>
+      </div>
+      <div>
+        <h2>Складники</h2>
+        <p>Текст перекладає Polyglot MCP, документи DocuTranslate; спільною чергою керує Ollama Gateway.
+          Interpres-Atom поширюється за ліцензією AGPL-3.0.</p>
+      </div>
+    </div>
+  </section>
+</main>
+
+<dialog id="preview">
+  <div class="preview-bar">
+    <strong>Перегляд перекладу</strong>
+    <button id="preview-print" type="button">Друк або PDF</button>
+    <button id="preview-close" type="button">Закрити</button>
+  </div>
+  <iframe id="preview-iframe" title="Перегляд перекладу" sandbox="allow-same-origin allow-modals" referrerpolicy="no-referrer"></iframe>
+</dialog>
+</body>
+</html>

@@ -181,9 +181,10 @@ class LlmFailureTests(unittest.TestCase):
 
     def test_version_is_rendered_on_user_and_admin_pages(self):
         version_label = f"Interpres-Atom v{server.APP_VERSION}"
-        self.assertIn(version_label, server.USER_HTML)
+        user_page = server.index().body.decode()
+        self.assertIn(f"Версія {server.APP_VERSION}", user_page)
         self.assertIn(version_label, server.ADMIN_HTML)
-        self.assertNotIn("__APP_VERSION__", server.USER_HTML)
+        self.assertNotIn("__APP_VERSION__", user_page)
         self.assertNotIn("__APP_VERSION__", server.ADMIN_HTML)
 
 

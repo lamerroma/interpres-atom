@@ -278,19 +278,12 @@ def test_text_engine_wherever_the_gateway_is_set_up(monkeypatch):
     monkeypatch.delenv("INTERPRES_POLYGLOT", raising=False)
     client = TestClient(server.app)
     with patch.object(server, "_GATEWAY_CONFIGURED", False):
-        assert client.get("/polyglot").status_code == 404
+        assert client.get("/limits").json()["text_engine"] == "adapter"
         assert client.get("/polyglot/info").status_code == 404
         assert client.post("/polyglot/translate", json=request()).status_code == 404
-        page = client.get("/").text
-        assert 'href="/polyglot"' not in page and "showTab('text')" in page
-        assert 'id="panel-text" class="panel active"' in page
     with patch.object(server, "_GATEWAY_CONFIGURED", True):
-        assert "Переклад тексту" in client.get("/polyglot").text
-        page = client.get("/").text
-        # the page of the documents: the former text engine has no tab there
-        assert 'href="/polyglot"' in page and "onclick=\"showTab('text')" not in page
-        assert 'id="panel-text" class="panel"' in page
-        assert 'id="panel-file" class="panel active"' in page
+        assert client.get("/limits").json()["text_engine"] == "polyglot"
+        assert client.get("/polyglot/info").status_code == 200
 
 
 def test_switch_in_config_and_environment(monkeypatch):
@@ -298,9 +291,10 @@ def test_switch_in_config_and_environment(monkeypatch):
     monkeypatch.delenv("INTERPRES_POLYGLOT", raising=False)
     client = TestClient(server.app)
     with patch.dict(server.CFG, {"polyglot_enabled": True}):
-        assert 'href="/polyglot"' in client.get("/").text
+        assert client.get("/limits").json()["text_engine"] == "polyglot"
         monkeypatch.setenv("INTERPRES_POLYGLOT", "0")       # the environment wins
-        assert client.get("/polyglot").status_code == 404
+        assert client.get("/limits").json()["text_engine"] == "adapter"
+        assert client.get("/polyglot/info").status_code == 404
 
 
 def test_default_model_is_a_setting_of_its_own(monkeypatch):
@@ -854,12 +848,12 @@ def test_service_dies_during_a_job(ollama, gateway):
         run = Run(session(srv), request("Valve " * 100))
         run.wait_for("delta")
         svc.proc.kill()
-        assert "Сервіс Polyglot недоступний" in error_of(run.join())
+        assert "Сервіс перекладу тексту недоступний" in error_of(run.join())
         wait_until(lambda: ollama.active == 0, "the model still works")
         # and when it is not there at all
-        assert "Сервіс Polyglot недоступний" in error_of(translate(srv))
+        assert "Сервіс перекладу тексту недоступний" in error_of(translate(srv))
         info = session(srv).get("/polyglot/info").json()
-        assert info["ok"] is False and "Polyglot" in info["error"]
+        assert info["ok"] is False and "недоступний" in info["error"]
 
 
 # ── page ────────────────────────────────────────────────────────────────────
@@ -877,16 +871,21 @@ def test_page_in_a_browser(ia, ollama):
         run = subprocess.run([NODE, script, ia.url, source, MODEL], capture_output=True, text=True, timeout=90)
     assert run.returncode == 0, run.stderr[-2000:]
     seen = json.loads(run.stdout.strip().splitlines()[-1])
+    assert seen["detected"] == "Англійська"
     assert "рядок 1" in seen["bad_glossary"]
-    assert seen["result"] == "Тиск 17,6 МПа, клапан <b>K-101</b>."      # text, not HTML
-    assert "Час перекладу" in seen["metrics"] and MODEL in seen["metrics"]
-    assert "Абревіатури, MSIV" in seen["warnings"] and "абзаців:" in seen["metrics"]
-    assert seen["status"] == "Перекладено, але повноту не підтверджено: перевірте попередження"
-    assert "знайдено в оригіналі" in seen["terms"] and "K-101" not in seen["terms"]
+    result = "Тиск 17,6 МПа, клапан <b>K-101</b>."                       # text, not HTML
+    assert seen["result"] == result
+    # the warnings are beside the translation and are not copied with it
+    assert seen["copy"] == "Скопійовано" and seen["copied"] == result
+    assert "Абревіатури, MSIV" in seen["notes"]
+    assert seen["outcome"] == ["outcome warn", "Переклад завершено, але повноту не підтверджено"]
+    assert MODEL in seen["details"] and "абзаців:" in seen["details"]
+    assert "знайдено в оригіналі" in seen["details"]
     assert "valve → клапан" not in seen["review"] and "MSIV →" in seen["review"]
-    assert seen["stopped"] == "Зупинено: показано лише частину перекладу, без перевірок"
+    assert "завантажено 0" in seen["without_glossary"]
+    assert seen["stopped"].startswith("Переклад скасовано.") and "лише частина" in seen["stopped"]
     assert seen["default_model"] == HY
-    assert seen["lost"] == ["Переклад неповний, перевірте попередження", "error"]
+    assert seen["lost"] == ["outcome bad", "Текст перекладено неповністю"]
     assert seen["announcement"] == "<b>Планові роботи</b>"
     assert seen["stored"] == 0 and seen["errors"] == []
 

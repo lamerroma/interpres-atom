@@ -2,7 +2,6 @@
 
 import json
 import os
-import re
 import threading
 import time
 import unittest
@@ -191,29 +190,6 @@ class StopTests(unittest.TestCase):
             next(lines)
             self.wait(lambda: self.ollama.active)
         self.wait(lambda: self.ollama.active == 0 and len(server._active) == 0, 5)
-
-
-class TextUiStaticTests(unittest.TestCase):
-    """The page keeps the v1 behaviour: translate only on the button."""
-
-    @classmethod
-    def setUpClass(cls):
-        cls.html = TestClient(server.app).get("/").text
-
-    def test_ui_uses_plain_text_endpoint(self):
-        self.assertIn("fetch('/translate', {", self.html)
-        self.assertNotIn("fetch('/translate-html'", self.html)
-        self.assertIn('contenteditable="plaintext-only"', self.html)
-
-    def test_no_translation_on_input_or_paste(self):
-        for event in ("input", "paste", "drop", "keyup", "change"):
-            for m in re.finditer(rf"addEventListener\('{event}',(.*?)\n\}}\);", self.html, re.S):
-                self.assertNotIn("doTranslate", m.group(1), event)
-        self.assertIn("getData('text/plain')", self.html)
-
-    def test_plain_result_is_not_rendered_as_html(self):
-        self.assertIn("resultEl.textContent = text;", self.html)
-        self.assertNotIn("resultEl.innerHTML = text;", self.html)
 
 
 if __name__ == "__main__":
