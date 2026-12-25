@@ -27,6 +27,10 @@ runs; if the parts look the same they are one segment.  If they do not (a bold
 stay as they are.  Values and units are compared for the whole paragraph; if
 content was lost or a value changed for certain (``integrity``), the whole
 paragraph keeps the source text.
+
+A translated run gets the proofing language of the translation, or Word would
+check Ukrainian words with the dictionary of the source.  Saved results of the
+last check (``proofErr``, ``proofState``) are about the source text and go.
 """
 
 from __future__ import annotations
@@ -71,6 +75,12 @@ _OBJECT = "\ufffc"
 _INVISIBLE = _w("lang", "noProof", "bCs", "iCs", "szCs", "rPrChange")
 _SEEN_ON_SPACES = _w("u", "strike", "dstrike", "shd", "highlight", "bdr", "effect")
 _HINT = f"{{{_W}}}hint"
+_LANG, _PROOF_ERR = f"{{{_W}}}lang", f"{{{_W}}}proofErr"
+# what may follow w:lang in the run properties
+_AFTER_LANG = _w("eastAsianLayout", "specVanish", "oMath", "rPrChange")
+# w:lang has a language for each kind of script; "val" is that of the others
+_SCRIPT = {**dict.fromkeys(("Chinese", "Japanese", "Korean"), "eastAsia"),
+           **dict.fromkeys(("Arabic", "Gujarati", "Hebrew", "Hindi", "Persian", "Thai"), "bidi")}
 _VERT = f"{{{_W}}}vertAlign"
 
 
@@ -323,13 +333,46 @@ def merge(source: bytes, result: bytes, report: "m._Report") -> bytes:
                 report.text(paragraph.whole, after, lost)
                 for seg in paragraph.segments:
                     if new.get(id(seg), seg.text) != seg.text:
-                        _write(seg, new[id(seg)])
+                        _set_language(_write(seg, new[id(seg)]), report.langs[1])
                         changed = True
             if changed:
+                for mark in list(root.iter(_PROOF_ERR)):
+                    mark.getparent().remove(mark)
                 parts[name] = m._dump(root)
         if translated:
             raise m.Mismatch("text ids")
+        if parts:
+            parts.update(_unproofed_settings(zf))
         return m._rewrite(zf, parts)
+
+
+def _unproofed_settings(zf: zipfile.ZipFile) -> dict[str, bytes]:
+    """The settings without the note that the text has been proofread."""
+    names = set(zf.namelist())
+    for kind, part in m._rels(zf, _MAIN).values():
+        if kind == "settings" and part in names:
+            root = m._parse(zf, part)
+            states = root.findall(f"{{{_W}}}proofState")
+            for state in states:
+                root.remove(state)
+            return {part: m._dump(root)} if states else {}
+    return {}
+
+
+def _set_language(run, language: str) -> None:
+    tag = m._PROOFING.get(language)
+    if not tag:
+        return
+    props = run.find(_RPR)
+    if props is None:
+        props = etree.Element(_RPR)
+        run.insert(0, props)
+    lang = props.find(_LANG)
+    if lang is None:
+        lang = etree.Element(_LANG)
+        at = next((i for i, el in enumerate(props) if el.tag in _AFTER_LANG), len(props))
+        props.insert(at, lang)
+    lang.set(f"{{{_W}}}{_SCRIPT.get(language, 'val')}", tag)
 
 
 def _spell(source: str, text: str, langs: tuple) -> str:
@@ -460,9 +503,9 @@ def _cut(chain: list[_Segment], sentence: str, pieces: list[str],
     return out
 
 
-def _write(seg: _Segment, text: str) -> None:
-    """The first run with words gets the text.  Spaces around the segment that
-    are runs of their own stay there."""
+def _write(seg: _Segment, text: str):
+    """The first run with words gets the text and is returned.  Spaces around
+    the segment that are runs of their own stay there."""
     atoms = list(seg.atoms)
     for i in (0, -1):
         while atoms and not atoms[i][1].strip():
@@ -482,3 +525,4 @@ def _write(seg: _Segment, text: str) -> None:
         else:
             el.getparent().remove(el)                  # hyphens of the source text
     target.set(m._XML_SPACE, "preserve")
+    return target.getparent()

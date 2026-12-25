@@ -228,6 +228,50 @@ class FormattingTests(unittest.TestCase):
             self.assertIn(expected, text)
         self.assertEqual(out.warnings, ())
 
+    def languages(self, src, **kw):
+        """[(text, attributes of w:lang)] of the runs with text, by short names."""
+        out = translate(src, lambda t: "Тиск 6.00 МПа" if "5.75" in t else "«" + t + "»", **kw).data
+        self.assertEqual(parts(out).keys(), parts(src).keys())
+        root = etree.fromstring(parts(out)["word/document.xml"])
+        found = []
+        for r in root.iter(f"{{{W}}}r"):
+            text = "".join(t.text or "" for t in r.iter(f"{{{W}}}t"))
+            if text:
+                lang = r.find(f"{{{W}}}rPr/{{{W}}}lang")
+                found.append((text, {} if lang is None else
+                              {k.rpartition("}")[2]: v for k, v in lang.attrib.items()}))
+        return found, root, out
+
+    def test_proofing_language_is_that_of_the_translation(self):
+        english = '<w:lang w:val="en-US" w:eastAsia="zh-CN"/>'
+        src = document(
+            '<w:proofErr w:type="spellStart"/>' + run("Pump", english)
+            + '<w:proofErr w:type="spellEnd"/>',
+            run("Valve", '<w:b/><w:rPrChange w:id="1" w:author="a"><w:rPr/></w:rPrChange>'),
+            run("Gate"), run("1RL05AA001", english), run("Pressure 5.75 MPa", english))
+        found, root, out = self.languages(src)
+        self.assertEqual(found, [
+            ("«Pump»", {"val": "uk-UA", "eastAsia": "zh-CN"}), ("«Valve»", {"val": "uk-UA"}),
+            ("«Gate»", {"val": "uk-UA"}),
+            # kept as in the source, together with its language
+            ("1RL05AA001", {"val": "en-US", "eastAsia": "zh-CN"}),
+            ("Pressure 5.75 MPa", {"val": "en-US", "eastAsia": "zh-CN"})])
+        # a record of a tracked change stays the last property, properties come first
+        self.assertEqual([[etree.QName(x).localname for x in p] for p in root.iter(f"{{{W}}}rPr")][1],
+                         ["b", "lang", "rPrChange"])
+        self.assertTrue(all(r[0].tag == f"{{{W}}}rPr" for r in root.iter(f"{{{W}}}r")))
+        # results of the last check were about the source text
+        self.assertEqual(list(root.iter(f"{{{W}}}proofErr")), [])
+        self.assertIn(b"proofState", parts(src)["word/settings.xml"])
+        self.assertNotIn(b"proofState", parts(out)["word/settings.xml"])
+
+    def test_proofing_language_of_other_scripts(self):
+        for name, want in (("Japanese", {"eastAsia": "ja-JP"}), ("Arabic", {"bidi": "ar-SA"}),
+                           ("German", {"val": "de-DE"}), ("Klingon", {})):
+            with self.subTest(name):
+                found, _, _ = self.languages(document(run("Pump")), lang_to=name)
+                self.assertEqual(found, [("«Pump»", want)])
+
     def test_headers_footers_and_table_cells(self):
         doc = Document()
         doc.sections[0].header.paragraphs[0].text = "Pressure 12.5 MPa"
