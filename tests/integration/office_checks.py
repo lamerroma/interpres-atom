@@ -64,8 +64,14 @@ def docx_paragraphs(data: bytes, part: str = "word/document.xml") -> list[str]:
 
 def _skeleton(body: bytes) -> bytes:
     """The part without the letters: every element and property that is left
-    must be the one of the source."""
+    must be the one of the source.  Proofing data belongs to the letters: the
+    language of a run and the marks of mistakes."""
     root = etree.fromstring(body)
+    for el in list(root.iter(_W + "lang", _W + "proofErr")):
+        props = el.getparent()
+        props.remove(el)
+        if props.tag == _W + "rPr" and not len(props):
+            props.getparent().remove(props)
     for el in list(root.iter(_W + "t", _W + "noBreakHyphen", _W + "softHyphen")):
         if el.tag == _W + "t":
             el.text = None
@@ -80,9 +86,18 @@ def spelled_numbers(text: str) -> list[str]:
     return sorted(m.group(0) for m in quantities.NUM.finditer(quantities.blank_units(text)))
 
 
+def _settings(body: bytes) -> bytes:
+    """The settings without the note that the text has been proofread."""
+    root = etree.fromstring(body)
+    for el in root.findall(_W + "proofState"):
+        root.remove(el)
+    return etree.tostring(root, method="c14n")
+
+
 def check_docx(src: bytes, out: bytes) -> None:
-    check_package(src, out, _DOCX_TEXT)
+    check_package(src, out, re.compile(_DOCX_TEXT.pattern + r"|word/settings\.xml"))
     a, b = parts(src), parts(out)
+    assert _settings(a["word/settings.xml"]) == _settings(b["word/settings.xml"])
     for name in filter(_DOCX_TEXT.fullmatch, a):
         assert _skeleton(a[name]) == _skeleton(b[name]), f"{name}: structure or format changed"
         for x, y in zip(docx_paragraphs(src, name), docx_paragraphs(out, name)):

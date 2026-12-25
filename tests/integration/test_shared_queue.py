@@ -217,6 +217,10 @@ def test_document_through_web_ui_and_gateway(ia, ollama, docutranslate):
     assert resp.status_code == 200
     text = doc_text(resp.content)
     assert "[UK]" in text and "1 234" in text and "DN 300" in text
+    # Word must not check the translation with the dictionary of the source
+    runs = [r for p in Document(io.BytesIO(resp.content)).paragraphs for r in p.runs
+            if "[UK]" in r.text]
+    assert runs and all('<w:lang w:val="uk-UA"' in r._r.xml for r in runs)
     assert run.events[-1]["type"] == "done"
     assert ollama.doc_prompts, "DocuTranslate did not call the model through the gateway"
     for h in ollama.headers:
