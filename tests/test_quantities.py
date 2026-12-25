@@ -36,6 +36,15 @@ class SameValueTests(unittest.TestCase):
                          ("1500 rpm", "1500 об/хв"), ("2 µSv/h", "2 мкЗв/год")):
             self.check(src, out)
 
+    def test_unit_without_a_number(self):
+        """Lab run of PR 25: "m3/h" in a table heading gave a false warning."""
+        for src, out in (("m3/h", "м³/год"), ("Flow, m3/h", "Потік, м³/год"), ("Flow (m3/h)", "Потік (м3/год)"),
+                         ("m³/h", "м3/год"), ("Area, m2", "Площа, м²"), ("Density, kg/m3", "Густина, кг/м³"),
+                         ("Acceleration, m/s2", "Прискорення, м/с²"), ("cm^2", "см²"),
+                         ("W/(m2·K)", "Вт/(м²·К)"), ("m3/h or m3/h", "м³/год або м³/год")):
+            self.check(src, out)
+        self.check("Витрата, м3/год", "Flow, m³/h", "Ukrainian", "English")
+
     def test_signs_and_ranges(self):
         self.check("From -40 °C", "Від −40 °C")
         self.check("From -40 °C", "Від мінус 40 °C")
@@ -75,6 +84,20 @@ class RealChangeTests(unittest.TestCase):
             self.check(src, out)
         warning = number_warnings([compare("12.5 MPa", "12,5 кПа")])
         self.assertEqual(warning, ["Перевірте одиниці вимірювання: 12.5 MPa → kPa."])
+
+    def test_unit_without_a_number(self):
+        for src, out in (("m3/h", "л/год"), ("Flow, m3/h", "Потік, м³/с"), ("Flow, m3/h", "Потік, м²/год"),
+                         ("Flow, m3/h", "Потік"), ("Area, m2", "Площа, м³"), ("Area, m2", "Площа, см²"),
+                         ("Density, kg/m3", "Густина, г/м³"), ("W/(m2·K)", "кВт/(м²·К)"),
+                         ("m3/h or m3/h", "м³/год"), ("m3/h and m2", "м³/год"),
+                         ("Flow 5 m3/h", "Потік 6 м³/год"), ("Flow 5 m3/h", "Потік 5 л/год")):
+            self.check(src, out)
+
+    def test_names_that_look_like_units(self):
+        """"A2" is a train, "N2" is nitrogen: not square amperes or newtons."""
+        for src, out in (("Train A2", "Канал А²"), ("Tank N2", "Бак Н2"), ("Line K3", "Лінія К³"),
+                         ("Pump m3-01", "Насос м³-01")):
+            self.check(src, out)
 
     def test_ambiguous_comma_is_reported_not_hidden(self):
         self.check("Mass 1,234 kg", "Маса 1 234 кг", "auto")

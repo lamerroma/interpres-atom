@@ -40,6 +40,12 @@ class Case(unittest.TestCase):
 
 
 class NumberTests(Case):
+    def test_unit_without_a_number(self):
+        self.silent([("Flow, m3/h", "Витрата, м³/год"), ("Flow, m³/h", "Витрата, м3/год"),
+                     ("Area in m2, 5 pumps", "Площа в м², 5 насосів")])
+        self.reports("numbers", [("Flow, m3/h", "Витрата, л/год"), ("Area, m2", "Площа, м³")])
+        self.reports("units", [("5 m3/h and 6 l/h", "5 л/год і 6 м³/год")])
+
     def test_equal_values(self):
         self.silent([
             ("Pressure 15.7 MPa", "Тиск 15,7 МПа"),
@@ -132,6 +138,9 @@ class AbbreviationTests(Case):
             ("One EDG", "Один EDG-и"), ("RCS and ECCS", "перший контур і САОЗ"),
             ("The ECCS (RCS side)", "САОЗ (з боку системи теплоносія реактора)"),
             ("Both MSIVs closed", "Обидва головні парові відсічні клапани закрито"),
+            # lab run of PR 25: the full term of the glossary stands for "MSIV"
+            ("The main steam isolation valve (MSIV) shall close within 5 seconds.",
+             "Головний паровий відсічний клапан має закритися протягом 5 секунд."),
             ("I&C and NDE", "I&C та NDE"), ("I&amp;C cabinets", "Шафи I&C"),
             ("LOCA, PSR, RTO, RPO, MFA, RBAC, SIEM", "LOCA, PSR, RTO, RPO, MFA, RBAC, SIEM"),
         ])
