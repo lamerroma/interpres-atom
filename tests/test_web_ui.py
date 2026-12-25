@@ -32,7 +32,7 @@ class PageTests(unittest.TestCase):
             answer = self.client.get(f"/static/{name}")
             self.assertEqual(answer.status_code, 200, name)
             sources.append(answer.text)
-        self.assertEqual(server._STATIC_FILES | {"index.html"}, set(os.listdir(server.STATIC_DIR)))
+        self.assertEqual(server._STATIC_FILES | {"index.html", "admin.html"}, set(os.listdir(server.STATIC_DIR)))
         for source in sources:
             urls = [u for u in re.findall(r"https?://[\w.]+", source) if u != "http://www.w3.org"]
             self.assertEqual(urls, [])

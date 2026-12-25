@@ -35,14 +35,17 @@ def valid_config(**overrides):
     return values
 
 
+def static(name):
+    with open(os.path.join(server.STATIC_DIR, name), encoding="utf-8") as fh:
+        return fh.read()
+
+
 class AdminPageTests(unittest.TestCase):
     def test_translation_defaults_use_primary_model_settings(self):
         self.assertEqual(server.DEFAULTS["model"], "rinex20/translategemma3:12b")
         self.assertEqual(server.DEFAULTS["max_tokens"], 4096)
         self.assertEqual(server.DEFAULTS["temperature"], 0.1)
         self.assertEqual(server.DEFAULTS["max_upload_mb"], 50)
-        self.assertIn("cfg.max_tokens    ?? 4096", server.ADMIN_HTML)
-        self.assertIn("cfg.temperature   ?? 0.1", server.ADMIN_HTML)
 
     def test_valid_config_is_accepted(self):
         config = server.ConfigUpdate(**valid_config())
@@ -65,27 +68,28 @@ class AdminPageTests(unittest.TestCase):
             server.ConfigUpdate(**valid_config(insert_mode="invalid"))
 
     def test_admin_dom_references_existing_ids(self):
-        element_ids = set(re.findall(r'id="([^"]+)"', server.ADMIN_HTML))
-        referenced_ids = set(re.findall(
-            r"getElementById\('([^']+)'\)", server.ADMIN_HTML
-        ))
-        self.assertFalse(referenced_ids - element_ids)
+        page, script = static("admin.html"), static("admin.js")
+        ids = re.findall(r'id="([^"]+)"', page)
+        self.assertEqual(len(ids), len(set(ids)))
+        self.assertFalse(set(re.findall(r"\$\('([^']+)'\)", script)) - set(ids))
 
-    def test_stats_values_are_html_escaped(self):
-        self.assertIn("${escapeHtml(r.file_ext)}", server.ADMIN_HTML)
-        self.assertIn("${escapeHtml(r.error)}", server.ADMIN_HTML)
-        self.assertNotIn("${r.filename||''}", server.ADMIN_HTML)
-        self.assertNotIn(">${r.error||''}</td>", server.ADMIN_HTML)
+    def test_answers_are_never_read_as_html(self):
+        # the page builds elements and sets text; a term, an IP or an error
+        # code with markup in it stays text (also tests/ui/admin_ui_check.cjs)
+        self.assertNotRegex(static("admin.js") + static("common.js"),
+                            r"innerHTML|outerHTML|insertAdjacentHTML|document\.write")
 
-    def test_required_settings_fields_are_marked_required(self):
-        for element_id in (
-            "cfg_base_url", "cfg_model", "cfg_max_tokens", "cfg_llm_timeout",
-            "cfg_chunk_size", "cfg_max_pdf_pages", "cfg_max_chars",
-            "cfg_max_upload_mb",
-            "cfg_temperature", "cfg_retry",
-        ):
-            pattern = rf'<input[^>]*id="{element_id}"[^>]*required'
-            self.assertRegex(server.ADMIN_HTML, pattern)
+    def test_settings_form_matches_the_api(self):
+        page = static("admin.html")
+        form = page[page.index('id="settings-form"'):page.index("</form>")]
+        fields = dict(re.findall(r'<(?:input|select|textarea) name="(\w+)"([^>]*)>', form))
+        self.assertEqual(set(fields), set(server.ConfigUpdate.model_fields))
+        limits = server.ConfigUpdate.model_json_schema()["properties"]
+        for name, attributes in fields.items():
+            if 'type="number"' in attributes:
+                self.assertIn("required", attributes)
+                self.assertIn(f'min="{limits[name]["minimum"]:.0f}"', attributes, name)
+                self.assertIn(f'max="{limits[name]["maximum"]:.0f}"', attributes, name)
 
     def test_upload_reader_stops_at_configured_limit(self):
         accepted = UploadFile(file=io.BytesIO(b"1234"), filename="small.txt")
@@ -116,6 +120,10 @@ class AdminPageTests(unittest.TestCase):
         self.assertIn("gpu", payload)
         self.assertIn("active_jobs", payload)
         self.assertIn("queued_jobs", payload)
+        self.assertFalse(payload["gateway"]["used"])
+        self.assertFalse(payload["polyglot"]["used"])
+        self.assertFalse(payload["docutranslate"]["used"])
+        self.assertEqual(payload["builtin_formats"], ["docx", "xlsx", "pptx", "pdf", "txt"])
 
     @patch.object(server.req_lib, "get", side_effect=OSError("offline"))
     def test_admin_status_reports_offline_ollama(self, _get):
@@ -124,6 +132,53 @@ class AdminPageTests(unittest.TestCase):
         self.assertFalse(payload["ollama_ok"])
         self.assertFalse(payload["model_available"])
         self.assertIn("offline", payload["ollama_error"])
+
+    def test_status_names_the_service_that_fails(self):
+        link = Mock()
+        engine = Mock()
+        engine.health.return_value = Mock(ok=False, version=None)
+        engine.cfg.formats = ("docx",)
+        polyglot = Mock()
+        polyglot.version.side_effect = server.polyglot_client.PolyglotError("polyglot_unavailable")
+        with patch.object(server, "_GATEWAY_CONFIGURED", True), patch.object(server, "_GATEWAY", link), \
+                patch.object(server, "_DOC_ADAPTER", engine), patch.object(server, "_POLYGLOT", polyglot), \
+                patch.dict(os.environ, {"INTERPRES_POLYGLOT": "1"}):
+            for problem in ("unreachable", "identity"):
+                link.problem.return_value = problem
+                payload = json.loads(server.admin_status().body)
+                self.assertEqual(payload["gateway"]["problem"], problem)
+                self.assertFalse(payload["ollama_ok"])
+            link.status.assert_not_called()
+            link.problem.return_value = None
+            link.status.return_value = None
+            payload = json.loads(server.admin_status().body)
+        self.assertEqual(payload["gateway"]["problem"], "refused")
+        self.assertEqual(payload["docutranslate"], {"used": True, "ok": False, "version": None,
+                                                    "formats": ["docx"], "refused_formats": []})
+        self.assertEqual((payload["polyglot"]["used"], payload["polyglot"]["ok"]), (True, False))
+        self.assertEqual(payload["builtin_formats"], ["xlsx", "pptx", "pdf", "txt"])
+        with patch.object(server, "_GATEWAY_CONFIGURED", True), patch.object(server, "_GATEWAY", None):
+            self.assertEqual(server._gateway_status()["problem"], "settings")
+
+    def test_a_raised_file_limit_needs_no_restart(self):
+        # the engine keeps its settings from the start: it must not hold the
+        # admin's limit of that moment
+        env = {"INTERPRES_DOC_ENGINE": "docutranslate", "INTERPRES_GATEWAY_DOC_TOKEN": "",
+               "INTERPRES_GATEWAY_DOC_TOKEN_FILE": ""}
+        link = Mock(base_url="http://127.0.0.1:1", queue_timeout=1)
+        with patch.object(server, "_GATEWAY", link), patch.dict(os.environ, env), \
+                patch.dict(server.CFG, {"max_upload_mb": 1}):
+            adapter = server._load_doc_engine()[0]
+        self.assertEqual(adapter.cfg.max_upload_bytes, server.INPUT_MAX_MB * 1024 * 1024)
+
+    def test_stats_for_the_page(self):
+        row = server._stat_for_page({"timestamp": "2026-12-25T10:00:00", "error": "model_not_found",
+                                     "filename": None, "status": "error"})
+        self.assertNotIn("filename", row)
+        self.assertRegex(row["time"], r"^2026-12-25T10:00:00[+-]\d\d:\d\d$")
+        self.assertEqual(row["error_text"], server.error_codes.message("model_not_found"))
+        row = server._stat_for_page({"timestamp": "?", "error": None})
+        self.assertEqual((row["time"], row["error_text"]), (None, None))
 
     def test_online_count_removes_stale_sessions(self):
         now = time.time()
@@ -231,29 +286,17 @@ class AdminPageTests(unittest.TestCase):
         self.assertEqual(history[0]["utilization_percent"], 42.0)
         self.assertEqual(history[0]["name"], "Test GPU")
 
-    def test_admin_contains_status_filters_and_dirty_state(self):
-        for element_id in (
-            "system-ollama", "system-model", "system-jobs", "system-users",
-            "system-version", "system-gpu", "system-user-ips",
-            "gpu-history-chart", "gpu-history-device", "gpu-history-range",
-            "gpu-chart-axis-label", "gpu-chart-latest",
-            "stats-filter-kind", "stats-filter-status",
-            "stats-filter-search", "settings-dirty-badge",
-        ):
-            self.assertIn(f'id="{element_id}"', server.ADMIN_HTML)
-        self.assertIn("function refreshSystemStatus", server.ADMIN_HTML)
-        self.assertIn("function drawGpuHistory", server.ADMIN_HTML)
-        self.assertIn("function setGpuHistoryMetric", server.ADMIN_HTML)
-        for metric in ("utilization", "memory", "temperature", "power"):
-            self.assertIn(f'data-metric="{metric}"', server.ADMIN_HTML)
-        self.assertIn("function renderStatsRows", server.ADMIN_HTML)
-        self.assertIn("beforeunload", server.ADMIN_HTML)
+
+class LocalAssetsTests(unittest.TestCase):
+    def test_admin_page_loads_only_this_server(self):
+        page = server.admin()
+        body = page.body.decode()
+        self.assertIn("connect-src 'self'", page.headers["content-security-policy"])
+        self.assertEqual(page.headers["cache-control"], "no-store")
+        self.assertEqual(re.findall(r'(?:src|href)=["\'](https?:[^"\']+)', body), [])
+        # the policy forbids inline code: there must be none
+        self.assertNotRegex(body, r"<script(?![^>]*src=)|\son\w+=|<style|\sstyle=")
 
 
 if __name__ == "__main__":
     unittest.main()
-
-
-class LocalAssetsTests(unittest.TestCase):
-    def test_admin_page_has_no_external_urls(self):      # the user page: test_web_ui.py
-        self.assertEqual(re.findall(r'(?:src|href)=["\'](https?://[^"\']+)', server.ADMIN_HTML), [])

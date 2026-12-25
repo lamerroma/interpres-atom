@@ -109,6 +109,15 @@ class GatewayLink:
                 "ahead": ahead if isinstance(ahead, int) else None,
                 "waited_ms": waited if isinstance(waited, int) else None}
 
+    def status(self) -> Optional[dict]:
+        """Queue, counters and loaded models of the gateway (no user data), or
+        ``None``.  Any module of the gateway may read it."""
+        if not self.verified():
+            return None
+        data = self._request("GET", self.base_url, "/gateway/v1/status",
+                             gateway_headers(self._token), "status")[1]
+        return data if isinstance(data, dict) else None
+
     # ── identity ────────────────────────────────────────────────────────────
     def leads_here(self, llm_url: str) -> bool:
         """True if ``llm_url`` (OpenAI-style, ending in ``/v1``) is an address
